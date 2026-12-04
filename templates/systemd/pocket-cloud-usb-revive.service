@@ -1,0 +1,12 @@
+[Unit]
+Description=Pocket Cloud USB ADB Termux Auto-Revive Watchdog
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/pocket-cloud
+ExecStart=%h/pocket-cloud/scripts/usb-adb-revive.sh
+TimeoutStartSec=90
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "render-remote-security-qr-page",
+      "user_intent": "Render the authenticated Remote Security settings page with QR code Authenticator 2FA enrollment, passphrase rotation, and session revocation",
+      "trigger": "remote-gateway:security-ui",
+      "steps": [
+        "validate:authenticated_remote_session_context",
+        "external:render_accessible_html_with_qr_img_slot",
+        "emit:remote_security_html_page"
+      ],
+      "outcome": "Users can scan a TOTP QR code directly in their browser and rotate remote credentials safely"
+    }
+  ]
+}

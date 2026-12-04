@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- SONOFF Zigbee 3.0 USB Dongle Plus-E (QinHeng CH9102F / CH343) -->
+    <usb-device vendor-id="6790" product-id="21972" />
+    <usb-device vendor-id="6790" product-id="21971" />
+    <usb-device vendor-id="6790" product-id="29987" />
+    <!-- Silicon Labs CP210x (ZBDongle-P / generic EFR32 bridge) -->
+    <usb-device vendor-id="4292" product-id="60000" />
+</resources>

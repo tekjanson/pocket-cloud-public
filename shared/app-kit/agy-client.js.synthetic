@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "dispatch-shared-agy-task",
+      "user_intent": "Submit prompts to Pocket Cloud Shared AGY Core and proxy streaming run output",
+      "trigger": "app.ai_request",
+      "steps": [
+        "validate:ensure_non_empty_prompt_and_clean_run_id",
+        "external:post_agy_chat_or_open_sse_stream",
+        "emit:return_run_handle_or_stream_sse_events"
+      ],
+      "outcome": "Standalone app invokes centralized AGY Core without bundling AI logic"
+    }
+  ]
+}

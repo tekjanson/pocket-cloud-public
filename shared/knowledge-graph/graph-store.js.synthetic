@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "persist-systems-knowledge-graph",
+      "user_intent": "Store, query, verify, and traverse cluster topology nodes, edges, and cached actions",
+      "trigger": "knowledge.graph:upsert_or_query",
+      "steps": [
+        "validate:node_and_edge_schema_safety",
+        "external:atomic_graph_store_write_and_override_merge",
+        "emit:graph_summary_and_impact_result"
+      ],
+      "outcome": "Systems Knowledge Graph remains consistent and queryable"
+    }
+  ]
+}

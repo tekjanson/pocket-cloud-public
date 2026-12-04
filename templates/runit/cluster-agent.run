@@ -1,0 +1,25 @@
+#!/data/data/com.termux/files/usr/bin/sh
+export PREFIX=/data/data/com.termux/files/usr
+export HOME=/data/data/com.termux/files/home
+export PATH="$PREFIX/bin:$HOME/bin:$PATH"
+export TMPDIR="$PREFIX/tmp"
+export SVDIR="$PREFIX/var/service"
+export PORT="${PORT:-8080}"
+export BRIDGE_PORT="${BRIDGE_PORT:-8765}"
+export MDNS_HOSTNAME="${MDNS_HOSTNAME:-node-android-1.local}"
+
+if [ -f "$HOME/.cluster/node.env" ]; then
+  set -a
+  . "$HOME/.cluster/node.env"
+  set +a
+fi
+
+if [ -f "$HOME/apps/cluster-agent/.env" ]; then
+  set -a
+  . "$HOME/apps/cluster-agent/.env"
+  set +a
+fi
+
+exec 2>&1
+cd "$HOME/apps/cluster-agent" || exit 1
+exec "$PREFIX/bin/node" "$HOME/apps/cluster-agent/index.js"

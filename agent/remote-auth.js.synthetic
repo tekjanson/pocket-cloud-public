@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "manage-remote-auth-and-totp",
+      "user_intent": "Verify strong scrypt passphrases, RFC 6238 TOTP codes with replay protection, and revocable __Host-pc_remote session cookies",
+      "trigger": "remote-auth:verify-and-issue",
+      "steps": [
+        "validate:min_16_char_passphrase_and_totp_step",
+        "external:load_or_save_remote_auth_json_0600",
+        "emit:host_only_signed_cookie_or_revoked_epoch"
+      ],
+      "outcome": "Authenticated remote sessions stay scoped to host-only __Host- cookies and can be revoked cluster-wide"
+    }
+  ]
+}

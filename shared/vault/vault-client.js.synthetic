@@ -1,0 +1,16 @@
+{
+  "workflows": [
+    {
+      "id": "air-gapped-waymark-vault-lookup",
+      "user_intent": "Resolve encrypted credentials from Waymark Password Manager sheet using local vault.key without exposing secrets to LLM outputs",
+      "trigger": "vault.client:resolve_or_inspect_metadata",
+      "steps": [
+        "load:local_vault_config_and_key",
+        "external:fetch_waymark_passwords_sheet_via_service_account",
+        "decrypt:aes_256_gcm_pbkdf2_cells_in_memory",
+        "return:runtime_secret_or_redacted_metadata"
+      ],
+      "outcome": "Runtime processes inject decrypted credentials directly while LLM-facing metadata remains zero-secret"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "workflows": [
+    {
+      "id": "claim-and-connect-pocket-cloud-remote",
+      "user_intent": "Claim a subdomain handle on pocket-cloud.dev with an invite code and launch the loopback lockdown gateway and Cloudflare tunnel",
+      "trigger": "clusterctl.remote:connect",
+      "steps": [
+        "validate:handle_and_invite_code",
+        "external:claim_subdomain_and_save_tunnel_token",
+        "emit:systemd_units_enabled_and_fail_closed_gateway_live"
+      ],
+      "outcome": "Cluster is reachable at https://<handle>.pocket-cloud.dev behind the fail-closed local lockdown gateway"
+    },
+    {
+      "id": "configure-remote-passphrase-and-totp",
+      "user_intent": "Set a scrypt-hashed remote passphrase and optional TOTP two-factor authentication locally",
+      "trigger": "clusterctl.remote:set-passphrase",
+      "steps": [
+        "validate:min_16_char_passphrase_and_totp_code",
+        "external:write_remote_auth_state_0600",
+        "emit:rotated_session_epoch_and_enabled_remote_login"
+      ],
+      "outcome": "Remote login unlocked strictly with strong passphrase, optional TOTP, and host-only __Host-pc_remote cookies"
+    }
+  ]
+}

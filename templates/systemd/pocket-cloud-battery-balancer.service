@@ -1,0 +1,12 @@
+[Unit]
+Description=Pocket Cloud Battery-Aware Load Balancer
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/pocket-cloud
+ExecStart=%h/pocket-cloud/scripts/clusterctl balance run --apply
+TimeoutStartSec=90
+
+[Install]
+WantedBy=default.target

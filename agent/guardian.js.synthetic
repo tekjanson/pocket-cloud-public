@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "run-self-healing-guardian-cycle",
+      "user_intent": "Evaluate cluster telemetry anomalies and trigger guarded autonomous remediation",
+      "trigger": "guardian:periodic_or_manual_cycle",
+      "steps": [
+        "validate:mode_grace_period_and_critical_guards",
+        "external:collect_fleet_telemetry_and_invoke_agy",
+        "emit:record_guardian_run_and_mood_state"
+      ],
+      "outcome": "Cluster incidents are triaged and healed without unsafe side effects"
+    }
+  ]
+}

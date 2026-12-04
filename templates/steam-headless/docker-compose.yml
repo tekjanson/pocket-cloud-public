@@ -1,0 +1,52 @@
+services:
+  steam-headless:
+    image: josh5/steam-headless:latest
+    container_name: steam-headless
+    restart: unless-stopped
+    network_mode: host
+    privileged: true
+    cgroup: private
+    stop_signal: SIGRTMIN+3
+    tty: true
+    shm_size: "4gb"
+    tmpfs:
+      - /run:rw,exec,nosuid,nodev
+      - /run/lock:rw,nosuid,nodev
+      - /tmp:rw,nosuid,nodev
+    devices:
+      - /dev/dri/renderD128:/dev/dri/renderD128
+      - /dev/uinput:/dev/uinput
+    environment:
+      - TZ=America/New_York
+      - PUID=1000
+      - PGID=1000
+      - SUNSHINE_NAME=${SUNSHINE_NAME:-PocketCloud-Steam}
+      - SUNSHINE_ENABLE_AUTO_CONFIG=true
+      - SUNSHINE_ENABLE_AUTO_DISPLAY_MODE=true
+      - ENABLE_STEAM_SYSTEMD_SERVICE=true
+      - STEAM_HEADLESS_SESSION_MODE=desktop
+      - INITIAL_DISPLAY_REFRESH=60
+      - SHUI_MEDIA_BACKEND=gstreamer-vaapi
+      - SHUI_VIDEO_BITRATE_KBPS=4500
+      - SHUI_WEBRTC_INITIAL_BITRATE=2500000
+      - SHUI_WEBRTC_MAX_BITRATE=12000000
+    volumes:
+      - ${HOME}/steam-headless/home:/home/steamheadless:rw
+      - ${HOME}/steam-headless/games:/mnt/games:rw
+      - ${HOME}/steam-headless/var-lib:/var/lib/steam-headless:rw
+
+  pocket-gamepad:
+    image: python:3.11-slim
+    container_name: pocket-gamepad-${NODE_ID:-server-1}
+    restart: unless-stopped
+    network_mode: host
+    privileged: true
+    devices:
+      - /dev/uinput:/dev/uinput
+    environment:
+      - PYTHONUNBUFFERED=1
+      - NODE_ID=${NODE_ID:-server-1}
+    volumes:
+      - ${HOME}/apps/pocket-gamepad:/opt/pocket-gamepad:ro
+      - ${HOME}/.cluster:/root/.cluster:rw
+    command: ["python3", "/opt/pocket-gamepad/pocket-gamepad.py", "--role", "target", "--node-id", "${NODE_ID:-server-1}"]

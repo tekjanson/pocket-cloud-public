@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "load-site-config-overlay",
+      "user_intent": "Load generic site defaults or merge private git-ignored ~/.cluster/site-config.json overlays at runtime",
+      "trigger": "module.load:site_config",
+      "steps": [
+        "resolve:POCKET_CLOUD_SITE_CONFIG_or_cluster_overlay_path",
+        "external:read_and_parse_site_config_json",
+        "merge:deep_merge_user_overlay_with_generic_defaults"
+      ],
+      "outcome": "App or controller receives resolved nodes, endpoints, and houseProfile without hardcoding personal values"
+    }
+  ]
+}

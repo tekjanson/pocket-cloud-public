@@ -1,0 +1,87 @@
+#!/data/data/com.termux/files/usr/bin/sh
+export PREFIX=/data/data/com.termux/files/usr
+export HOME=/data/data/com.termux/files/home
+export PATH="$PREFIX/bin:$HOME/bin:$PATH"
+export TMPDIR="$PREFIX/tmp"
+export SVDIR="$PREFIX/var/service"
+export AGENT_PORT="${AGENT_PORT:-8080}"
+export BRIDGE_PORT="${BRIDGE_PORT:-8765}"
+
+if [ -f "$HOME/.cluster/node.env" ]; then
+  set -a
+  . "$HOME/.cluster/node.env"
+  set +a
+fi
+
+exec 2>&1
+echo "$(date -Iseconds) [watchdog] started (agent=:${AGENT_PORT}, bridge=:${BRIDGE_PORT})"
+sleep 15
+
+AGENT_FAILS=0
+LAST_TS_KICK=0
+ITER=0
+
+while true; do
+  ITER=$((ITER + 1))
+
+  # 1. Self-heal cluster-agent ONLY if runit intends it to be running (respects intentional sv down)
+  if sv status "$SVDIR/cluster-agent" 2>/dev/null | grep -q '^run:'; then
+    if curl -sf --max-time 3 "http://127.0.0.1:${AGENT_PORT}/health" >/dev/null 2>&1; then
+      AGENT_FAILS=0
+    else
+      AGENT_FAILS=$((AGENT_FAILS + 1))
+      echo "$(date -Iseconds) [watchdog] cluster-agent /health failed (${AGENT_FAILS}/2)"
+      if [ "$AGENT_FAILS" -ge 2 ]; then
+        echo "$(date -Iseconds) [watchdog] restarting hung cluster-agent"
+        sv restart "$SVDIR/cluster-agent" >/dev/null 2>&1 || true
+        AGENT_FAILS=0
+      fi
+    fi
+  else
+    AGENT_FAILS=0
+  fi
+
+  # 2. Self-heal ClusterBridge Android foreground service
+  if ! curl -sf --max-time 3 "http://127.0.0.1:${BRIDGE_PORT}/health" >/dev/null 2>&1; then
+    if [ -x "$PREFIX/bin/am" ]; then
+      echo "$(date -Iseconds) [watchdog] ClusterBridge /health down, starting foreground service"
+      timeout 4 "$PREFIX/bin/am" startservice -n com.cluster.bridge/.ClusterBridgeService >/dev/null 2>&1 || true
+    fi
+  fi
+
+  # 3. Self-heal Tailscale VPN if this node has previously joined Tailscale
+  if [ -x "$PREFIX/bin/node" ]; then
+    if "$PREFIX/bin/node" -e 'const i=require("os").networkInterfaces();process.exit(Object.values(i).flat().some(a=>a&&!a.internal&&a.family==="IPv4"&&/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(a.address)&&!/^100\.115\.92\./.test(a.address))?0:1)' 2>/dev/null; then
+      mkdir -p "$HOME/.cluster"
+      touch "$HOME/.cluster/tailscale-seen"
+    elif [ -f "$HOME/.cluster/tailscale-seen" ] && [ -x "$PREFIX/bin/am" ]; then
+      HAS_NET=$("$PREFIX/bin/node" -e 'const i=require("os").networkInterfaces();process.exit(Object.entries(i).some(([n,l])=>!/^(?:lo|tun|tap|rmnet|ccmni|dummy|clat)/i.test(n)&&(l||[]).some(a=>a&&!a.internal&&a.family==="IPv4"&&!/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(a.address)))?0:1)' 2>/dev/null && echo 1 || echo 0)
+      COOLDOWN=300
+      if [ "$HAS_NET" = "1" ]; then COOLDOWN=60; fi
+      NOW_EPOCH=$(date +%s 2>/dev/null || echo 0)
+      if [ $((NOW_EPOCH - LAST_TS_KICK)) -ge "$COOLDOWN" ]; then
+        echo "$(date -Iseconds) [watchdog] Tailscale IP missing, broadcasting CONNECT_VPN (cooldown=${COOLDOWN}s)"
+        timeout 4 "$PREFIX/bin/am" broadcast -n com.tailscale.ipn/.IPNReceiver -a com.tailscale.ipn.CONNECT_VPN >/dev/null 2>&1 || true
+        LAST_TS_KICK=$NOW_EPOCH
+      fi
+    fi
+  fi
+
+  # 4. Periodically re-assert wake-lock (every 5 minutes)
+  if [ $((ITER % 5)) -eq 0 ]; then
+    termux-wake-lock >/dev/null 2>&1 || true
+  fi
+
+  # 5. Reap leaked termux-api child helper processes if count > 10
+  if command -v pgrep >/dev/null 2>&1 && command -v pkill >/dev/null 2>&1; then
+    API_COUNT=$(pgrep -fc 'libexec/termux-api' 2>/dev/null || true)
+    API_COUNT=$(printf '%s' "${API_COUNT:-0}" | tr -dc '0-9')
+    [ -n "$API_COUNT" ] || API_COUNT=0
+    if [ "$API_COUNT" -gt 10 ]; then
+      echo "$(date -Iseconds) [watchdog] reaping ${API_COUNT} leaked termux-api processes"
+      pkill -9 -f 'libexec/termux-api' >/dev/null 2>&1 || true
+    fi
+  fi
+
+  sleep 60
+done

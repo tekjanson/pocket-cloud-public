@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "diagnose-and-heal-cluster-drift",
+      "user_intent": "Probe fleet nodes, detect configuration or service drift, and auto-heal when --fix is set",
+      "trigger": "clusterctl.doctor:run",
+      "steps": [
+        "validate:inventory_and_ssh_reachability",
+        "external:probe_services_tailscale_and_bridge_health",
+        "emit:diagnostic_report_and_remediation_actions"
+      ],
+      "outcome": "Fleet drift is surfaced and remediated deterministically"
+    }
+  ]
+}

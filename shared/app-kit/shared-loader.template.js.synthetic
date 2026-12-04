@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "resolve-shared-sdk-module",
+      "user_intent": "Resolve Pocket Cloud shared SDK packages across monorepo, deployed bundles, standalone vendored SDK, and npm installs",
+      "trigger": "module.require:loadShared",
+      "steps": [
+        "validate:order_sdk_resolution_candidates",
+        "resolve:require_first_available_sdk_path",
+        "emit:return_shared_package_exports"
+      ],
+      "outcome": "Apps resolve @pocket-cloud/sdk seamlessly in both monorepo and standalone repo mode"
+    }
+  ]
+}

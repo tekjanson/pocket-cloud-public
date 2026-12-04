@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "rotate-android-battery-load",
+      "user_intent": "Rotate replicated web apps onto high-battery Android carriers and shed load off low-battery or overheated phones",
+      "trigger": "clusterctl.balance:run",
+      "steps": [
+        "validate:battery_thermal_and_min_carrier_thresholds",
+        "external:enable_carrier_services_then_disable_resting_services",
+        "emit:persisted_balancer_state_and_rotation_summary"
+      ],
+      "outcome": "Low-battery and hot phones rest and recharge while cluster services remain online"
+    }
+  ]
+}

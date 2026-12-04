@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "resolve-runtime-data-and-token",
+      "user_intent": "Resolve per-app persistent data directory and cluster authentication token without monorepo path assumptions",
+      "trigger": "app.startup",
+      "steps": [
+        "validate:check_explicit_or_env_data_dir",
+        "read:read_node_env_token_if_unset",
+        "emit:return_resolved_runtime_config"
+      ],
+      "outcome": "App stores state in POCKET_CLOUD_DATA_DIR or ~/.cluster/<app> and authenticates with CLUSTER_TOKEN"
+    }
+  ]
+}

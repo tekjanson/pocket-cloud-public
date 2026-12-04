@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "coordinate-cluster-media-handoff",
+      "user_intent": "Start playback on any cluster target, track resume progress, and hand off across rooms",
+      "trigger": "media.coordinator:play_or_switch_target",
+      "steps": [
+        "validate:target_driver_and_media_item",
+        "external:dispatch_driver_playback_and_checkpoint_progress",
+        "emit:publish_playback_and_target_switched_events"
+      ],
+      "outcome": "Media plays seamlessly with durable resume position across devices"
+    }
+  ]
+}

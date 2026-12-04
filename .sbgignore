@@ -1,0 +1,16 @@
+node_modules/
+.git/
+.cache/
+.cluster/
+tmp/
+inventory/
+android-bridge/
+firmware/
+agent/README.md
+**/vendor/**
+**/__pycache__/**
+*.apk
+*.jks
+*.keystore
+*.pyc
+*.log

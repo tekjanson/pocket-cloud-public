@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "cluster-mqtt-event-bus-rpc",
+      "user_intent": "Connect to active Mosquitto broker, publish app state, and handle RPC commands",
+      "trigger": "bus.client:start",
+      "steps": [
+        "validate:broker_host_and_topic_root",
+        "external:mqtt_tcp_connect_and_subscribe",
+        "emit:publish_presence_and_command_replies"
+      ],
+      "outcome": "App participates in cluster-wide event bus with automatic failover"
+    }
+  ]
+}

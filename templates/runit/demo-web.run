@@ -1,0 +1,15 @@
+#!/data/data/com.termux/files/usr/bin/sh
+export PREFIX=/data/data/com.termux/files/usr
+export HOME=/data/data/com.termux/files/home
+export PATH="$PREFIX/bin:$PATH"
+export SVDIR="$PREFIX/var/service"
+export PORT="${PORT:-8080}"
+export MDNS_HOSTNAME="${MDNS_HOSTNAME:-node-android-1.local}"
+if [ -f "$HOME/apps/demo-web/.env" ]; then
+  set -a
+  . "$HOME/apps/demo-web/.env"
+  set +a
+fi
+exec 2>&1
+cd "$HOME/apps/demo-web" || exit 1
+exec "$PREFIX/bin/node" "$HOME/apps/demo-web/index.js"

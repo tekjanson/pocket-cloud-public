@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "execute-voice-lighting-fast-path",
+      "user_intent": "Parse spoken lighting and door-lock transcripts deterministically and control Home Hub lights or Zigbee locks without invoking an LLM",
+      "trigger": "whisper:post_transcript_received",
+      "steps": [
+        "validate:reject_protected_plugs_and_complex_prompts",
+        "external:dispatch_home_hub_z2m_and_ha_light_or_lock_controls",
+        "emit:return_fast_path_json_or_fall_back_to_agy"
+      ],
+      "outcome": "Spoken room/floor lighting and door-lock commands execute in milliseconds while preserving critical-plug guards and AGY fallback"
+    }
+  ]
+}

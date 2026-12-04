@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "serve-app-http-and-shared-ui",
+      "user_intent": "Serve app JSON APIs, static assets with ETag/gzip, and /shared-ui/* tokens",
+      "trigger": "http.request:incoming",
+      "steps": [
+        "validate:stripBasePath_and_traversal_guard",
+        "external:read_static_or_shared_ui_asset",
+        "emit:send_compressed_response_with_security_headers"
+      ],
+      "outcome": "Client receives cached, gzipped response with canonical security headers"
+    }
+  ]
+}

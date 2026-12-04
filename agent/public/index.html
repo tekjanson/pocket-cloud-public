@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Pocket Cloud" />
+  <meta name="theme-color" content="#050811" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%232563eb'/%3E%3Cstop offset='52%25' stop-color='%2306b6d4'/%3E%3Cstop offset='100%25' stop-color='%2310b981'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Cpath d='M32 12L50 22V42L32 52L14 42V22L32 12Z' fill='none' stroke='%23fff' stroke-width='3.2' stroke-linejoin='round'/%3E%3Ccircle cx='32' cy='32' r='5.5' fill='%23fff'/%3E%3C/svg%3E" />
+  <link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 180 180'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%232563eb'/%3E%3Cstop offset='52%25' stop-color='%2306b6d4'/%3E%3Cstop offset='100%25' stop-color='%2310b981'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='180' height='180' rx='40' fill='url(%23g)'/%3E%3Cpath d='M90 34L140 62V118L90 146L40 118V62L90 34Z' fill='none' stroke='%23fff' stroke-width='9' stroke-linejoin='round'/%3E%3Ccircle cx='90' cy='90' r='15' fill='%23fff'/%3E%3C/svg%3E" />
+  <title>Pocket Cloud — HA Android Cluster Studio</title>
+  <link rel="stylesheet" href="/agent-ui/styles.css" />
+</head>
+<body>
+  <div class="wrap">
+    <div class="top-chrome">
+      <header>
+        <div class="brand">
+          <div class="logo" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+              <path d="M12 2.5L20 7V17L12 21.5L4 17V7L12 2.5Z" stroke="white" stroke-width="1.8" stroke-linejoin="round"/>
+              <circle cx="12" cy="12" r="2.6" fill="white"/>
+              <path d="M12 2.5V9.4M20 7L14.3 10.7M4 7L9.7 10.7M12 14.6V21.5" stroke="rgba(255,255,255,0.75)" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <div>
+            <h1 id="titleText">Pocket Cloud<span id="titleHost" class="hide-mobile"></span></h1>
+            <div class="sub hide-mobile" id="subText">Served by —</div>
+            <div class="mob-sub mob-flex-only" id="mobSubText"><span class="dot" id="mobHaDot"></span><span id="mobSubLabel">Connecting...</span></div>
+          </div>
+        </div>
+        <div class="row header-actions">
+          <button type="button" class="pill pill-amber agy-dash-pill ag-u-6b99de" id="agyHeaderAlertBtn" onclick="openAgyDashboardFromHeader()"></button>
+          <span class="pill pill-green hide-mobile" id="haPill"><span class="dot" id="haDot"></span><span id="haText">Leader</span></span>
+          <button class="btn-sm btn-ghost hide-mobile" id="autoBtn" onclick="toggleAuto()" type="button">&#9679; Live</button>
+          <button class="btn-sm btn-ghost hide-mobile header-icon-btn" onclick="refreshAll(true)" title="Refresh cluster" aria-label="Refresh cluster" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          </button>
+          <button class="btn-sm btn-primary" id="authBtn" onclick="openAuthModal()" aria-label="Cluster access" type="button">
+            <span id="authBtnLabel">Unlock</span>
+          </button>
+        </div>
+      </header>
+
+      <nav class="tabs" aria-label="Cluster Sections">
+        <button class="tab active" id="tabFleet" onclick="goHash('#fleet')" type="button">Fleet</button>
+        <button class="tab" id="tabApps" onclick="goHash('#apps')" type="button">Apps</button>
+        <button class="tab" id="tabAgy" onclick="goHash('#agy')" type="button">AGY <span class="tab-badge num ag-u-6b99de" id="agyBadge">0</span></button>
+        <button class="tab" id="tabIdeas" onclick="goHash('#ideas')" type="button">Ideas <span class="tab-badge num ag-u-6b99de" id="ideasCountBadge">0</span></button>
+        <button class="tab" id="tabResources" onclick="goHash('#resources')" type="button">Resources</button>
+        <button class="tab" id="tabGuardian" onclick="goHash('#guardian')" type="button">Guardian <span class="tab-badge num ag-u-6b99de" id="guardianBadge">!</span></button>
+        <button class="tab" id="tabEnergy" onclick="goHash('#energy')" type="button">Power</button>
+        <button class="tab" id="tabMesh" onclick="goHash('#mesh')" type="button">Network</button>
+        <button class="tab" id="tabBroadcast" onclick="goHash('#broadcast')" type="button">Console</button>
+        <button class="tab" id="tabReadme" onclick="goHash('#readme')" type="button">README</button>
+      </nav>
+    </div>
+
+    <div class="summary-grid" id="fleetSummaryGrid">
+      <div class="card kpi-card clickable" onclick="goHash('#fleet')">
+        <div class="label">Nodes</div>
+        <div class="val" id="sumNodes">—</div>
+        <div class="small" id="sumServed">—</div>
+      </div>
+      <div class="card kpi-card clickable" onclick="goHash('#energy')">
+        <div class="label">Power</div>
+        <div class="val" id="sumPower">—</div>
+        <div class="small" id="sumPowerSub">Cluster Power</div>
+      </div>
+      <div class="card kpi-card clickable" onclick="goHash('#resources')">
+        <div class="label">RAM free</div>
+        <div class="val" id="sumRam">—</div>
+        <div class="small" id="sumCores">—</div>
+      </div>
+      <div class="card kpi-card clickable" onclick="goHash('#apps')">
+        <div class="label">Disk &amp; Apps</div>
+        <div class="val" id="sumDisk">—</div>
+        <div class="small" id="sumApps">—</div>
+      </div>
+    </div>
+
+    <main id="viewContainer"></main>
+  </div>
+
+  <nav class="bottom-nav" id="mobileBottomNav" aria-label="Mobile Navigation">
+    <button class="bnav-btn active" id="mobTabFleet" onclick="goHash('#fleet')" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+      <span>Fleet</span>
+    </button>
+    <button class="bnav-btn" id="mobTabApps" onclick="goHash('#apps')" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+      <span>Apps</span>
+    </button>
+    <button class="bnav-btn" id="mobTabAgy" onclick="goHash('#agy')" type="button">
+      <span class="bnav-badge num ag-u-6b99de" id="mobAgyBadge">0</span>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 3l1.9 4.7L19 9.5l-5.1 1.8L12 16l-1.9-4.7L5 9.5l5.1-1.8L12 3z"/><path d="M5 19h14"/></svg>
+      <span>AGY</span>
+    </button>
+    <button class="bnav-btn" id="mobTabIdeas" onclick="goHash('#ideas')" type="button">
+      <span class="bnav-badge num ag-u-6b99de" id="mobIdeasBadge">0</span>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 18h6M10 22h4"/><path d="M15.09 14c.18-.98.65-1.74 1.41-2.5A4.65 4.65 0 0 0 18 8 6 6 0 0 0 6 8c0 1 .23 2.23 1.5 3.5A4.61 4.61 0 0 1 8.91 14"/></svg>
+      <span>Ideas</span>
+    </button>
+    <button class="bnav-btn" id="mobTabMore" onclick="openMoreSheet()" type="button">
+      <span class="bnav-dot ag-u-6b99de" id="mobMoreDot"></span>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+      <span>More</span>
+    </button>
+  </nav>
+
+  <div class="modal-backdrop sheet-backdrop" id="moreSheet" onclick="if(event.target===this) closeMoreSheet()">
+    <div class="sheet-panel">
+      <div class="sheet-handle"></div>
+      <div class="row ag-u-709781">
+        <div class="ag-u-3c945c">More</div>
+        <button class="btn-sm btn-ghost" onclick="closeMoreSheet()" type="button">Done</button>
+      </div>
+      <button class="sheet-row" id="moreRowResources" onclick="goMore('#resources')" type="button">
+        <span>Resources</span>
+        <span class="small num" id="moreResourcesMeta">—</span>
+      </button>
+      <button class="sheet-row" id="moreRowGuardian" onclick="goMore('#guardian')" type="button">
+        <span>Guardian</span>
+        <span class="pill pill-red ag-u-6b99de" id="moreGuardianBadge"></span>
+      </button>
+      <button class="sheet-row" id="moreRowEnergy" onclick="goMore('#energy')" type="button">
+        <span>Power</span>
+        <span class="small num" id="moreEnergyMeta">—</span>
+      </button>
+      <button class="sheet-row" id="moreRowMesh" onclick="goMore('#mesh')" type="button">
+        <span>Network</span>
+        <span class="pill pill-red ag-u-6b99de" id="moreMeshBadge"></span>
+      </button>
+      <button class="sheet-row" id="moreRowBroadcast" onclick="goMore('#broadcast')" type="button">
+        <span>Console</span>
+        <span class="small">&rsaquo;</span>
+      </button>
+      <button class="sheet-row" id="moreRowReadme" onclick="goMore('#readme')" type="button">
+        <span>README</span>
+        <span class="small" id="moreReadmeMeta">Docs</span>
+      </button>
+      <div class="label ag-u-dcdaf5">Controls</div>
+      <button class="sheet-row" id="moreAutoBtn" onclick="toggleAuto()" type="button">
+        <span>Auto-refresh</span>
+        <span class="small" id="moreAutoState">Live</span>
+      </button>
+      <button class="sheet-row" onclick="closeMoreSheet(); refreshAll(true);" type="button">
+        <span>Refresh now</span>
+        <span class="small">&rsaquo;</span>
+      </button>
+      <button class="sheet-row" id="moreAuthBtn" onclick="closeMoreSheet(); openAuthModal();" type="button">
+        <span>Access</span>
+        <span class="small sheet-val">Locked</span>
+      </button>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="authModal" onclick="if(event.target===this) closeAuthModal()">
+    <div class="modal">
+      <div class="row ag-u-91ebbd">
+        <div class="ag-u-cf7cfc">Pocket Cloud Access</div>
+        <button class="btn-sm btn-ghost" onclick="closeAuthModal()" type="button">Done</button>
+      </div>
+      <div id="authModalBody"></div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="envModal" onclick="if(event.target===this) closeEnvModal()">
+    <div class="modal">
+      <div id="envModalTitle" class="ag-u-62babf">Update App Env</div>
+      <div class="small ag-u-761d3a">Enter <code>KEY=VALUE</code> lines to merge into this app's <code>.env</code> and restart it.</div>
+      <textarea id="envModalText" placeholder="WAYMARK_LOCAL=true&#10;GOOGLE_CLIENT_ID=..." aria-label="WAYMARK LOCAL=true&#10;GOOGLE CLIENT ID=..."></textarea>
+      <div class="row ag-u-ee23b8">
+        <button onclick="closeEnvModal()" type="button">Cancel</button>
+        <button class="btn-primary" onclick="submitEnvModal()" type="button">Save &amp; Restart</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop agy-lightbox-backdrop ag-u-248ffd" id="agyImageModal" onclick="if(event.target===this) closeAgyImageModal()">
+    <div class="agy-modal-img-wrap">
+      <div class="row ag-u-16f6ab">
+        <span id="agyImageModalTitle" class="small mono ag-u-5dcdf2"></span>
+        <button type="button" class="btn-sm btn-ghost" onclick="closeAgyImageModal()">&#10005; Close</button>
+      </div>
+      <img id="agyImageModalImg" src="" alt="Full size preview" />
+    </div>
+  </div>
+
+  <div class="modal-backdrop sheet-backdrop" id="actionSheet" onclick="if(event.target===this) closeActionSheet()">
+    <div class="sheet-panel">
+      <div class="sheet-handle"></div>
+      <div class="row ag-u-d2d053">
+        <div class="ag-u-19fb48">
+          <div id="actionSheetTitle" class="ag-u-710280">Actions</div>
+          <div class="small" id="actionSheetSub"></div>
+        </div>
+        <button class="btn-sm btn-ghost" onclick="closeActionSheet()" type="button">Cancel</button>
+      </div>
+      <div class="sheet-scroll" id="actionSheetBody"></div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop sheet-backdrop" id="logsSheet" onclick="if(event.target===this) closeLogsSheet()">
+    <div class="sheet-panel ag-u-48a0d2">
+      <div class="sheet-handle"></div>
+      <div class="row ag-u-d2d053">
+        <div id="logsSheetTitle" class="ag-u-710280">Output</div>
+        <div class="row">
+          <button class="btn-sm btn-ghost" onclick="copyLogsSheet()" type="button">Copy</button>
+          <button class="btn-sm btn-ghost" onclick="closeLogsSheet()" type="button">Done</button>
+        </div>
+      </div>
+      <div class="sheet-scroll">
+        <pre id="logsSheetPre" class="ag-u-78c5f1">Ready.</pre>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop sheet-backdrop" id="ideaComposerSheet" onclick="if(event.target===this) closeIdeaComposer()">
+    <div class="sheet-panel ag-u-765d57">
+      <div class="sheet-handle"></div>
+      <div class="row ag-u-d2d053">
+        <div class="ag-u-3c945c">New idea</div>
+        <button class="btn-sm btn-ghost" onclick="closeIdeaComposer()" type="button">Cancel</button>
+      </div>
+      <div class="sheet-scroll" id="ideaComposerBody"></div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop sheet-backdrop" id="readmeTocSheet" onclick="if(event.target===this) closeReadmeTocSheet()">
+    <div class="sheet-panel ag-u-c1130c">
+      <div class="sheet-handle"></div>
+      <div class="row ag-u-c1cf7f">
+        <div id="readmeTocSheetTitle" class="ag-u-710280">Sections</div>
+        <button type="button" class="btn-sm btn-ghost doc-bar-btn" onclick="closeReadmeTocSheet()">Done</button>
+      </div>
+      <input id="readmeMobTocFilter" placeholder="Filter sections..." oninput="filterReadmeMobToc(this.value)" class="ag-u-359d60" aria-label="Filter sections..." />
+      <div class="sheet-scroll ag-u-5feb98" id="readmeTocSheetList"></div>
+    </div>
+  </div>
+
+  <div class="toast-bar" id="appToast" role="status" aria-live="polite">
+    <span id="appToastMsg" class="ag-u-19fb48"></span>
+    <button type="button" class="btn-sm btn-teal ag-u-6b99de" id="appToastAction"></button>
+  </div>
+
+  <script src="/agent-ui/app.js"></script>
+</body>
+</html>

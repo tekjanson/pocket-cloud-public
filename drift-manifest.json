@@ -1,0 +1,254 @@
+{
+  "version": 1,
+  "synthetic_workflows": {
+    "require_synthetic": true,
+    "detect_duplicate_patterns": false,
+    "verify_alignment": true,
+    "min_similarity": 0.85,
+    "exempt": [
+      "**/test/**",
+      "**/*.test.*",
+      "public/**",
+      "**/public/**",
+      "clusterctl.js",
+      "dashboard.js",
+      "mcp-server.js",
+      "index.js",
+      "apps-proxy.js",
+      "auth-store.js",
+      "docker-apps.js",
+      "ideas-store.js",
+      "mqtt-energy.js",
+      "mqtt-sensors.js",
+      "app-kit/tls-cert.js",
+      "ui-kit/**",
+      "event-bus/index.js",
+      "event-bus/mqtt-wire.js",
+      "event-bus/broker-discovery.js",
+      "media-core/index.js",
+      "media-core/media-model.js",
+      "media-core/progress-store.js",
+      "media-core/targets/**",
+      "knowledge-graph/index.js",
+      "knowledge-graph/schema.js",
+      "knowledge-graph/inference.js",
+      "knowledge-graph/sync.js",
+      "knowledge-graph/builtin-actions.js",
+      "lib/cluster.js",
+      "lib/e2e-runner.js",
+      "lib/gamepad.js",
+      "lib/graph.js",
+      "lib/ops.js",
+      "lib/tls.js",
+      "lib/updater.js",
+      "lib/vault.js",
+      "lib/verify.js",
+      "vault/index.js",
+      "vault/crypto.js",
+      "vault/sheets-client.js"
+    ]
+  },
+  "rules": [
+    {
+      "id": "no-cycles",
+      "type": "no-cycles",
+      "enabled": true,
+      "severity": "error",
+      "description": "Modules must not form circular dependencies.",
+      "what": "Detects import cycles across the module dependency graph.",
+      "why": "Cycles couple modules and block refactoring.",
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "Drift Manifest",
+          "path": "drift-manifest.json",
+          "kind": "manifest"
+        }
+      ]
+    },
+    {
+      "id": "resolve-imports",
+      "type": "resolve-imports",
+      "enabled": true,
+      "severity": "error",
+      "description": "Every called symbol must resolve to an import or local declaration.",
+      "what": "Flags symbols called without an import or local declaration when exported elsewhere.",
+      "why": "Catches missing imports before runtime.",
+      "allow": [
+        "**/test/**",
+        "**/*.test.*",
+        "public/**",
+        "**/public/**",
+        "**/*.min.js"
+      ],
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "Drift Manifest",
+          "path": "drift-manifest.json",
+          "kind": "manifest"
+        }
+      ]
+    },
+    {
+      "id": "no-duplicate-keys",
+      "type": "no-duplicate-keys",
+      "enabled": true,
+      "severity": "error",
+      "description": "Object literals must not declare the same key twice.",
+      "what": "Detects duplicate property keys within a JS object literal.",
+      "why": "Duplicate keys silently overwrite earlier definitions.",
+      "allow": [
+        "**/vendor/**",
+        "**/*.min.js"
+      ],
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "Drift Manifest",
+          "path": "drift-manifest.json",
+          "kind": "manifest"
+        }
+      ]
+    },
+    {
+      "id": "require-synthetic",
+      "type": "require-synthetic",
+      "enabled": true,
+      "severity": "error",
+      "allow": [
+        "**/test/**",
+        "**/*.test.*",
+        "public/**",
+        "**/public/**",
+        "clusterctl.js",
+        "dashboard.js",
+        "mcp-server.js",
+        "index.js",
+        "apps-proxy.js",
+        "auth-store.js",
+        "docker-apps.js",
+        "ideas-store.js",
+        "mqtt-energy.js",
+        "mqtt-sensors.js",
+        "app-kit/tls-cert.js",
+        "ui-kit/**",
+        "event-bus/index.js",
+        "event-bus/mqtt-wire.js",
+        "event-bus/broker-discovery.js",
+        "media-core/index.js",
+        "media-core/media-model.js",
+        "media-core/progress-store.js",
+        "media-core/targets/**",
+        "knowledge-graph/index.js",
+        "knowledge-graph/schema.js",
+        "knowledge-graph/inference.js",
+        "knowledge-graph/sync.js",
+        "knowledge-graph/builtin-actions.js",
+        "lib/cluster.js",
+        "lib/e2e-runner.js",
+        "lib/gamepad.js",
+        "lib/graph.js",
+        "lib/ops.js",
+        "lib/tls.js",
+        "lib/updater.js",
+        "lib/vault.js",
+        "lib/verify.js",
+        "vault/index.js",
+        "vault/crypto.js",
+        "vault/sheets-client.js"
+      ],
+      "description": "Core governed modules carry companion .synthetic workflow specifications.",
+      "what": "Verifies core domain modules declare companion .synthetic workflow files.",
+      "why": "Keeps high-level architectural intent traceable alongside code.",
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "Drift Manifest",
+          "path": "drift-manifest.json",
+          "kind": "manifest"
+        }
+      ]
+    },
+    {
+      "id": "verify-synthetic-alignment",
+      "type": "verify-synthetic-alignment",
+      "enabled": true,
+      "severity": "error",
+      "allow": [
+        "**/test/**",
+        "**/*.test.*",
+        "public/**",
+        "**/public/**"
+      ],
+      "description": "Declared .synthetic workflow steps must align with code reality.",
+      "what": "Cross-checks .synthetic steps and validates non-stub implementations.",
+      "why": "Prevents synthetic documentation from drifting away from actual code.",
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "Drift Manifest",
+          "path": "drift-manifest.json",
+          "kind": "manifest"
+        }
+      ]
+    },
+    {
+      "id": "capability-parity",
+      "type": "capability-parity",
+      "enabled": true,
+      "severity": "error",
+      "description": "Browser capabilities must share safe fallback implementations.",
+      "what": "Forbids bare navigator.clipboard.writeText outside shared clipboard helpers.",
+      "why": "Bare clipboard calls fail silently on http://pocket-cloud.local.",
+      "capabilities": [
+        {
+          "id": "clipboard",
+          "capability": [
+            "navigator\\s*\\.\\s*clipboard\\s*\\.\\s*writeText\\s*\\("
+          ],
+          "forbid_direct": true,
+          "exempt": [
+            "ui-kit/dom.js",
+            "ui-kit/dom.mjs",
+            "public/app.js",
+            "**/test/**"
+          ],
+          "message": "calls navigator.clipboard.writeText directly — route through copyTextToClipboard()."
+        }
+      ],
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "Drift Manifest",
+          "path": "drift-manifest.json",
+          "kind": "manifest"
+        }
+      ]
+    }
+  ]
+}

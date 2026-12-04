@@ -1,0 +1,346 @@
+{
+  "rules": [
+    {
+      "id": "empty-files",
+      "type": "empty-files",
+      "enabled": true,
+      "description": "Reject empty or whitespace-only source files.",
+      "what": "Flags tracked/unignored files that contain no implementation or content.",
+      "why": "Empty files indicate failed edits or dead placeholders that pollute the repository.",
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "SBG Manifest",
+          "path": "sbg-manifest.json",
+          "kind": "manifest"
+        }
+      ]
+    },
+    {
+      "id": "merge-conflict-markers",
+      "type": "merge-conflict-markers",
+      "enabled": true,
+      "description": "Reject unresolved git merge conflict markers.",
+      "what": "Blocks files containing git conflict markers left behind by incomplete merges.",
+      "why": "Unresolved conflict markers break execution and corrupt history.",
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "SBG Manifest",
+          "path": "sbg-manifest.json",
+          "kind": "manifest"
+        }
+      ]
+    },
+    {
+      "id": "secret-scan",
+      "type": "secret-scan",
+      "enabled": true,
+      "description": "Block committed private keys and API tokens.",
+      "what": "Scans source files for private key headers and common token prefixes.",
+      "why": "Secrets belong in ~/.cluster/ or git-ignored .env files, never in git.",
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "SBG Manifest",
+          "path": "sbg-manifest.json",
+          "kind": "manifest"
+        }
+      ],
+      "exclude": [
+        "scripts/auto-checkpoint.sh",
+        "scripts/privacy-audit.js",
+        "scripts/import-vacuum-maps.py",
+        "controller/lib/tls.js",
+        "controller/test/**",
+        "shared/**/test/**",
+        "apps/**/test/**"
+      ]
+    },
+    {
+      "id": "placeholder-comments",
+      "type": "placeholder-comments",
+      "enabled": true,
+      "patterns": [
+        "placeholder",
+        "put your code here",
+        "replace me",
+        "change me",
+        "sample content"
+      ],
+      "description": "Freeze placeholder comments and scaffold leftovers.",
+      "what": "Catch placeholder comments and scaffold leftovers before they become repository debt.",
+      "why": "Placeholder markers usually indicate unfinished scaffolding.",
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "SBG Manifest",
+          "path": "sbg-manifest.json",
+          "kind": "manifest"
+        }
+      ],
+      "exclude": [
+        "sbg-manifest.json",
+        "scripts/**",
+        "docs/**",
+        "**/*.md"
+      ]
+    },
+    {
+      "id": "marker-spam",
+      "type": "marker-spam",
+      "enabled": true,
+      "patterns": [
+        "(?://|#|/\\*)\\s*(?:TODO|FIXME|XXX)\\b"
+      ],
+      "threshold": 3,
+      "mode": "regex",
+      "description": "Reject repeated TODO/FIXME/XXX marker spam.",
+      "what": "Flags files with 3 or more unresolved TODO/FIXME/XXX comments.",
+      "why": "Accumulated marker spam turns into unactionable repository debt.",
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "SBG Manifest",
+          "path": "sbg-manifest.json",
+          "kind": "manifest"
+        }
+      ]
+    },
+    {
+      "id": "long-lines",
+      "type": "long-lines",
+      "enabled": true,
+      "max_length": 5000,
+      "description": "Freeze overly long lines that hurt readability.",
+      "what": "Reject lines exceeding 5000 characters.",
+      "why": "Extreme single-line blobs hide concerns and break diff review.",
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "SBG Manifest",
+          "path": "sbg-manifest.json",
+          "kind": "manifest"
+        }
+      ]
+    },
+    {
+      "id": "file-size",
+      "type": "file-size",
+      "enabled": true,
+      "max_bytes": 1048576,
+      "description": "Freeze oversized source files over 1 MiB.",
+      "what": "Reject files that exceed 1 MiB so modules remain reviewable.",
+      "why": "Oversized files indicate unsplit monoliths or bundled artifacts.",
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "SBG Manifest",
+          "path": "sbg-manifest.json",
+          "kind": "manifest"
+        }
+      ]
+    },
+    {
+      "id": "button-types",
+      "type": "button-types",
+      "enabled": true,
+      "include": [
+        "apps/*/public/*.html",
+        "agent/public/*.html"
+      ],
+      "description": "Require explicit type attributes on all HTML buttons.",
+      "what": "Require <button> elements to declare type=button or type=submit.",
+      "why": "Implicit button types cause unintended form submissions.",
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "SBG Manifest",
+          "path": "sbg-manifest.json",
+          "kind": "manifest"
+        }
+      ]
+    },
+    {
+      "id": "form-labels",
+      "type": "form-labels",
+      "enabled": true,
+      "include": [
+        "apps/*/public/*.html",
+        "agent/public/*.html"
+      ],
+      "description": "Require accessible labels on all HTML form controls.",
+      "what": "Require input, select, and textarea elements to expose a label or aria-label.",
+      "why": "Accessible labels keep all cluster UIs usable across assistive tools and automation.",
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "SBG Manifest",
+          "path": "sbg-manifest.json",
+          "kind": "manifest"
+        }
+      ]
+    },
+    {
+      "id": "debug-artifacts",
+      "type": "debug-artifacts",
+      "enabled": true,
+      "include": [
+        "apps/*/public/*.js",
+        "shared/ui-kit/*.js",
+        "shared/ui-kit/*.mjs"
+      ],
+      "description": "Keep browser UI code free of leftover console debug calls and debugger statements.",
+      "what": "Flags console.log/debug/trace and debugger statements in browser frontend JS.",
+      "why": "Leftover browser debug statements clutter production consoles.",
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "SBG Manifest",
+          "path": "sbg-manifest.json",
+          "kind": "manifest"
+        }
+      ]
+    },
+    {
+      "id": "trailing-whitespace",
+      "type": "trailing-whitespace",
+      "enabled": true,
+      "include": [
+        "shared/**",
+        "controller/**",
+        "apps/*/server.js",
+        "apps/*/lib/*.js",
+        "apps/*/public/*",
+        "agent/public/*",
+        "scripts/*.js",
+        "scripts/*.mjs"
+      ],
+      "description": "Reject trailing whitespace in governed source files.",
+      "what": "Flags trailing spaces or tabs at end of lines.",
+      "why": "Trailing whitespace creates noisy diffs.",
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "SBG Manifest",
+          "path": "sbg-manifest.json",
+          "kind": "manifest"
+        }
+      ]
+    },
+    {
+      "id": "final-newline",
+      "type": "final-newline",
+      "enabled": true,
+      "include": [
+        "shared/**",
+        "controller/**",
+        "apps/*/server.js",
+        "apps/*/lib/*.js",
+        "apps/*/public/*",
+        "agent/public/*",
+        "scripts/*.js",
+        "scripts/*.mjs"
+      ],
+      "description": "Require POSIX trailing newline at EOF.",
+      "what": "Flags governed files missing a trailing newline.",
+      "why": "Consistent EOF newlines prevent noisy diffs and tool warnings.",
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "SBG Manifest",
+          "path": "sbg-manifest.json",
+          "kind": "manifest"
+        }
+      ]
+    },
+    {
+      "id": "fully-defined-rules",
+      "type": "fully-defined-rules",
+      "enabled": true,
+      "description": "Require all hygiene rules to include description, what, why, and source_refs.",
+      "what": "Validates rule metadata completeness across sbg-manifest.json.",
+      "why": "Undocumented rules become opaque and hard to trust or debug.",
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "SBG Manifest",
+          "path": "sbg-manifest.json",
+          "kind": "manifest"
+        }
+      ]
+    },
+    {
+      "id": "source-loadable",
+      "type": "source-loadable",
+      "enabled": true,
+      "description": "Require every rule source_ref to resolve to a readable UTF-8 file.",
+      "what": "Verifies all rule reference paths exist and are readable.",
+      "why": "Broken policy references sever traceability between rules and docs.",
+      "source_refs": [
+        {
+          "label": "Pocket Cloud Laws",
+          "path": ".github/instructions/pocket-cloud-laws.instructions.md",
+          "kind": "doc"
+        },
+        {
+          "label": "SBG Manifest",
+          "path": "sbg-manifest.json",
+          "kind": "manifest"
+        }
+      ]
+    }
+  ]
+}

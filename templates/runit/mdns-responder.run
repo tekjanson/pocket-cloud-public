@@ -1,0 +1,21 @@
+#!/data/data/com.termux/files/usr/bin/sh
+export PREFIX=/data/data/com.termux/files/usr
+export HOME=/data/data/com.termux/files/home
+export PATH="$PREFIX/bin:$PATH"
+export MDNS_HOSTNAME="${MDNS_HOSTNAME:-node-android-1.local}"
+export HA_HOSTNAME="${HA_HOSTNAME:-pocket-cloud.local}"
+export HTTP_PORT="${HTTP_PORT:-8080}"
+export SSH_PORT="${SSH_PORT:-8022}"
+if [ -f "$HOME/.cluster/node.env" ]; then
+  set -a
+  . "$HOME/.cluster/node.env"
+  set +a
+fi
+if [ -f "$HOME/apps/mdns-responder/.env" ]; then
+  set -a
+  . "$HOME/apps/mdns-responder/.env"
+  set +a
+fi
+exec 2>&1
+cd "$HOME/apps/mdns-responder" || exit 1
+exec "$PREFIX/bin/node" "$HOME/apps/mdns-responder/index.js"

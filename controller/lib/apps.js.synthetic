@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "deploy-and-semver-bump-catalog-app",
+      "user_intent": "Auto-bump semver, bundle sharedLibs, and deploy a catalog app to cluster nodes",
+      "trigger": "clusterctl.apps:deploy",
+      "steps": [
+        "validate:catalog_spec_and_semver",
+        "external:bundle_app_and_shared_libs_to_nodes",
+        "emit:update_version_history_and_catalog"
+      ],
+      "outcome": "Hosted app is deployed with recorded semver release history"
+    }
+  ]
+}

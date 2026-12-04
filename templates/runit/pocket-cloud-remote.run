@@ -1,0 +1,11 @@
+#!/data/data/com.termux/files/usr/bin/sh
+export PREFIX=/data/data/com.termux/files/usr
+export HOME=/data/data/com.termux/files/home
+export PATH="$PREFIX/bin:$HOME/bin:$PATH"
+export REMOTE_GATEWAY_HOST=127.0.0.1
+export REMOTE_GATEWAY_PORT="${REMOTE_GATEWAY_PORT:-8089}"
+export UPSTREAM_PORT="${UPSTREAM_PORT:-8080}"
+
+exec 2>&1
+cd "$HOME/apps/cluster-agent" || exit 1
+exec "$PREFIX/bin/node" "$HOME/apps/cluster-agent/remote-gateway.js"

@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "stream-agy-coding-session",
+      "user_intent": "Launch AGY CLI turns, stream delta/thinking/tool SSE events, and persist session state",
+      "trigger": "agy.core:start_chat_run",
+      "steps": [
+        "validate:workspace_model_and_session_state",
+        "external:spawn_agy_cli_and_parse_stream_json",
+        "emit:sse_delta_thinking_tool_and_done_events"
+      ],
+      "outcome": "User receives real-time streamed AI response with durable history"
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_desc">Allows ClusterBridge to inspect UI trees and execute automated tap, swipe, and text actions for cluster orchestration.</string>
+</resources>

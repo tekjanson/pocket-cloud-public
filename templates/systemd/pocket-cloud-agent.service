@@ -1,0 +1,24 @@
+[Unit]
+Description=Pocket Cloud Compute Agent (__NODE_ID__)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/apps/cluster-agent
+EnvironmentFile=%h/.cluster/node.env
+Environment=HOME=%h
+Environment=PREFIX=/usr
+Environment=TMPDIR=/tmp
+Environment=NODE_PLATFORM=linux
+Environment=SERVICE_MANAGER=systemd-user
+Environment=BRIDGE_ENABLED=0
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=__NODE_BIN__ %h/apps/cluster-agent/index.js
+Restart=always
+RestartSec=3
+StandardOutput=append:%h/.cluster/logs/agent.log
+StandardError=append:%h/.cluster/logs/agent.log
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "encode-totp-qr-svg-and-ascii",
+      "user_intent": "Encode an otpauth://totp URI into a crisp SVG or terminal ASCII QR code with zero external dependencies",
+      "trigger": "qr-encode:render",
+      "steps": [
+        "validate:utf8_payload_fits_qr_version_1_to_10",
+        "external:encode_iso18004_byte_mode_rs_level_m",
+        "emit:svg_or_terminal_half_block_qr"
+      ],
+      "outcome": "Authenticator apps scan TOTP setup directly from web UI or CLI without any external libraries"
+    }
+  ]
+}

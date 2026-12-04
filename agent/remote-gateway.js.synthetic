@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "enforce-fail-closed-remote-gateway",
+      "user_intent": "Gate external Cloudflare tunnel traffic behind loopback authentication before proxying HTTP or WebSocket upgrades to local Pocket Cloud",
+      "trigger": "remote-gateway:http-or-upgrade",
+      "steps": [
+        "validate:host_only_session_cookie_csrf_and_rate_limit",
+        "external:proxy_authenticated_traffic_with_local_cluster_token",
+        "emit:proxied_response_or_401_302_fail_closed"
+      ],
+      "outcome": "Unauthenticated requests never reach cluster APIs or hosted apps while authenticated users sign in directly to their own Pocket Cloud"
+    }
+  ]
+}

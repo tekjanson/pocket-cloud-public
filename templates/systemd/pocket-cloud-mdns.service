@@ -1,0 +1,20 @@
+[Unit]
+Description=Pocket Cloud HA mDNS Responder (__NODE_ID__)
+After=network-online.target pocket-cloud-agent.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/apps/mdns-responder
+EnvironmentFile=%h/.cluster/node.env
+EnvironmentFile=-%h/apps/mdns-responder/.env
+Environment=HOME=%h
+Environment=HA_ONLY=1
+ExecStart=__NODE_BIN__ %h/apps/mdns-responder/index.js
+Restart=always
+RestartSec=3
+StandardOutput=append:%h/.cluster/logs/mdns.log
+StandardError=append:%h/.cluster/logs/mdns.log
+
+[Install]
+WantedBy=default.target

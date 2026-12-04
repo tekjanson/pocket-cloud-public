@@ -1,0 +1,56 @@
+#!/data/data/com.termux/files/usr/bin/bash
+export PREFIX=/data/data/com.termux/files/usr
+export HOME=/data/data/com.termux/files/home
+export PATH="$PREFIX/bin:$HOME/bin:$PATH"
+export SVDIR="$PREFIX/var/service"
+
+WIFI_IP=$(timeout 5 termux-wifi-connectioninfo 2>/dev/null | jq -r ".ip // empty" 2>/dev/null)
+if [ -z "$WIFI_IP" ]; then
+  WIFI_IP=$(node -e 'const i=require("os").networkInterfaces();for(const a of (i.wlan0||[])){if(a.family==="IPv4"&&!a.internal){console.log(a.address);break}}' 2>/dev/null)
+fi
+if [ -z "$WIFI_IP" ]; then
+  WIFI_IP=$(ip -4 addr show wlan0 2>/dev/null | awk "/inet /{print \$2}" | head -n1)
+fi
+
+TS_IP=$(node -e '
+  const ifaces = require("os").networkInterfaces();
+  for (const [name, addrs] of Object.entries(ifaces)) {
+    for (const a of addrs || []) {
+      if (a.family === "IPv4" && !a.internal) {
+        const p = a.address.split(".").map(Number);
+        if (name.startsWith("tun") || (p[0] === 100 && p[1] >= 64 && p[1] <= 127)) {
+          console.log(a.address);
+          process.exit(0);
+        }
+      }
+    }
+  }
+' 2>/dev/null)
+
+AGENT_VER=$(cat "$HOME/apps/cluster-agent/VERSION" 2>/dev/null || echo "not installed")
+BRIDGE_HEALTH=$(curl -sf --max-time 2 http://127.0.0.1:8765/health 2>/dev/null || echo "unavailable")
+
+echo "=== DEVICE / USER ==="
+echo "User:      $(whoami)"
+echo "Uptime:    $(uptime -p 2>/dev/null || uptime)"
+echo "Wi-Fi IP:  ${WIFI_IP:-unavailable}"
+echo "Tailscale: ${TS_IP:-disconnected}"
+echo "=== TOOLCHAIN ==="
+echo "node:          $(node -v 2>/dev/null || echo missing)"
+echo "npm:           $(npm -v 2>/dev/null || echo missing)"
+echo "python3:       $(python3 --version 2>/dev/null || echo missing)"
+echo "git:           $(git --version 2>/dev/null || echo missing)"
+echo "cloudflared:   $(cloudflared --version 2>/dev/null || echo missing)"
+echo "rsync:         $(rsync --version 2>/dev/null | head -n1 || echo missing)"
+echo "cluster-agent: $AGENT_VER"
+echo "ClusterBridge: $BRIDGE_HEALTH"
+echo "=== RESOURCES ==="
+free -h
+df -h "$HOME"
+echo "=== SERVICES ==="
+echo "service-daemon.pid: $(cat "$PREFIX/var/run/service-daemon.pid" 2>/dev/null || echo none)"
+sv status "$SVDIR"/* 2>/dev/null || echo "(no active runit services)"
+echo "=== BOOT LOG (LAST 3) ==="
+tail -n 3 "$HOME/logs/boot.log" 2>/dev/null || echo "(no boot.log)"
+echo "=== BATTERY ==="
+timeout 5 termux-battery-status 2>/dev/null || echo "(termux-battery-status unavailable)"

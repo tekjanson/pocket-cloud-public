@@ -1,0 +1,17 @@
+name = "pocket-cloud-router"
+main = "worker.js"
+compatibility_date = "2025-11-01"
+
+[vars]
+CF_ACCOUNT_ID = "<YOUR_CLOUDFLARE_ACCOUNT_ID>"
+CF_ZONE_ID = "<YOUR_CLOUDFLARE_ZONE_ID>"
+CF_DOMAIN = "pocket-cloud.dev"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pocket-cloud-registry"
+database_id = "<YOUR_D1_DATABASE_ID>"
+
+# Required runtime secrets (upload with `wrangler secret put` or Cloudflare API):
+# - CF_PROVISION_TOKEN (scoped to Tunnel Edit + Zone DNS Edit for CF_DOMAIN only)
+# - ADMIN_API_SECRET   (random high-entropy bearer secret for /api/admin/invites)

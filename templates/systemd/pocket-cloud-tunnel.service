@@ -1,0 +1,16 @@
+[Unit]
+Description=Pocket Cloud Cloudflare Tunnel Client (pocket-cloud.dev)
+After=network-online.target pocket-cloud-remote.service
+Wants=network-online.target pocket-cloud-remote.service
+
+[Service]
+Type=simple
+Environment=HOME=%h
+ExecStart=__CLOUDFLARED_BIN__ tunnel --no-autoupdate run --token-file %h/.cloudflared/token
+Restart=always
+RestartSec=5
+StandardOutput=append:%h/.cluster/logs/cloudflared.log
+StandardError=append:%h/.cluster/logs/cloudflared.log
+
+[Install]
+WantedBy=default.target

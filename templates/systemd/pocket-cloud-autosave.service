@@ -1,0 +1,11 @@
+[Unit]
+Description=Pocket Cloud Automatic Git Checkpoint & Push
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/pocket-cloud
+ExecStart=%h/pocket-cloud/scripts/auto-checkpoint.sh --min-idle-sec 20
+Nice=10
+StandardOutput=journal
+StandardError=journal

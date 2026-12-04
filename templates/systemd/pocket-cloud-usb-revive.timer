@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Pocket Cloud USB ADB Termux Auto-Revive every 2 minutes
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=2min
+RandomizedDelaySec=10s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

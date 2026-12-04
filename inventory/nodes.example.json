@@ -1,0 +1,26 @@
+{
+  "clusterName": "android-cluster",
+  "updatedAt": "2026-11-19T00:00:00.000Z",
+  "nodes": [
+    {
+      "id": "node-android-1",
+      "alias": "node-android-1",
+      "mdnsHost": "node-android-1.local",
+      "tailscaleIp": "100.64.0.11",
+      "lanIp": "192.0.2.11",
+      "termuxUser": "u0_a100",
+      "sshPort": 8022,
+      "agentPort": 8080,
+      "bridgePort": 8765,
+      "model": "Example Android Device",
+      "serial": "EXAMPLE0000000001",
+      "androidVersion": "15",
+      "sdk": 35,
+      "abi": "arm64-v8a",
+      "roles": ["worker", "web"],
+      "deviceOwner": false,
+      "addedAt": "2026-11-19T00:00:00.000Z",
+      "lastUpdatedAt": "2026-11-19T00:00:00.000Z"
+    }
+  ]
+}

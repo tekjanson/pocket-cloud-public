@@ -1,0 +1,9 @@
+{
+  "name": "mdns-responder",
+  "version": "1.0.0",
+  "private": true,
+  "main": "index.js",
+  "dependencies": {
+    "multicast-dns": "^7.2.5"
+  }
+}

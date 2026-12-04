@@ -1,0 +1,4 @@
+#!/data/data/com.termux/files/usr/bin/sh
+export PREFIX=/data/data/com.termux/files/usr
+mkdir -p "$PREFIX/var/log/sv/demo-web"
+exec "$PREFIX/bin/svlogd" -tt "$PREFIX/var/log/sv/demo-web"
