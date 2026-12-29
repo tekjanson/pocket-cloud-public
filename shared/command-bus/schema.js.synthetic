@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "command-bus-schema",
+      "user_intent": "Normalize capability manifests, v1 command envelopes, parameter schemas, and command replies across MQTT and HTTP",
+      "trigger": "command.normalize",
+      "steps": [
+        "validate:check_manifest_and_action_definitions",
+        "transform:normalize_command_envelope_and_validate_params",
+        "emit:format_normalized_command_reply_and_topics"
+      ],
+      "outcome": "All command producers and consumers exchange validated v1 manifests, envelopes, and replies"
+    }
+  ]
+}

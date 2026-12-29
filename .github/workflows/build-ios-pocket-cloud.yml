@@ -1,0 +1,120 @@
+name: Build Pocket Cloud iOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "GitHub-hosted macOS runner pool"
+        type: choice
+        default: "macos-15"
+        options:
+          - "macos-15"
+          - "macos-26"
+          - "macos-15-intel"
+          - "macos-latest"
+      skip_testflight:
+        description: "Skip TestFlight upload (unsigned IPA only)"
+        type: boolean
+        default: false
+  push:
+    branches: ["main"]
+    paths:
+      - "ios/PocketCloud/**"
+      - "scripts/build-pocket-cloud-ios.sh"
+      - ".github/workflows/build-ios-pocket-cloud.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "ios/PocketCloud/**"
+      - "scripts/build-pocket-cloud-ios.sh"
+      - ".github/workflows/build-ios-pocket-cloud.yml"
+
+concurrency:
+  group: ios-pocket-cloud-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ios-build:
+    name: Build Pocket Cloud iOS & TestFlight
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 25
+    env:
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+      APPLE_DIST_CERT_P12_BASE64: ${{ secrets.APPLE_DIST_CERT_P12_BASE64 }}
+      APPLE_DIST_CERT_PASSWORD: ${{ secrets.APPLE_DIST_CERT_PASSWORD }}
+      POCKET_CLOUD_PROVISIONING_PROFILE_BASE64: ${{ secrets.POCKET_CLOUD_PROVISIONING_PROFILE_BASE64 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Select latest Xcode 26+ SDK
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          LATEST_XCODE="$(ls -d /Applications/Xcode_2*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$LATEST_XCODE" ]; then
+            echo "Selecting $LATEST_XCODE"
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XcodeGen
+        run: |
+          if curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip \
+            && unzip -qo /tmp/xcodegen.zip -d /tmp/xcodegen-pkg \
+            && (cd /tmp/xcodegen-pkg/xcodegen && sudo ./install.sh) \
+            && xcodegen --version; then
+            echo "Installed prebuilt XcodeGen"
+          else
+            brew install xcodegen
+            xcodegen --version
+          fi
+
+      - name: Build Pocket Cloud unsigned IPA
+        run: ./scripts/build-pocket-cloud-ios.sh --unsigned
+
+      - name: Upload iOS Unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocketCloud-ios-unsigned-ipa
+          path: .cache/ios-builds/PocketCloud-*-unsigned.ipa
+          retention-days: 30
+
+      - name: Check App Store Connect signing secrets
+        id: check
+        if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch') && inputs.skip_testflight != true
+        run: |
+          if [ -n "$APPLE_TEAM_ID" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] && [ -n "$ASC_KEY_P8_BASE64" ] && [ -n "$APPLE_DIST_CERT_P12_BASE64" ] && [ -n "$APPLE_DIST_CERT_PASSWORD" ] && [ -n "$POCKET_CLOUD_PROVISIONING_PROFILE_BASE64" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping TestFlight upload — configure all 7 Apple/ASC secrets (6 shared Blink secrets + POCKET_CLOUD_PROVISIONING_PROFILE_BASE64) to enable automated TestFlight uploads."
+          fi
+
+      - name: Decode signing material and upload to TestFlight
+        if: steps.check.outputs.configured == 'true'
+        run: |
+          KEY_PATH="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
+          P12_PATH="$RUNNER_TEMP/distribution.p12"
+          PROF_PATH="$RUNNER_TEMP/PocketCloud_AppStore.mobileprovision"
+          printf '%s' "$ASC_KEY_P8_BASE64" | base64 --decode > "$KEY_PATH"
+          printf '%s' "$APPLE_DIST_CERT_P12_BASE64" | base64 --decode > "$P12_PATH"
+          printf '%s' "$POCKET_CLOUD_PROVISIONING_PROFILE_BASE64" | base64 --decode > "$PROF_PATH"
+          chmod 600 "$KEY_PATH" "$P12_PATH" "$PROF_PATH"
+          POCKET_CLOUD_IOS_BUILD="${{ github.run_number }}" \
+          ASC_KEY_PATH="$KEY_PATH" \
+          APPLE_DIST_CERT_P12_PATH="$P12_PATH" \
+          APPLE_PROVISIONING_PROFILE_PATH="$PROF_PATH" \
+            ./scripts/build-pocket-cloud-ios.sh --testflight
+
+      - name: Clean up temporary signing files
+        if: always()
+        run: rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP"/distribution.p12 "$RUNNER_TEMP"/PocketCloud_AppStore.mobileprovision

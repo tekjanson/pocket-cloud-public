@@ -1,0 +1,11 @@
+{
+  "name": "sjcam-stream",
+  "version": "1.0.0",
+  "description": "Novatek NT96680 (SJCAM C300) protocol client, prober, and Wi-Fi AP-to-LAN bridge for Pocket Cloud",
+  "main": "bridge-server.js",
+  "scripts": {
+    "start": "node bridge-server.js",
+    "test": "node --test test/sjcam.test.js"
+  },
+  "license": "MIT"
+}

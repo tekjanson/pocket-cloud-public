@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "knowledge-graph-discourse-store",
+      "user_intent": "Store and search extracted document discourse entities, mentions, and bridging links in SQLite with federated KG joins",
+      "trigger": "discourse_store:upsert_or_search",
+      "steps": [
+        "open:initialize_sqlite_doc_discourse_database",
+        "persist:upsert_document_entities_mentions_and_bridges",
+        "query:search_discourse_and_join_with_core_graph"
+      ],
+      "outcome": "Persistent discourse-layer memory linked directly into the Knowledge Graph"
+    }
+  ]
+}

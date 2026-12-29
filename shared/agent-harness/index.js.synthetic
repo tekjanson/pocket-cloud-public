@@ -1,0 +1,14 @@
+{
+  "workflows": [
+    {
+      "id": "agent-harness-sdk-entry",
+      "user_intent": "Expose unified agent harness registry, drivers, warm-worker pool, and CLI binary helpers",
+      "trigger": "shared.agent_harness_load",
+      "steps": [
+        "setup:aggregate_registry_drivers_and_warm_worker_pool",
+        "transform:expose_unified_agent_harness_exports"
+      ],
+      "outcome": "Cluster agent, apps, and eval tooling load one shared harness SDK"
+    }
+  ]
+}

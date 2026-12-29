@@ -1,0 +1,16 @@
+{
+  "workflows": [
+    {
+      "id": "user-twin-hooks",
+      "user_intent": "Automate User Twin turn-start anticipation, pre-send pushback prevention, and online calibration inside Antigravity hooks",
+      "trigger": "hook.pre_invocation_or_stop",
+      "steps": [
+        "validate:check_invocation_num_continuation_guard_and_ignore_wrappers",
+        "persist:resolve_prior_prediction_against_actual_user_reply",
+        "transform:inject_pre_invocation_guidance_or_trigger_single_stop_revision",
+        "emit:output_strict_protojson_and_fail_open_on_error"
+      ],
+      "outcome": "Automated closed-loop User Twin anticipation and self-correction with strict loop safety"
+    }
+  ]
+}

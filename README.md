@@ -57,14 +57,13 @@ Validated across a **multi-node heterogeneous cluster** with live power telemetr
 
 Served by whichever Android node holds the subnet HA leader lease (`mdns-responder` elects the lowest-priority healthy Android node on port `8080` per subnet) or directly via any node's LAN / Tailscale IP.
 
-### 10 Built-In Views (Desktop Tabs & Mobile-First iPhone PWA)
+### 9 Built-In Views (Desktop Tabs & Mobile-First iPhone PWA)
 
 | View | Route | Purpose |
 |---|---|---|
 | **Fleet** | `#fleet` / `#node/<id>` | Live fleet overview, quick-launch app chips, node cards with CPU/RAM/disk meters, and per-node drilldown (services, processes, Bluetooth peers, shell, hardware locate/torch/TTS) |
 | **Apps** | `#apps` | Unified view of cluster-hosted `runit` apps (`waymark`, `home-hub`, active-standby singletons) and auto-discovered Docker containers with start/stop/restart/logs/rollback/env controls |
 | **AGY** | `#agy` | Mobile-first **Shared AGY Core** coding studio: persistent chat sessions, streaming SSE output + collapsible tool badges, model/workspace/mode sheet, `/usage` quota gauges, and headless worker queue |
-| **Ideas** | `#ideas` | Cluster-wide replicated Brainstorming Lab with votes, stages (`idea` → `discussing` → `planned` → `building` → `shipped` → `archived`), comment threads, and 1-tap **Send to AGY** queueing |
 | **Resources** | `#resources` | Capacity headroom ranking (`Best next`), stacked CPU/RAM/Disk pool bars, placement matrix across hosted apps + Docker, orphan process alerts, and 1-click fleet cleanup |
 | **Guardian** | `#guardian` | Autonomous **AI Self-Healing Guardian**: fleet mood, 72-sample free-RAM trend, Society of Cogs node lifecycle (`healthy`, `roaming`, `degraded`, `missing_transient`, `absent_accepted`), and sweep audit runs |
 | **Power** | `#energy` | Live **Zigbee2MQTT** cluster power telemetry (Watts, Voltage, Current, PF, kWh, daily/monthly/yearly cost estimates, 100 W PC savings ratio, SVG trend chart, and MQTT broker config) |
@@ -72,7 +71,7 @@ Served by whichever Android node holds the subnet HA leader lease (`mdns-respond
 | **Console** | `#broadcast` | Parallel fleet broadcast (`cluster-broadcast`) and score-based workload dispatch (`cluster-dispatch`) |
 | **README** | `#readme` | Live repository `README.md` viewer & editor with sticky desktop TOC, mobile jump index, GFM tables/code/alerts, peer cache sync, and **Audit with AGY** handoff |
 
-On mobile screens (`<= 768px`), Pocket Cloud switches to a 5-slot bottom navigation bar (`Fleet`, `Apps`, `AGY`, `Ideas`, `More`) with slide-up action/log sheets and `16px` inputs to prevent iOS zoom.
+On mobile screens (`<= 768px`), Pocket Cloud switches to a 4-slot bottom navigation bar (`Fleet`, `Apps`, `AGY`, `More`) with slide-up action/log sheets and `16px` inputs to prevent iOS zoom.
 
 ### Authentication & Device Pairing
 
@@ -185,7 +184,7 @@ Mutual-exclusion controllers guarantee **at most one active instance runs cluste
 `cluster-agent` on the workstation (`workstation-1`) wraps the local `agy` CLI (`--output-format stream-json`) and federates it securely to every node in the cluster (including roaming phones over Tailscale):
 - **Live Streaming & Persistent Sessions**: Up to 50 saved sessions (`~/.cluster/agy-sessions.json`) with SSE tool-call badges, cancellation, and per-model `/usage` quota tracking (`5h` and `weekly` reset windows).
 - **Conditional Cluster Context**: Injects live fleet/node/invariant background context only when prompts mention Pocket Cloud or infrastructure topics (with a 5-minute per-session cooldown) so general coding prompts stay completely clean.
-- **Headless Worker Queue**: Enqueue background tasks (`--mode plan|auto|safe`) from UI, CLI, or MCP; jobs linked to an `--idea <id>` automatically post their summary back onto the Brainstorm thread on completion.
+- **Headless Worker Queue**: Enqueue background tasks (`--mode plan|auto|safe`) from UI, CLI, or MCP.
 
 ```bash
 ./scripts/clusterctl agy info
@@ -193,7 +192,7 @@ Mutual-exclusion controllers guarantee **at most one active instance runs cluste
 ./scripts/clusterctl agy usage --refresh
 ./scripts/clusterctl agy workspaces
 ./scripts/clusterctl agy ask --workspace pocket-cloud "Audit startup scripts"
-./scripts/clusterctl agy queue add --idea idea-voice-pipeline --mode plan "Draft Whisper/Piper deployment plan"
+./scripts/clusterctl agy queue add --mode plan "Draft Whisper/Piper deployment plan"
 ```
 
 ### AI Self-Healing Guardian (`agent/guardian.js`)
@@ -284,9 +283,8 @@ Take any non-singleton Android node on the road while keeping access to the enti
 ./scripts/clusterctl service <node> <name> <start|stop|restart|enable|disable|status>
 ./scripts/clusterctl logs <node> <service> [--lines 100]
 
-# Power & Brainstorm
+# Power
 ./scripts/clusterctl energy [refresh | config --host 100.64.0.12 --port 1883 --topic zigbee2mqtt/cluster-power --rate 0.16]
-./scripts/clusterctl ideas [list | add "<title>" | comment <id> "<text>" | status <id> <status> | vote <id>]
 
 # Hardware, Android UI & Bluetooth Mesh
 ./scripts/clusterctl hardware <node> <locate|torch|vibrate|tts|camera|sensors|wifi-scan|tailscale> [json]
@@ -324,7 +322,6 @@ Configure `node /path/to/pocket-cloud/controller/mcp-server.js` as a stdio MCP s
 | `cluster_verify` | Deterministic end-to-end cluster, auth, HA failover, BT mesh, and MCP verification |
 | `cluster_apps` | List hosted apps & Docker containers; deploy catalog apps; start/stop/restart/rollback/env |
 | `cluster_energy` | Read cluster plug Watts/Voltage/Current/kWh/cost, force MQTT refresh, or update broker config |
-| `cluster_ideas` | List, add, comment, update status, vote, or delete shared Brainstorming Lab ideas |
 | `cluster_cleanup` | Reap leaked `termux-api` processes and prune safe caches across nodes |
 | `cluster_agy` | Query AGY Core hosts/models/`usage`/workspaces/sessions, run streaming `ask`, or manage worker queue |
 | `cluster_guardian` | Inspect Guardian health history/runs/cogs, trigger sweeps, configure mode/grace, or accept/reset cogs |
@@ -340,7 +337,7 @@ Configure `node /path/to/pocket-cloud/controller/mcp-server.js` as a stdio MCP s
 ### Public Read-Only & Auth Endpoints
 - `GET /health`, `GET /api/status[?refresh=1]`, `GET /api/ha/beacon`
 - `GET /api/cluster/overview`, `GET /api/cluster/travel`, `GET /api/cluster/apps`, `GET /api/cluster/nodes/:id/details`
-- `GET /api/apps`, `GET /api/docker/containers`, `GET /api/energy`, `GET /api/ideas`
+- `GET /api/apps`, `GET /api/docker/containers`, `GET /api/energy`
 - `GET /api/docs/readme[?localOnly=1]` *(reads live repo `README.md` or federates to AGY/workstation peer, falling back to cache/bundled copy)*
 - `GET /api/agy/{info,models,usage,workspaces,sessions,sessions/:id,queue}`
 - `GET /api/guardian/{status,history,runs}`
@@ -377,11 +374,16 @@ Configure `node /path/to/pocket-cloud/controller/mcp-server.js` as a stdio MCP s
 | Path | Purpose |
 |---|---|
 | [`AGENTS.md`](AGENTS.md) | AI-agent operational runbook, canonical tooling table, and Android 12–15 invariants |
-| [`agent/`](agent/) | Zero-dependency `cluster-agent` (`index.js`, `ui.html`, `agy-core.js`, `guardian.js`, `apps-proxy.js`, `docker-apps.js`, `mqtt-energy.js`, `ideas-store.js`, `VERSION`) |
+| [`agent/`](agent/) | Zero-dependency `cluster-agent` (`index.js`, `ui.html`, `agy-core.js`, `guardian.js`, `apps-proxy.js`, `docker-apps.js`, `mqtt-energy.js`, `VERSION`) |
 | [`android-bridge/`](android-bridge/) | Native `ClusterBridge` v1.1.6 Android APK (`:8765`, BLE + encrypted L2CAP/RFCOMM mesh, Accessibility UI control, Device Owner, silent OTA) |
 | `apps/` (optional local mount) | Standalone companion app repos cloned under `apps/<name>/` (with `pocket-cloud-app.json`) or mapped via `inventory/apps.local.json` |
 | [`controller/`](controller/) | `clusterctl` CLI (`clusterctl.js`), 27-tool `mcp-server.js`, standalone `dashboard.js` (`:9090`), and modular `lib/` (`apps`, `cluster`, `doctor`, `graph`, `ops`, `updater`, `verify`) |
-| [`shared/`](shared/) | Zero-dep CommonJS shared libraries: `event-bus` (`pocketcloud/v1/#`), `media-core` (resume/handoff/targets), and `knowledge-graph` (cached actions & impact analysis) |
+| [`shared/`](shared/) | Zero-dep CommonJS shared libraries: `app-kit`, `ui-kit`, `event-bus` (`pocketcloud/v1/#`), `command-bus`, `context-router`, `media-core`, `knowledge-graph`, `agent-harness`, `ai-eval`, `drive-indexer`, `paper-motion`, `user-twin`, `vault`, `voice-pack` |
+| [`ble-lights/`](ble-lights/), [`tuya-lights/`](tuya-lights/), [`kodi/`](kodi/), [`sjcam-stream/`](sjcam-stream/) | Hardware/media daemons: Surplife BLE light bridge, local Tuya v3.3 AES bridge, Kodi media-caster addon, and Novatek/SJCAM Wi-Fi stream bridge |
+| [`ios/`](ios/) | Pure SwiftUI `PocketCloud` (iOS 16+) & `PocketCloudWatch` (watchOS) companion apps (zero third-party packages) |
+| [`docker/`](docker/) | Self-hosted AI & video stacks (`gpu-ai/`, `gpu-video-gen/`, `llama-rpc/`, `whisper-stt/`) |
+| [`cloudflare/`](cloudflare/) | Stateless `*.pocket-cloud.dev` Cloudflare Worker subdomain router |
+| [`firmware/`](firmware/) | ESP32/ESP32-S3/C6 firmwares (e-paper display, AMOLED watch, BLE proxy, Wi-Fi scout, drone bridge, OBD-II bridge, Whisper mic) |
 | [`.agents/skills/`](.agents/skills/) | Workspace Antigravity skills (`pocket-cloud-ops`, `pocket-cloud-media`, `pocket-cloud-smart-home`) registered via `./scripts/install-agy-tools.sh` |
 | [`scripts/`](scripts/) | Provisioning (`preflight-device.sh`, `scrub-device.sh`, `stage-apks.sh`, `onboard-node.sh`, `onboard-host.sh`, `setup-upstairs-pi3b-sdcard.sh`), AGY integration (`install-agy-tools.sh`), wireless ADB/USB (`pair-wireless-adb.sh`, `upgrade-bridge-usb.sh`, `usb-tether-connect.sh`), ops (`clusterctl`, `cluster-update.sh`, `cluster-rollback.sh`, `verify-cluster.sh`, `node-red-ctl.sh`, `zigbee2mqtt-ctl.sh`, `mqtt-ctl.sh`) |
 | [`templates/`](templates/) | `runit` scripts (`cluster-agent`, `cluster-watchdog`, `mdns-responder`), `systemd` & `launchd` units, macOS media helpers, boot script (`00-server-boot.sh`), `mdns-responder`, `mosquitto`, `ser2net` & `steam-headless` templates |
@@ -397,3 +399,36 @@ Configure `node /path/to/pocket-cloud/controller/mcp-server.js` as a stdio MCP s
 | [`docs/09-house-ecosystem-and-home-hub.md`](docs/09-house-ecosystem-and-home-hub.md) | Phase 9 — House Ecosystem Architecture & Home Hub Guide |
 | [`docs/10-mqtt-profiler-and-usage-intelligence.md`](docs/10-mqtt-profiler-and-usage-intelligence.md) | Phase 10 — MQTT Profiler & Human Behavioral Intelligence |
 | [`docs/11-media-bus-and-knowledge-graph.md`](docs/11-media-bus-and-knowledge-graph.md) | Phase 11 — MQTT Event Bus, Media Core, Knowledge Graph & AGY Skills |
+
+### Standalone Public Companion Repositories
+
+| Repository | Purpose |
+|---|---|
+| [`pocket-cloud-pocket-call`](https://github.com/tekjanson/pocket-cloud-pocket-call) | Full-duplex voice copilot line (Polly, Kokoro TTS, Whisper STT, async worker dispatch) |
+| [`pocket-cloud-even-caster`](https://github.com/tekjanson/pocket-cloud-even-caster) | Even Realities G2 generative AGY HUD, RTMP/Frigate video caster & EvenHub app |
+| [`pocket-cloud-video-studio`](https://github.com/tekjanson/pocket-cloud-video-studio) | Agentic YouTube Video Studio with GPU voice cloning & 2.5D articulated physics/animation |
+| [`pocket-cloud-cad-studio`](https://github.com/tekjanson/pocket-cloud-cad-studio) | Parametric 3D CAD Studio (`build123d` + `print_kit` DFM + Three.js viewer) |
+| [`pocket-cloud-knowledge-graph`](https://github.com/tekjanson/pocket-cloud-knowledge-graph) | Systems knowledge graph, impact analysis & dependency explorer |
+| [`pocket-cloud-home-hub`](https://github.com/tekjanson/pocket-cloud-home-hub) | Local-first smart-home overlay for Zigbee2MQTT, locks, cameras & critical plug guards |
+| [`pocket-cloud-agent-studio`](https://github.com/tekjanson/pocket-cloud-agent-studio) | Event-driven MQTT agent builder, autonomous workflows & cadence metrics |
+| [`pocket-cloud-remote-caster`](https://github.com/tekjanson/pocket-cloud-remote-caster) | LinknLink & IR/RF universal remote studio, signal lab & sensor bridge |
+| [`pocket-cloud-drone-caster`](https://github.com/tekjanson/pocket-cloud-drone-caster) | Wired dual ATOM Echo Wi-Fi drone controller, live FPV & G2 stream |
+| [`pocket-cloud-riddles-diary`](https://github.com/tekjanson/pocket-cloud-riddles-diary) | Floating e-ink parchment AI notebook for Onyx Boox & Android |
+| [`pocket-cloud-sound-caster`](https://github.com/tekjanson/pocket-cloud-sound-caster) | Whole-house Google Cast speaker & local intercom controller |
+| [`pocket-cloud-media-caster`](https://github.com/tekjanson/pocket-cloud-media-caster) | Unified local TV remote & streaming target handoff |
+| [`pocket-cloud-disc-caster`](https://github.com/tekjanson/pocket-cloud-disc-caster) | Optical disc streaming & playback controller |
+| [`pocket-cloud-game-caster`](https://github.com/tekjanson/pocket-cloud-game-caster) | Dynamic local game streaming & Stadia gamepad routing |
+| [`pocket-cloud-paper-caster`](https://github.com/tekjanson/pocket-cloud-paper-caster) | Live e-paper dashboard composer & ESP32 display renderer |
+| [`pocket-cloud-mqtt-profiler`](https://github.com/tekjanson/pocket-cloud-mqtt-profiler) | Local MQTT telemetry recorder & behavioral context profiler |
+| [`pocket-cloud-vision-lab`](https://github.com/tekjanson/pocket-cloud-vision-lab) | On-device Android computer vision & VLM workbench |
+| [`pocket-cloud-esp-flasher`](https://github.com/tekjanson/pocket-cloud-esp-flasher) | Cluster & browser Web Serial / OTA ESP32 firmware flasher |
+| [`pocket-cloud-work-timeline`](https://github.com/tekjanson/pocket-cloud-work-timeline) | Cross-repo git & release timeline stitched into the Knowledge Graph |
+| [`pocket-cloud-qa-recon`](https://github.com/tekjanson/pocket-cloud-qa-recon) | Reverse-engineer products/APIs into requirements & QA matrices |
+| [`pocket-cloud-site-pulse`](https://github.com/tekjanson/pocket-cloud-site-pulse) | Cloudflare GraphQL traffic analytics & Waymark blog syndication dashboard |
+| [`pocket-cloud-christmas-caster`](https://github.com/tekjanson/pocket-cloud-christmas-caster) | Holiday lights, Govee, music, fireplace & 6-button panel studio |
+| [`pocket-cloud-game-studio`](https://github.com/tekjanson/pocket-cloud-game-studio) | Game Studio org hub, TV launcher & pitch backlog |
+| [`pocket-cloud-chrono-spark`](https://github.com/tekjanson/pocket-cloud-chrono-spark) | Chrono-Spark 3D sky-platformer action RPG |
+| [`pocket-cloud-g2-brick-breaker`](https://github.com/tekjanson/pocket-cloud-g2-brick-breaker) | Minimalist Brick Breaker game for Even Realities G2 (EvenHub) |
+| [`pocket-cloud-civic-voice`](https://github.com/tekjanson/pocket-cloud-civic-voice) | Democracy.io civic voice MCP server, CLI & stance bank |
+| [`Waymark`](https://github.com/tekjanson/Waymark) | Turn Google Sheets into interactive tools (checklists, kanban, blogs, trackers) |
+| [`blink-the-end`](https://github.com/tekjanson/blink-the-end) | 2D action roguelite + wetware deck duel + Android/iOS app |

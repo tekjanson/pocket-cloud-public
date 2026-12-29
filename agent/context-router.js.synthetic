@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "cluster-agent-context-router",
+      "user_intent": "Route AI envelopes across voice fast-path, warm AGY pool, local Ollama, and full AGY sessions with SSE and MQTT fan-out",
+      "trigger": "http.post_api_ai_route",
+      "steps": [
+        "validate:normalize_envelope_and_resolve_thread",
+        "external:dispatch_tier_backend_and_stream_events",
+        "emit:persist_turns_and_fanout_reply_sinks"
+      ],
+      "outcome": "All cluster surfaces share persistent threads and live handoffs"
+    }
+  ]
+}

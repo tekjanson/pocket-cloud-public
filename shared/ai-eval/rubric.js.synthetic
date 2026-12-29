@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "ai-eval-rubric",
+      "user_intent": "Score AI interactions deterministically for hygiene, latency, privacy, and human-feel rubric weights",
+      "trigger": "eval.run_deterministic_checks",
+      "steps": [
+        "validate:check_meta_markdown_arrow_and_filler_leaks",
+        "transform:compute_echo_budget_and_weighted_rubric_score",
+        "emit:return_structured_violations_and_composite"
+      ],
+      "outcome": "Every evaluated turn has objective pass/fail hygiene checks and surface-weighted human-feel scores"
+    }
+  ]
+}

@@ -608,7 +608,7 @@ function scoreUpstreamCandidate(inst, selfNodeId) {
   return score;
 }
 
-function selectUpstream(app, selfNodeId, selfServices = [], selfLanIp = null) {
+function selectUpstream(app, selfNodeId, selfServices = [], selfLanIp = null, selfHasTailscale = true) {
   if (!app || !app.port) return null;
   const insts = Array.isArray(app.instances) ? app.instances : [];
   const selfSvc = (selfServices || []).find((s) => s && s.name === app.name);
@@ -626,9 +626,17 @@ function selectUpstream(app, selfNodeId, selfServices = [], selfLanIp = null) {
         return { nodeId: selfNodeId, host: "127.0.0.1", port: app.port };
       }
       const sameNet = Boolean(selfLanIp && inst.lanIp && sameIpv4Subnet(selfLanIp, inst.lanIp));
-      const host = sameNet
-        ? inst.lanIp || inst.tailscaleIp
-        : inst.tailscaleIp || (inst.via && inst.via !== "local" && inst.via !== "bluetooth" ? inst.via : null) || inst.lanIp;
+      const nonTsVia =
+        inst.via &&
+        inst.via !== "local" &&
+        inst.via !== "bluetooth" &&
+        !/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(inst.via)
+          ? inst.via
+          : null;
+      const host =
+        sameNet || !selfHasTailscale
+          ? inst.lanIp || nonTsVia || inst.tailscaleIp
+          : inst.tailscaleIp || (inst.via && inst.via !== "local" && inst.via !== "bluetooth" ? inst.via : null) || inst.lanIp;
       if (host) {
         return { nodeId: inst.nodeId, host, port: app.port };
       }
@@ -677,43 +685,103 @@ function buildForwardHeaders(req, app, upstream) {
 function proxyHttpRequest(req, res, upstream, targetPath, app, haHostname, agentPort) {
   const headers = buildForwardHeaders(req, app, upstream);
   delete headers.upgrade;
-  const proxyReq = http.request(
+  const isSseRequest = String((req.headers && req.headers.accept) || "").toLowerCase().includes("text/event-stream");
+  let upstreamRes = null;
+  let cleanedUp = false;
+  let proxyReq = null;
+
+  const cleanupUpstream = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (upstreamRes && !upstreamRes.destroyed) {
+      try {
+        upstreamRes.destroy();
+      } catch {}
+    }
+    if (proxyReq && !proxyReq.destroyed) {
+      try {
+        proxyReq.destroy();
+      } catch {}
+    }
+  };
+
+  proxyReq = http.request(
     {
       hostname: upstream.host,
       port: upstream.port,
       path: targetPath,
       method: req.method,
       headers,
-      agent: proxyHttpAgent,
-      timeout: 30000,
+      agent: isSseRequest ? false : proxyHttpAgent,
+      timeout: /\/api\/(?:voice|scribe|v1(?:\/|$)|chat\/completions|colab\/|veo\/|projects\/[^/]+\/(?:build|colab|veo|assets))/.test(targetPath) ? 180000 : 30000,
     },
     (proxyRes) => {
-      if (String(proxyRes.headers["content-type"] || "").toLowerCase().includes("text/event-stream")) {
+      upstreamRes = proxyRes;
+      if (cleanedUp) {
+        try {
+          proxyRes.destroy();
+        } catch {}
+        return;
+      }
+      const isSse = String(proxyRes.headers["content-type"] || "").toLowerCase().includes("text/event-stream");
+      if (isSse) {
         proxyReq.setTimeout(0);
         if (res.socket && typeof res.socket.setTimeout === "function") {
           res.socket.setTimeout(0);
         }
+        if (proxyRes.socket && typeof proxyRes.socket.setTimeout === "function") {
+          proxyRes.socket.setTimeout(0);
+        }
       }
-      const outHeaders = { ...proxyRes.headers };
-      delete outHeaders["transfer-encoding"];
+      proxyRes.on("error", () => {
+        try {
+          if (!res.writableEnded) res.destroy();
+        } catch {}
+        cleanupUpstream();
+      });
+      const outHeaders = {};
+      const hopByHopRes = new Set([
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+      ]);
+      for (const [k, v] of Object.entries(proxyRes.headers || {})) {
+        if (!hopByHopRes.has(k.toLowerCase())) outHeaders[k] = v;
+      }
       outHeaders["x-pocket-cloud-upstream"] = upstream.nodeId;
+      if (isSse) {
+        outHeaders["x-accel-buffering"] = "no";
+      }
       res.writeHead(proxyRes.statusCode || 502, outHeaders);
+      if (isSse && typeof res.flushHeaders === "function") {
+        res.flushHeaders();
+      }
       proxyRes.pipe(res);
     }
   );
   const onClientClose = () => {
     if (!res.writableEnded) {
-      try {
-        proxyReq.destroy();
-      } catch {}
+      cleanupUpstream();
     }
   };
   res.once("close", onClientClose);
-  res.once("finish", () => res.removeListener("close", onClientClose));
+  res.once("error", cleanupUpstream);
+  req.once("aborted", cleanupUpstream);
+  res.once("finish", () => {
+    res.removeListener("close", onClientClose);
+    res.removeListener("error", cleanupUpstream);
+    req.removeListener("aborted", cleanupUpstream);
+  });
   proxyReq.on("timeout", () => {
     proxyReq.destroy(new Error("Upstream timed out"));
   });
   proxyReq.on("error", (err) => {
+    if (cleanedUp) return;
     if (!res.headersSent) {
       sendAppUnavailable(res, app, haHostname, agentPort, `Upstream ${upstream.nodeId} (${upstream.host}:${upstream.port}) error: ${err.message}`);
     } else {

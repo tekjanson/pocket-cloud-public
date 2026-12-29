@@ -1,0 +1,16 @@
+{
+  "workflows": [
+    {
+      "id": "user-twin-playbook",
+      "user_intent": "Summarize mined sessions, distill domain behavioral playbooks, and export ChatML LoRA training data",
+      "trigger": "twin.distill_playbook",
+      "steps": [
+        "setup:query_interaction_stats_and_pushback_signals",
+        "transform:generate_markdown_session_review_report",
+        "external:refine_domain_expectations_via_local_ollama_with_fallback",
+        "emit:write_playbook_json_markdown_and_lora_jsonl"
+      ],
+      "outcome": "Actionable per-domain behavioral rules and optional QLoRA fine-tuning dataset"
+    }
+  ]
+}

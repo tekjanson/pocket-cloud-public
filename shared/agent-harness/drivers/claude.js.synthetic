@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "agent-harness-claude-driver",
+      "user_intent": "Translate Pocket Cloud agent requests into Claude Code CLI arguments, stream-json events, and transcript recovery",
+      "trigger": "harness.claude_driver",
+      "steps": [
+        "validate:resolve_claude_binary_and_build_cli_args",
+        "external:parse_claude_stream_json_and_json_prompt_output",
+        "emit:normalized_harness_events_and_session_recovery"
+      ],
+      "outcome": "Claude Code CLI integrates cleanly as a hot-swappable Pocket Cloud agent harness"
+    }
+  ]
+}

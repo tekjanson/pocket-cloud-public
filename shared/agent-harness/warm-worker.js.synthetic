@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "agent-harness-warm-worker-pool",
+      "user_intent": "Manage persistent streaming or per-turn agent CLI workers with hot-swap, queueing, and barge-in",
+      "trigger": "harness.warm_worker_run_turn",
+      "steps": [
+        "validate:resolve_active_harness_driver_and_worker_key",
+        "external:spawn_or_reuse_cli_worker_and_stream_events",
+        "emit:return_turn_response_and_conversation_id"
+      ],
+      "outcome": "Voice, diary, and cluster fast-turn surfaces work uniformly across any registered harness"
+    }
+  ]
+}

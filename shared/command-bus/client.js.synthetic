@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "command-bus-client",
+      "user_intent": "Provide a uniform HTTP client for surfaces and apps to query the command catalog, resolve intents, dispatch commands, and read history",
+      "trigger": "client.dispatch",
+      "steps": [
+        "setup:configure_cluster_agent_url_token_and_surface",
+        "transform:attach_surface_source_and_dispatch_payload",
+        "emit:return_parsed_catalog_resolution_or_command_reply"
+      ],
+      "outcome": "Surfaces invoke cluster capabilities through one consistent client SDK"
+    }
+  ]
+}

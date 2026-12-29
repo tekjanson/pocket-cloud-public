@@ -3,8 +3,65 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
-const { GRAPH_VERSION, isCriticalDeviceTarget, slugify } = require("./schema");
+const { GRAPH_VERSION, isCriticalDeviceTarget, schemaRegistry, slugify } = require("./schema");
 const { BUILTIN_ACTIONS } = require("./builtin-actions");
+const { createSqliteIndex } = require("./sqlite-index");
+const { createSqliteGraphStore } = require("./sqlite-store");
+
+function cosineSimilarity(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length === 0 || a.length !== b.length) return 0;
+  let dot = 0;
+  let magA = 0;
+  let magB = 0;
+  for (let i = 0; i < a.length; i++) {
+    const va = Number(a[i]) || 0;
+    const vb = Number(b[i]) || 0;
+    dot += va * vb;
+    magA += va * va;
+    magB += vb * vb;
+  }
+  const denom = Math.sqrt(magA) * Math.sqrt(magB);
+  return denom > 0 ? dot / denom : 0;
+}
+
+function matchesNodeFilter(node, filter = {}) {
+  if (!node) return false;
+  if (filter.type && node.type !== filter.type) return false;
+  if (filter.namespace) {
+    const ns = node.namespace || schemaRegistry.inferNamespace(node.type);
+    if (ns !== filter.namespace) return false;
+  }
+  if (filter.privacyMax) {
+    const priv = node.privacyScope || schemaRegistry.inferPrivacyScope(node.type, node.attrs);
+    if (!schemaRegistry.isAllowedPrivacy(priv, filter.privacyMax)) return false;
+  }
+  if (filter.verified !== undefined && Boolean(node.verified) !== Boolean(filter.verified)) return false;
+  if (filter.tag && !(node.tags || []).includes(filter.tag)) return false;
+  if (filter.attrs && typeof filter.attrs === "object") {
+    for (const [k, v] of Object.entries(filter.attrs)) {
+      if (!node.attrs || node.attrs[k] !== v) return false;
+    }
+  }
+  if (filter.query) {
+    const q = String(filter.query).trim().toLowerCase();
+    const hay = [
+      node.id,
+      node.label,
+      node.type,
+      ...(node.aliases || []),
+      ...(node.tags || []),
+      node.attrs && node.attrs.description,
+      node.attrs && node.attrs.summary,
+      node.attrs && node.attrs.roomId,
+      node.attrs && node.attrs.roomName,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    if (!hay.includes(q)) return false;
+  }
+  return true;
+}
 
 function cloneJson(v) {
   return JSON.parse(JSON.stringify(v));
@@ -106,8 +163,74 @@ class KnowledgeGraphStore {
       process.env.POCKET_CLOUD_GRAPH_PATH ||
       path.resolve(__dirname, "..", "..", ".cluster", "knowledge-graph.json");
     this.filePath = opts.filePath || defaultPath;
+    this.dbPath =
+      opts.dbPath ||
+      process.env.POCKET_CLOUD_GRAPH_DB ||
+      (this.filePath ? this.filePath.replace(/\.(json|db)$/i, "") + ".db" : null);
+    this.mirrorJson =
+      opts.mirrorJson !== undefined
+        ? Boolean(opts.mirrorJson)
+        : process.env.POCKET_CLOUD_GRAPH_MIRROR_JSON !== "0";
+    this.disableSqliteStore = Boolean(opts.disableSqliteStore);
+    this._sqliteStore =
+      !this.disableSqliteStore && this.dbPath ? createSqliteGraphStore(this.dbPath) : null;
+    this.disableSqliteIndex = Boolean(opts.disableSqliteIndex);
+    this.sqliteDbPath = opts.sqliteDbPath || (this.filePath ? this.filePath.replace(/\.json$/i, "") + ".sqlite" : null);
+    this._sqliteIndex =
+      (!this._sqliteStore || !this._sqliteStore.isAvailable()) && !this.disableSqliteIndex && this.sqliteDbPath
+        ? createSqliteIndex(this.sqliteDbPath)
+        : null;
     this.state = createEmptyGraphState();
+    this._edgeIndexById = new Map();
+    this._dirty = false;
     this._loaded = false;
+  }
+
+  _rebuildEdgeIndex() {
+    this._edgeIndexById.clear();
+    const edges = Array.isArray(this.state.edges) ? this.state.edges : [];
+    for (let i = 0; i < edges.length; i++) {
+      if (edges[i] && edges[i].id) {
+        this._edgeIndexById.set(edges[i].id, i);
+      }
+    }
+  }
+
+  _hydrateStateObject(parsed) {
+    return {
+      ...createEmptyGraphState(),
+      ...parsed,
+      nodes: parsed.nodes && typeof parsed.nodes === "object" ? parsed.nodes : {},
+      edges: Array.isArray(parsed.edges) ? parsed.edges : [],
+      actions: parsed.actions && typeof parsed.actions === "object" ? parsed.actions : {},
+      inferences: {
+        ...createEmptyInferences(),
+        ...(parsed.inferences && typeof parsed.inferences === "object" ? parsed.inferences : {}),
+      },
+      versionControl: {
+        ...createEmptyVersionControl(),
+        ...(parsed.versionControl && typeof parsed.versionControl === "object" ? parsed.versionControl : {}),
+      },
+      history: Array.isArray(parsed.history) ? parsed.history : [],
+      overrides: {
+        ...createEmptyOverrides(),
+        ...(parsed.overrides && typeof parsed.overrides === "object" ? parsed.overrides : {}),
+        nodePatches:
+          parsed.overrides && parsed.overrides.nodePatches && typeof parsed.overrides.nodePatches === "object"
+            ? parsed.overrides.nodePatches
+            : {},
+        addedNodes:
+          parsed.overrides && parsed.overrides.addedNodes && typeof parsed.overrides.addedNodes === "object"
+            ? parsed.overrides.addedNodes
+            : {},
+        addedEdges:
+          parsed.overrides && Array.isArray(parsed.overrides.addedEdges) ? parsed.overrides.addedEdges : [],
+        removedEdges:
+          parsed.overrides && Array.isArray(parsed.overrides.removedEdges) ? parsed.overrides.removedEdges : [],
+        dismissedProposals:
+          parsed.overrides && Array.isArray(parsed.overrides.dismissedProposals) ? parsed.overrides.dismissedProposals : [],
+      },
+    };
   }
 
   ensureLoaded() {
@@ -120,49 +243,36 @@ class KnowledgeGraphStore {
   load() {
     this._loaded = true;
     try {
-      if (fs.existsSync(this.filePath)) {
+      if (this._sqliteStore && this._sqliteStore.hasData()) {
+        const sqlState = this._sqliteStore.loadState();
+        if (sqlState && typeof sqlState === "object") {
+          this.state = this._hydrateStateObject(sqlState);
+          this._rebuildEdgeIndex();
+          this._dirty = false;
+          return this.state;
+        }
+      }
+    } catch {}
+    try {
+      if (this.filePath && fs.existsSync(this.filePath)) {
         const raw = fs.readFileSync(this.filePath, "utf8");
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === "object") {
-          this.state = {
-            ...createEmptyGraphState(),
-            ...parsed,
-            nodes: parsed.nodes && typeof parsed.nodes === "object" ? parsed.nodes : {},
-            edges: Array.isArray(parsed.edges) ? parsed.edges : [],
-            actions: parsed.actions && typeof parsed.actions === "object" ? parsed.actions : {},
-            inferences: {
-              ...createEmptyInferences(),
-              ...(parsed.inferences && typeof parsed.inferences === "object" ? parsed.inferences : {}),
-            },
-            versionControl: {
-              ...createEmptyVersionControl(),
-              ...(parsed.versionControl && typeof parsed.versionControl === "object" ? parsed.versionControl : {}),
-            },
-            history: Array.isArray(parsed.history) ? parsed.history : [],
-            overrides: {
-              ...createEmptyOverrides(),
-              ...(parsed.overrides && typeof parsed.overrides === "object" ? parsed.overrides : {}),
-              nodePatches:
-                parsed.overrides && parsed.overrides.nodePatches && typeof parsed.overrides.nodePatches === "object"
-                  ? parsed.overrides.nodePatches
-                  : {},
-              addedNodes:
-                parsed.overrides && parsed.overrides.addedNodes && typeof parsed.overrides.addedNodes === "object"
-                  ? parsed.overrides.addedNodes
-                  : {},
-              addedEdges:
-                parsed.overrides && Array.isArray(parsed.overrides.addedEdges) ? parsed.overrides.addedEdges : [],
-              removedEdges:
-                parsed.overrides && Array.isArray(parsed.overrides.removedEdges) ? parsed.overrides.removedEdges : [],
-              dismissedProposals:
-                parsed.overrides && Array.isArray(parsed.overrides.dismissedProposals) ? parsed.overrides.dismissedProposals : [],
-            },
-          };
+          this.state = this._hydrateStateObject(parsed);
+          this._rebuildEdgeIndex();
+          this._dirty = false;
+          if (this._sqliteStore && this._sqliteStore.isAvailable() && !this._sqliteStore.hasData()) {
+            try {
+              this._sqliteStore.saveState(this.state);
+            } catch {}
+          }
           return this.state;
         }
       }
     } catch {}
     this.state = createEmptyGraphState();
+    this._rebuildEdgeIndex();
+    this._dirty = false;
     this.seedBuiltinActions();
     return this.state;
   }
@@ -170,12 +280,43 @@ class KnowledgeGraphStore {
   save() {
     this.ensureLoaded();
     this.state.updatedAt = new Date().toISOString();
-    const dir = path.dirname(this.filePath);
-    fs.mkdirSync(dir, { recursive: true });
-    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2) + "\n", "utf8");
-    fs.renameSync(tmp, this.filePath);
+    if (this._sqliteStore && this._sqliteStore.isAvailable()) {
+      this._sqliteStore.saveState(this.state);
+    }
+    const shouldWriteJson =
+      (!this._sqliteStore || !this._sqliteStore.isAvailable() || (this.mirrorJson && /\.json$/i.test(this.filePath || "")));
+    if (shouldWriteJson && this.filePath) {
+      const dir = path.dirname(this.filePath);
+      fs.mkdirSync(dir, { recursive: true });
+      const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2) + "\n", "utf8");
+      fs.renameSync(tmp, this.filePath);
+    }
+    this._syncSqliteIndex();
+    this._dirty = false;
     return this.state;
+  }
+
+  _syncSqliteIndex() {
+    if (!this._sqliteIndex || !this._sqliteIndex.isAvailable()) return;
+    try {
+      this._sqliteIndex.rebuild(this.state);
+    } catch {}
+  }
+
+  getStorageStats() {
+    if (this._sqliteStore && this._sqliteStore.isAvailable()) {
+      return this._sqliteStore.getStorageStats();
+    }
+    return {
+      engine: "json-fallback",
+      dbPath: this.filePath,
+      dbSizeBytes: this.filePath && fs.existsSync(this.filePath) ? fs.statSync(this.filePath).size : 0,
+      nodeCount: Object.keys((this.state && this.state.nodes) || {}).length,
+      edgeCount: Array.isArray(this.state && this.state.edges) ? this.state.edges.length : 0,
+      embeddingCount: 0,
+      journalCount: 0,
+    };
   }
 
   seedBuiltinActions() {
@@ -202,47 +343,441 @@ class KnowledgeGraphStore {
     this.ensureLoaded();
     this.state.nodes = {};
     this.state.edges = [];
+    this._edgeIndexById.clear();
+    this._dirty = true;
     this.seedBuiltinActions();
   }
 
-  upsertNode({ id, type, label, aliases = [], tags = [], attrs = {} }) {
+  upsertNode({
+    id,
+    type,
+    label,
+    aliases = [],
+    tags = [],
+    attrs = {},
+    namespace = null,
+    privacyScope = null,
+    source = null,
+    confidence = null,
+    observedAt = null,
+    validFrom = null,
+    validTo = null,
+  }) {
     this.ensureLoaded();
     if (!id || !type) throw new Error("upsertNode requires id and type");
     const prev = this.state.nodes[id];
+    const now = new Date().toISOString();
     const mergedAliases = Array.from(
       new Set([...(prev ? prev.aliases || [] : []), ...(aliases || [])].filter(Boolean).map(String))
     );
     const mergedTags = Array.from(
       new Set([...(prev ? prev.tags || [] : []), ...(tags || [])].filter(Boolean).map(String))
     );
+    const mergedAttrs = { ...(prev ? prev.attrs : {}), ...(attrs || {}) };
+    const resolvedNs = namespace || (prev && prev.namespace) || schemaRegistry.inferNamespace(type);
+    const resolvedPriv =
+      privacyScope ||
+      (prev && prev.privacyScope) ||
+      schemaRegistry.inferPrivacyScope(type, mergedAttrs);
+    const effObserved = observedAt || (prev && prev.observedAt) || now;
     const node = {
       id: String(id),
       type: String(type),
       label: String(label || (prev && prev.label) || id),
       aliases: mergedAliases,
       tags: mergedTags,
-      attrs: { ...(prev ? prev.attrs : {}), ...(attrs || {}) },
-      updatedAt: new Date().toISOString(),
+      namespace: resolvedNs,
+      privacyScope: resolvedPriv,
+      attrs: mergedAttrs,
+      observedAt: effObserved,
+      validFrom: validFrom || (prev && prev.validFrom) || effObserved,
+      validTo: validTo !== undefined && validTo !== null ? validTo : (prev ? prev.validTo ?? null : null),
+      updatedAt: now,
     };
+    const effSource = source || (mergedAttrs && mergedAttrs.source) || (prev && prev.source) || null;
+    if (effSource) node.source = String(effSource);
+    const effConf = confidence !== null && confidence !== undefined ? Number(confidence) : prev ? prev.confidence : undefined;
+    if (effConf !== undefined && Number.isFinite(effConf)) node.confidence = effConf;
     this.state.nodes[node.id] = node;
+    this._dirty = true;
     return node;
   }
 
-  upsertEdge({ from, to, type, attrs = {} }) {
+  upsertEdge({
+    from,
+    to,
+    type,
+    attrs = {},
+    qualifier = null,
+    namespace = null,
+    privacyScope = null,
+    source = null,
+    confidence = null,
+    observedAt = null,
+    validFrom = null,
+    validTo = null,
+  }) {
     this.ensureLoaded();
     if (!from || !to || !type) throw new Error("upsertEdge requires from, to, and type");
-    const id = `${from}|${type}|${to}`;
-    const idx = this.state.edges.findIndex((e) => e.id === id);
+    const id = qualifier ? `${from}|${type}|${to}|${qualifier}` : `${from}|${type}|${to}`;
+    if (this._edgeIndexById.size !== this.state.edges.length) {
+      this._rebuildEdgeIndex();
+    }
+    const idx = this._edgeIndexById.has(id) ? this._edgeIndexById.get(id) : -1;
+    const prev = idx >= 0 ? this.state.edges[idx] : null;
+    const now = new Date().toISOString();
+    const mergedAttrs = { ...(prev ? prev.attrs : {}), ...(attrs || {}) };
+    const fromNode = this.state.nodes[from];
+    const toNode = this.state.nodes[to];
+    const resolvedNs =
+      namespace ||
+      (prev && prev.namespace) ||
+      schemaRegistry.getEdgeTypeMeta(type).namespace ||
+      (fromNode && fromNode.namespace) ||
+      "custom";
+    const resolvedPriv =
+      privacyScope ||
+      (prev && prev.privacyScope) ||
+      ((fromNode && fromNode.privacyScope === "vault") || (toNode && toNode.privacyScope === "vault")
+        ? "vault"
+        : (fromNode && fromNode.privacyScope === "private") || (toNode && toNode.privacyScope === "private")
+          ? "private"
+          : "lan");
+    const effObserved = observedAt || (prev && prev.observedAt) || now;
     const edge = {
       id,
       from: String(from),
       to: String(to),
       type: String(type),
-      attrs: { ...(idx >= 0 ? this.state.edges[idx].attrs : {}), ...(attrs || {}) },
+      namespace: resolvedNs,
+      privacyScope: resolvedPriv,
+      observedAt: effObserved,
+      validFrom: validFrom || (prev && prev.validFrom) || effObserved,
+      validTo: validTo !== undefined ? validTo : prev && prev.validTo !== undefined ? prev.validTo : null,
+      attrs: mergedAttrs,
     };
-    if (idx >= 0) this.state.edges[idx] = edge;
-    else this.state.edges.push(edge);
+    const effSource = source || (mergedAttrs && mergedAttrs.source) || (prev && prev.source) || null;
+    if (effSource) edge.source = String(effSource);
+    const effConf =
+      confidence !== null && confidence !== undefined
+        ? Number(confidence)
+        : mergedAttrs && mergedAttrs.confidence !== undefined
+          ? Number(mergedAttrs.confidence)
+          : prev
+            ? prev.confidence
+            : undefined;
+    if (effConf !== undefined && Number.isFinite(effConf)) edge.confidence = effConf;
+    if (idx >= 0) {
+      this.state.edges[idx] = edge;
+    } else {
+      this._edgeIndexById.set(id, this.state.edges.length);
+      this.state.edges.push(edge);
+    }
+    this._dirty = true;
     return edge;
+  }
+
+  isEdgeActiveAt(edge, asOf = null) {
+    if (!edge) return false;
+    const ts = asOf ? String(asOf) : null;
+    if (!ts) {
+      return !edge.validTo;
+    }
+    if (edge.validFrom && String(edge.validFrom) > ts) return false;
+    if (edge.validTo && String(edge.validTo) <= ts) return false;
+    return true;
+  }
+
+  retireEdge(edgeId, { validTo = null, supersededBy = null, reason = null } = {}) {
+    this.ensureLoaded();
+    const edge = (this.state.edges || []).find((e) => e.id === edgeId);
+    if (!edge) return null;
+    edge.validTo = validTo || new Date().toISOString();
+    if (supersededBy) edge.supersededBy = String(supersededBy);
+    if (reason) edge.retiredReason = String(reason);
+    this._dirty = true;
+    return edge;
+  }
+
+  searchFts(query, opts = {}) {
+    this.ensureLoaded();
+    if (this._sqliteStore && this._sqliteStore.isAvailable() && this._sqliteStore.hasData()) {
+      const hits = this._sqliteStore.searchFts(query, opts);
+      if (hits.length > 0) return hits;
+    }
+    if (this._sqliteIndex && this._sqliteIndex.isAvailable()) {
+      const hits = this._sqliteIndex.search(query, opts);
+      if (hits.length > 0) return hits;
+    }
+    const privacyMax = opts.privacyMax || "vault";
+    const limit = Math.max(1, Number(opts.limit) || 25);
+    const nodes = this.findNodes({ type: opts.type || null, query, limit: limit * 2 }).filter((n) => {
+      const ns = n.namespace || schemaRegistry.inferNamespace(n.type);
+      const priv = n.privacyScope || schemaRegistry.inferPrivacyScope(n.type, n.attrs);
+      if (opts.namespace && ns !== opts.namespace) return false;
+      return schemaRegistry.isAllowedPrivacy(priv, privacyMax);
+    });
+    return nodes.slice(0, limit).map((n) => ({
+      id: n.id,
+      type: n.type,
+      label: n.label,
+      namespace: n.namespace || schemaRegistry.inferNamespace(n.type),
+      privacyScope: n.privacyScope || schemaRegistry.inferPrivacyScope(n.type, n.attrs),
+      verified: Boolean(n.verified),
+      score: 0.5,
+    }));
+  }
+
+  queryPattern({ nodeFilter = {}, hops = [], asOf = null, privacyMax = "vault", namespace = null, limit = 50 } = {}) {
+    this.ensureLoaded();
+    const maxMatches = Math.max(1, Math.min(Number(limit) || 50, 200));
+    const seedFilter = { ...nodeFilter, privacyMax };
+    if (namespace && !seedFilter.namespace) seedFilter.namespace = namespace;
+    const seeds = Object.values(this.state.nodes || {}).filter((n) => matchesNodeFilter(n, seedFilter));
+
+    let frontier = seeds.map((s) => ({ seed: s, current: s, path: [] }));
+    for (const hop of Array.isArray(hops) ? hops : []) {
+      const nextFrontier = [];
+      const dir = hop.direction || "out";
+      const edgeType = hop.edgeType || null;
+      const targetFilter = { ...(hop.targetFilter || {}), privacyMax };
+      for (const item of frontier) {
+        for (const e of this.state.edges || []) {
+          if (edgeType && e.type !== edgeType) continue;
+          if (!this.isEdgeActiveAt(e, asOf)) continue;
+          const ePriv = e.privacyScope || "private";
+          if (!schemaRegistry.isAllowedPrivacy(ePriv, privacyMax)) continue;
+          const matchOut = (dir === "out" || dir === "both") && e.from === item.current.id;
+          const matchIn = (dir === "in" || dir === "both") && e.to === item.current.id;
+          if (!matchOut && !matchIn) continue;
+          const nextId = matchOut ? e.to : e.from;
+          const nextNode = this.state.nodes[nextId];
+          if (!matchesNodeFilter(nextNode, targetFilter)) continue;
+          nextFrontier.push({
+            seed: item.seed,
+            current: nextNode,
+            path: [...item.path, { edge: e, node: nextNode }],
+          });
+        }
+      }
+      frontier = nextFrontier;
+      if (!frontier.length) break;
+    }
+
+    const matches = frontier.slice(0, maxMatches).map((m) => ({
+      seed: m.seed,
+      target: m.current,
+      path: m.path,
+    }));
+    return { count: matches.length, matches };
+  }
+
+  compileContext({
+    query = "",
+    surface = "general",
+    namespaces = null,
+    privacyMax = "lan",
+    tokenBudget = 1200,
+    asOf = null,
+    includeHistorical = false,
+    queryVector = null,
+    vectorLookup = null,
+    discourseStore = null,
+    codeStore = null,
+    codeVectorHits = [],
+    resolvedBridges = [],
+  } = {}) {
+    this.ensureLoaded();
+    const budget = Math.max(100, Number(tokenBudget) || 1200);
+    const nsSet = Array.isArray(namespaces) && namespaces.length ? new Set(namespaces) : null;
+    const terms = String(query || "")
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((t) => t.length >= 2);
+
+    const ftsScores = new Map();
+    if (query) {
+      for (const hit of this.searchFts(query, { privacyMax, limit: 60 })) {
+        ftsScores.set(hit.id, hit.score);
+      }
+    }
+
+    const candidates = [];
+    for (const node of Object.values(this.state.nodes || {})) {
+      const ns = node.namespace || schemaRegistry.inferNamespace(node.type);
+      const priv = node.privacyScope || schemaRegistry.inferPrivacyScope(node.type, node.attrs);
+      if (nsSet && !nsSet.has(ns)) continue;
+      if (!schemaRegistry.isAllowedPrivacy(priv, privacyMax)) continue;
+
+      let score = ftsScores.get(node.id) || 0;
+      if (terms.length > 0) {
+        const hay = [
+          node.id,
+          node.label,
+          node.type,
+          ...(node.aliases || []),
+          ...(node.tags || []),
+          node.attrs && node.attrs.description,
+          node.attrs && node.attrs.summary,
+          node.attrs && node.attrs.content,
+          node.attrs && node.attrs.roomName,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        for (const t of terms) {
+          if (hay.includes(t)) score += node.label.toLowerCase().includes(t) ? 1.2 : 0.6;
+        }
+      } else {
+        score += 0.25;
+      }
+      if (Array.isArray(queryVector)) {
+        const vec = (typeof vectorLookup === "function" ? vectorLookup(node.id) : null) || (node.attrs && node.attrs.embedding);
+        if (Array.isArray(vec)) {
+          const cos = cosineSimilarity(queryVector, vec);
+          if (cos > 0.45) score += (cos - 0.42) * 8.0;
+        }
+      }
+      if (node.verified && (score > 0 || terms.length === 0)) score += 0.15;
+      const lifecycle = node.attrs && node.attrs.lifecycle;
+      const labelLower = String(node.label || "").toLowerCase();
+      const explicitLabelHit = terms.length > 0 && terms.some((t) => labelLower.includes(t));
+      if (!includeHistorical && lifecycle === "historical" && !explicitLabelHit) {
+        continue;
+      }
+      const rel = Number(
+        node.attrs && node.attrs.relevanceScore != null ? node.attrs.relevanceScore : 1
+      );
+      if (score > 0 || terms.length === 0) {
+        const weightedScore = score * (0.35 + 0.65 * Math.max(0.05, Math.min(1, rel)));
+        candidates.push({ node, score: weightedScore });
+      }
+    }
+
+    candidates.sort((a, b) => b.score - a.score || a.node.id.localeCompare(b.node.id));
+
+    const selectedNodes = [];
+    const selectedIds = new Set();
+    let usedTokens = 40;
+    let omittedCount = 0;
+
+    for (const { node, score } of candidates) {
+      const compact = {
+        id: node.id,
+        type: node.type,
+        label: node.label,
+        namespace: node.namespace || schemaRegistry.inferNamespace(node.type),
+        privacyScope: node.privacyScope || schemaRegistry.inferPrivacyScope(node.type, node.attrs),
+        verified: Boolean(node.verified),
+        score: Number(score.toFixed(3)),
+        summary: (node.attrs && (node.attrs.summary || node.attrs.description || node.attrs.content || node.notes)) || null,
+      };
+      const cost = Math.ceil(JSON.stringify(compact).length / 4);
+      if (usedTokens + cost > budget) {
+        omittedCount += 1;
+        continue;
+      }
+      usedTokens += cost;
+      selectedNodes.push(compact);
+      selectedIds.add(node.id);
+    }
+
+    const selectedEdges = [];
+    for (const e of this.state.edges || []) {
+      if (!selectedIds.has(e.from) && !selectedIds.has(e.to)) continue;
+      if (!this.isEdgeActiveAt(e, asOf)) continue;
+      const ePriv = e.privacyScope || "private";
+      if (!schemaRegistry.isAllowedPrivacy(ePriv, privacyMax)) continue;
+      const fromNode = this.state.nodes[e.from];
+      const toNode = this.state.nodes[e.to];
+      if (!fromNode || !toNode) continue;
+      if (!schemaRegistry.isAllowedPrivacy(fromNode.privacyScope || schemaRegistry.inferPrivacyScope(fromNode.type, fromNode.attrs), privacyMax)) continue;
+      if (!schemaRegistry.isAllowedPrivacy(toNode.privacyScope || schemaRegistry.inferPrivacyScope(toNode.type, toNode.attrs), privacyMax)) continue;
+      const edgeCost = 18;
+      if (usedTokens + edgeCost > budget) break;
+      usedTokens += edgeCost;
+      selectedEdges.push({
+        id: e.id,
+        from: e.from,
+        type: e.type,
+        to: e.to,
+        validFrom: e.validFrom || null,
+        validTo: e.validTo || null,
+      });
+    }
+
+    const contextLines = selectedNodes.slice(0, 12).map((n) => {
+      const sum = n.summary ? `: ${String(n.summary).replace(/\s+/g, " ").trim().slice(0, 110)}` : "";
+      return `- [${n.type}] ${n.label}${sum}`;
+    });
+    const cleanResolvedBridges = Array.isArray(resolvedBridges) ? resolvedBridges.filter(Boolean) : [];
+    if (cleanResolvedBridges.length > 0) {
+      contextLines.push(
+        `Resolved Bridges: ${cleanResolvedBridges
+          .slice(0, 4)
+          .map((b) => `"${b.anaphor}" -> "${b.antecedent}" (${b.subtype || "bridge"})`)
+          .join("; ")}`
+      );
+    }
+    const federatedDiscourse = [];
+    if (
+      discourseStore &&
+      typeof discourseStore.searchDiscourse === "function" &&
+      query &&
+      (privacyMax === "private" || privacyMax === "vault")
+    ) {
+      try {
+        const hits = discourseStore.searchDiscourse(query, { limit: 4 }) || [];
+        for (const h of hits) {
+          federatedDiscourse.push(h);
+          contextLines.push(
+            `- [discourse:${h.genre || "doc"}] ${h.title || h.docId}: ${String(h.snippet || h.decontextualizedText || "").replace(/\s+/g, " ").trim().slice(0, 140)}`
+          );
+        }
+      } catch {}
+    }
+    const federatedCode = [];
+    const seenCodeFiles = new Set();
+    if (Array.isArray(codeVectorHits) && codeVectorHits.length > 0) {
+      for (const h of codeVectorHits) {
+        if (!h || !h.filePath || seenCodeFiles.has(h.filePath)) continue;
+        seenCodeFiles.add(h.filePath);
+        federatedCode.push(h);
+      }
+    }
+    if (codeStore && typeof codeStore.searchCode === "function" && query) {
+      try {
+        const hits = codeStore.searchCode(query, { limit: 5 }) || [];
+        for (const h of hits) {
+          if (!h || !h.filePath || seenCodeFiles.has(h.filePath)) continue;
+          seenCodeFiles.add(h.filePath);
+          federatedCode.push({ ...h, matchSource: h.matchSource || "fts" });
+        }
+      } catch {}
+    }
+    for (const h of federatedCode.slice(0, 6)) {
+      contextLines.push(
+        `- [code:${h.lang || "js"}] ${h.filePath} (${h.ownerNodeId}${h.matchSource === "embedding" ? `, sim:${h.score}` : ""}): ${String(h.snippet || h.summary || "").replace(/\s+/g, " ").trim().slice(0, 120)}`
+      );
+    }
+    const contextText = contextLines.join("\n");
+
+    return {
+      surface,
+      privacyMax,
+      namespaces: nsSet ? Array.from(nsSet) : null,
+      tokenBudget: budget,
+      estimatedTokens: usedTokens,
+      nodeCount: selectedNodes.length,
+      edgeCount: selectedEdges.length,
+      omittedCount,
+      contextText,
+      nodes: selectedNodes,
+      edges: selectedEdges,
+      federatedDiscourse,
+      resolvedBridges: cleanResolvedBridges,
+      ...(federatedCode.length ? { codeBridges: federatedCode.slice(0, 8) } : {}),
+    };
   }
 
   getNode(id) {
@@ -250,11 +785,21 @@ class KnowledgeGraphStore {
     return this.state.nodes[id] || null;
   }
 
-  findNodes({ type = null, query = null, room = null, host = null, tag = null, limit = 50 } = {}) {
+  findNodes({
+    type = null,
+    query = null,
+    room = null,
+    host = null,
+    tag = null,
+    lifecycle = null,
+    activeOnly = false,
+    limit = 50,
+  } = {}) {
     this.ensureLoaded();
     const q = query ? String(query).trim().toLowerCase() : "";
     const roomSlug = room ? slugify(room) : null;
     const hostId = host ? String(host).replace(/^host:/, "") : null;
+    const lifecycleFilter = lifecycle ? String(lifecycle).trim().toLowerCase() : null;
     const out = [];
 
     let allowedByRoom = null;
@@ -280,6 +825,9 @@ class KnowledgeGraphStore {
     for (const node of Object.values(this.state.nodes)) {
       if (type && node.type !== type) continue;
       if (tag && !(node.tags || []).includes(tag)) continue;
+      const nodeLifecycle = String((node.attrs && node.attrs.lifecycle) || "active").toLowerCase();
+      if (lifecycleFilter && nodeLifecycle !== lifecycleFilter) continue;
+      if (activeOnly && nodeLifecycle === "historical") continue;
       if (allowedByRoom && !allowedByRoom.has(node.id) && node.attrs.roomId !== roomSlug && node.attrs.roomId !== room) {
         continue;
       }
@@ -296,6 +844,12 @@ class KnowledgeGraphStore {
           node.attrs && node.attrs.roomName,
           node.attrs && node.attrs.entityId,
           node.attrs && node.attrs.lanIp,
+          node.attrs && node.attrs.sheetId,
+          node.attrs && node.attrs.account,
+          node.attrs && node.attrs.description,
+          node.attrs && node.attrs.templateHint,
+          node.attrs && node.attrs.summary,
+          node.attrs && node.attrs.waymarkUrl,
         ]
           .filter(Boolean)
           .join(" ")
@@ -303,15 +857,31 @@ class KnowledgeGraphStore {
         if (!hay.includes(q)) continue;
       }
       out.push(node);
-      if (out.length >= limit) break;
     }
-    return out;
+    if (q || activeOnly) {
+      out.sort((a, b) => {
+        const ra = Number(a.attrs && a.attrs.relevanceScore != null ? a.attrs.relevanceScore : 1);
+        const rb = Number(b.attrs && b.attrs.relevanceScore != null ? b.attrs.relevanceScore : 1);
+        return rb - ra || String(a.id).localeCompare(String(b.id));
+      });
+    }
+    return out.slice(0, limit);
   }
 
-  neighbors(nodeId, { direction = "both", edgeTypes = null, depth = 1 } = {}) {
+  neighbors(nodeId, { direction = "both", edgeTypes = null, depth = 1, useSqlite = true, asOf = null } = {}) {
     this.ensureLoaded();
     const resolvedId = this.resolveNodeId(nodeId);
     if (!resolvedId) return { node: null, neighbors: [], edges: [] };
+    if (
+      useSqlite &&
+      !this._dirty &&
+      this._sqliteStore &&
+      this._sqliteStore.isAvailable() &&
+      this._sqliteStore.hasData()
+    ) {
+      const sqlRes = this._sqliteStore.neighborsRecursive(resolvedId, { depth, direction, edgeTypes, asOf });
+      if (sqlRes && sqlRes.node) return sqlRes;
+    }
     const typeFilter = Array.isArray(edgeTypes) && edgeTypes.length ? new Set(edgeTypes) : null;
     const maxDepth = Math.min(Math.max(Number(depth) || 1, 1), 4);
 
@@ -350,11 +920,21 @@ class KnowledgeGraphStore {
     };
   }
 
-  impactAnalysis(nodeId, { maxDepth = 4 } = {}) {
+  impactAnalysis(nodeId, { maxDepth = 4, useSqlite = true } = {}) {
     this.ensureLoaded();
     const startId = this.resolveNodeId(nodeId);
     if (!startId) {
       return { ok: false, error: `Unknown node '${nodeId}'`, impactedNodes: [], paths: [], criticalWarnings: [] };
+    }
+    if (
+      useSqlite &&
+      !this._dirty &&
+      this._sqliteStore &&
+      this._sqliteStore.isAvailable() &&
+      this._sqliteStore.hasData()
+    ) {
+      const sqlImpact = this._sqliteStore.impactRecursive(startId, { maxDepth });
+      if (sqlImpact && sqlImpact.ok) return sqlImpact;
     }
 
     const impactedMap = new Map();
@@ -445,6 +1025,13 @@ class KnowledgeGraphStore {
       "integration:",
       "automation:",
       "tool:",
+      "discourse_doc:",
+      "doc_entity:",
+      "call_session:",
+      "notebook:",
+      "drive_document:",
+      "waymark_sheet:",
+      "person:",
     ]) {
       if (this.state.nodes[prefix + s]) return prefix + s;
       if (this.state.nodes[prefix + slugify(s)]) return prefix + slugify(s);
@@ -918,6 +1505,7 @@ class KnowledgeGraphStore {
       actionCount: actions.length,
       learnedActionCount: learnedCount,
       sources: this.state.sources,
+      storage: this.getStorageStats(),
     };
   }
 
@@ -985,6 +1573,7 @@ class KnowledgeGraphStore {
           roomName: roomNode ? roomNode.label : node.attrs && node.attrs.roomName,
         };
         this.state.edges = this.state.edges.filter((e) => !(e.from === id && e.type === "LOCATED_IN"));
+        this._rebuildEdgeIndex();
         if (nextRoomId && this.state.nodes[`room:${nextRoomId}`]) {
           this.upsertEdge({ from: id, to: `room:${nextRoomId}`, type: "LOCATED_IN", attrs: { curated: true } });
         }
@@ -996,6 +1585,7 @@ class KnowledgeGraphStore {
     const removedSet = new Set(ov.removedEdges || []);
     if (removedSet.size) {
       this.state.edges = this.state.edges.filter((e) => !removedSet.has(e.id));
+      this._rebuildEdgeIndex();
     }
 
     for (const ce of ov.addedEdges || []) {
@@ -1039,6 +1629,9 @@ class KnowledgeGraphStore {
     this.applyOverrides();
     this.state.fingerprint = this.computeFingerprint();
     this.save();
+    if (this._sqliteStore && this._sqliteStore.isAvailable()) {
+      this._sqliteStore.appendOverrideOp({ actor: "operator", opType: "patch_node", targetId: nodeId, payload: nextPatch });
+    }
     return this.state.nodes[nodeId];
   }
 
@@ -1065,6 +1658,9 @@ class KnowledgeGraphStore {
     }
     this.state.fingerprint = this.computeFingerprint();
     this.save();
+    if (this._sqliteStore && this._sqliteStore.isAvailable()) {
+      this._sqliteStore.appendOverrideOp({ actor: "operator", opType: "add_node", targetId: id, payload: record });
+    }
     return this.state.nodes[id];
   }
 
@@ -1091,6 +1687,9 @@ class KnowledgeGraphStore {
     else ov.addedEdges.push(rec);
     this.applyOverrides();
     this.save();
+    if (this._sqliteStore && this._sqliteStore.isAvailable()) {
+      this._sqliteStore.appendOverrideOp({ actor: "operator", opType: "add_edge", targetId: edgeId, payload: rec });
+    }
     return this.state.edges.find((e) => e.id === edgeId) || rec;
   }
 
@@ -1104,7 +1703,11 @@ class KnowledgeGraphStore {
       ov.removedEdges.push(edgeId);
     }
     this.state.edges = this.state.edges.filter((e) => e.id !== edgeId);
+    this._rebuildEdgeIndex();
     this.save();
+    if (this._sqliteStore && this._sqliteStore.isAvailable()) {
+      this._sqliteStore.appendOverrideOp({ actor: "operator", opType: "remove_edge", targetId: edgeId, payload: { edgeId } });
+    }
     return { ok: true, edgeId };
   }
 

@@ -177,6 +177,7 @@ module.exports = { create${pascal}App };
   <meta name="theme-color" content="#050811" />
   <title>${displayName} · Pocket Cloud</title>
   <link rel="stylesheet" href="./shared-ui/tokens.css" />
+  <link rel="stylesheet" href="./shared-ui/motion.css" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>

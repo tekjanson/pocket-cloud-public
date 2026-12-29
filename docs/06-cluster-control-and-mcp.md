@@ -110,7 +110,6 @@ Workspace skills live under [`.agents/skills/`](../.agents/skills/) (`pocket-clo
 | `cluster_verify` | Deterministic end-to-end cluster, HA failover, BT mesh, and MCP verification |
 | `cluster_apps` | List hosted apps & Docker containers; deploy catalog apps (auto-bumps patch semver by default); bump/start/stop/restart/rollback/env |
 | `cluster_energy` | Live cluster Watts/Voltage/Current/kWh power telemetry |
-| `cluster_ideas` | Read/add/comment/vote on shared Brainstorming Lab ideas |
 | `cluster_cleanup` | Reap leaked processes & prune caches |
 | `cluster_agy` | Query AGY Core hosts/models/usage/sessions and manage headless worker queue |
 | `cluster_guardian` | Inspect Guardian cogs, history, runs, and config |

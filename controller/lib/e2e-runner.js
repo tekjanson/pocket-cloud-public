@@ -6,7 +6,7 @@ const net = require("net");
 const os = require("os");
 const path = require("path");
 const { execFile, execFileSync, spawn } = require("child_process");
-const { REPO_ROOT, resolveSshTarget, runSshCommand, nodeRequest } = require("./cluster");
+const { REPO_ROOT, resolveSshTarget, runSshCommand, nodeRequest, isUserEndpoint } = require("./cluster");
 const { getFleetStatus } = require("./ops");
 
 const DEFAULT_WAYMARK_REPO = process.env.WAYMARK_REPO || path.resolve(REPO_ROOT, "..", "Waymark");
@@ -465,7 +465,8 @@ async function getE2ePoolStatus(opts = {}) {
   const androidEntries = fleet.nodes.filter((n) => {
     const plat = (n.status && n.status.platform) || n.inventory.platform || "android";
     if (plat !== "android") return false;
-    if (filterSet && !filterSet.has(n.nodeId)) return false;
+    if (filterSet) return filterSet.has(n.nodeId);
+    if (isUserEndpoint(n.inventory || n.status || n)) return false;
     return true;
   });
 

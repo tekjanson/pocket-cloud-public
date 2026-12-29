@@ -4,26 +4,48 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { execFileSync } = require("child_process");
-const { filterNodes, nodeRequest, getNode, loadInventory } = require("./cluster");
+const {
+  filterNodes,
+  nodeRequest,
+  getNode,
+  loadInventory,
+  getNodeClass,
+  isUserEndpoint,
+  getPowerMode,
+  getNodePresence,
+} = require("./cluster");
 
 async function getFleetStatus({ nodeId, role } = {}) {
   const nodes = nodeId || role ? filterNodes({ nodeId, role }) : loadInventory().nodes;
   const checks = await Promise.all(
     nodes.map(async (node) => {
+      const nodeClass = getNodeClass(node);
+      const powerMode = getPowerMode(node);
+      const isEndpoint = isUserEndpoint(node);
       try {
         const res = await nodeRequest(node, "GET", "/api/status", null, { timeoutMs: 4000 });
+        const presence = getNodePresence({ online: res.ok, nodeClass, roles: node.roles }).state;
         return {
           nodeId: node.id,
           online: res.ok,
+          nodeClass,
+          powerMode,
+          isEndpoint,
+          presence,
           via: res.via,
           relayNode: res.relayNode || null,
           inventory: node,
           status: res.data,
         };
       } catch (err) {
+        const presence = getNodePresence({ online: false, nodeClass, roles: node.roles }).state;
         return {
           nodeId: node.id,
           online: false,
+          nodeClass,
+          powerMode,
+          isEndpoint,
+          presence,
           inventory: node,
           error: err.message,
         };
@@ -35,10 +57,25 @@ async function getFleetStatus({ nodeId, role } = {}) {
   let totalRamMB = 0;
   let availRamMB = 0;
   let onlineCount = 0;
+  let workerNodes = 0;
+  let onlineWorkerNodes = 0;
+  let offlineWorkerNodes = 0;
+  let endpointNodes = 0;
+  let activeEndpoints = 0;
+  let asleepEndpoints = 0;
   let lowestBattery = null;
   let maxTemp = null;
 
   for (const item of checks) {
+    if (item.isEndpoint) {
+      endpointNodes += 1;
+      if (item.online) activeEndpoints += 1;
+      else asleepEndpoints += 1;
+    } else {
+      workerNodes += 1;
+      if (item.online) onlineWorkerNodes += 1;
+      else offlineWorkerNodes += 1;
+    }
     if (!item.online || !item.status) continue;
     onlineCount += 1;
     const s = item.status;
@@ -56,6 +93,13 @@ async function getFleetStatus({ nodeId, role } = {}) {
   return {
     totalNodes: checks.length,
     onlineNodes: onlineCount,
+    workerNodes,
+    onlineWorkerNodes,
+    offlineWorkerNodes,
+    offlineNodes: offlineWorkerNodes,
+    endpointNodes,
+    activeEndpoints,
+    asleepEndpoints,
     totalCores,
     totalRamMB,
     availRamMB,
@@ -67,6 +111,7 @@ async function getFleetStatus({ nodeId, role } = {}) {
 
 function scoreNodeForCompute(entry) {
   if (!entry.online || !entry.status) return -Infinity;
+  if (isUserEndpoint(entry.inventory || entry.status || entry)) return -Infinity;
   const s = entry.status;
   const availMB = (s.mem && s.mem.availableMB) || 0;
   const load1 = (s.cpu && s.cpu.loadAvg && s.cpu.loadAvg[0]) || 0;
@@ -97,6 +142,7 @@ function scoreNodeForCompute(entry) {
 async function dispatchWorkload(command, { role, cwd, env, timeoutMs = 60000, async: isAsync = false } = {}) {
   const fleet = await getFleetStatus({ role });
   const ranked = fleet.nodes
+    .filter((n) => role === "endpoint" || !isUserEndpoint(n.inventory || n.status || n))
     .map((n) => ({ entry: n, score: scoreNodeForCompute(n) }))
     .filter((x) => Number.isFinite(x.score))
     .sort((a, b) => b.score - a.score);
@@ -122,8 +168,14 @@ async function dispatchWorkload(command, { role, cwd, env, timeoutMs = 60000, as
   };
 }
 
-async function broadcastCommand(command, { role, cwd, env, timeoutMs = 60000 } = {}) {
-  const targets = filterNodes({ role });
+async function broadcastCommand(command, { role, includeEndpoints = false, cwd, env, timeoutMs = 60000 } = {}) {
+  const allMatching = filterNodes({ role });
+  const shouldFilterEndpoints = role !== "endpoint" && !includeEndpoints;
+  const targets = shouldFilterEndpoints ? filterNodes({ role, workersOnly: true }) : allMatching;
+  const targetIds = new Set(targets.map((n) => n.id));
+  const skippedEndpoints = shouldFilterEndpoints
+    ? allMatching.filter((n) => !targetIds.has(n.id)).map((n) => n.id)
+    : [];
   const results = await Promise.all(
     targets.map(async (node) => {
       try {
@@ -140,7 +192,7 @@ async function broadcastCommand(command, { role, cwd, env, timeoutMs = 60000 } =
       }
     })
   );
-  return { total: results.length, results };
+  return { total: results.length, skippedEndpoints, results };
 }
 
 async function deployDirectoryToNodes({
@@ -221,7 +273,7 @@ async function deployDirectoryToNodes({
     );
   }
   const archiveBase64 = tarBuf.toString("base64");
-  const nodes = target === "all" ? filterNodes({ role }) : [getNode(target)];
+  const nodes = target === "all" ? filterNodes({ role, workersOnly: role !== "endpoint" }) : [getNode(target)];
 
   const results = [];
   for (const node of nodes) {
@@ -264,7 +316,10 @@ async function deployDirectoryToNodes({
 }
 
 async function cleanupCluster({ nodeId = "all", role = null, includePrevBackups = false } = {}) {
-  const nodes = nodeId && nodeId !== "all" ? filterNodes({ nodeId, role }) : filterNodes({ role });
+  const nodes =
+    nodeId && nodeId !== "all"
+      ? filterNodes({ nodeId, role })
+      : filterNodes({ role, workersOnly: role !== "endpoint" });
   const results = await Promise.all(
     nodes.map(async (node) => {
       try {

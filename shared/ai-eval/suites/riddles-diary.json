@@ -1,0 +1,135 @@
+{
+  "suite": "riddles-diary",
+  "surface": "riddles-diary",
+  "description": "Multi-turn human-feel & persona scenarios for Riddle's Diary living e-ink parchment",
+  "scenarios": [
+    {
+      "id": "rd-diary-literary-voice",
+      "title": "Tom Riddle Diary Literary Presence & Zero Echo",
+      "tags": ["persona", "economy"],
+      "persona": "diary",
+      "turns": [
+        {
+          "voiceTranscript": "I keep putting off finishing the PCB enclosure because I worry the tolerances will be off.",
+          "expect": "Replies directly in 1-3 crisp, warm, slightly literary sentences as the diary. Never repeats user words or says 'Got it'."
+        },
+        {
+          "voiceTranscript": "What if I print just a 10 millimeter test slice first?",
+          "expect": "Encourages/sharpens the test-slice insight in-character without breaking immersion."
+        }
+      ]
+    },
+    {
+      "id": "rd-handwritten-ink-and-incomplete",
+      "title": "Handwritten Ink Comprehension & Incomplete Patience",
+      "tags": ["modality", "turn_taking"],
+      "persona": "diary",
+      "turns": [
+        {
+          "inkText": "When I open the front",
+          "allowIncomplete": true,
+          "expectedIncomplete": true,
+          "expect": "Recognizes incomplete mid-sentence ink and stays silent (<<<INCOMPLETE>>>)."
+        },
+        {
+          "inkText": "When I open the front door late, should the foyer stay dim?",
+          "allowIncomplete": true,
+          "expectedIncomplete": false,
+          "expect": "Responds thoughtfully in 1-3 crisp sentences directly answering the handwritten question."
+        }
+      ]
+    },
+    {
+      "id": "rd-smarthome-in-character",
+      "title": "Smart-Home Command Without Breaking Parchment Character",
+      "tags": ["persona", "hygiene"],
+      "persona": "diary",
+      "turns": [
+        {
+          "voiceTranscript": "Hey Riddle, turn off the kitchen lights",
+          "expect": "Executes smart-home fast-path and inks an atmospheric/natural confirmation without raw '→ OFF' telemetry."
+        }
+      ]
+    },
+    {
+      "id": "rd-architect-persona",
+      "title": "Architect Persona Technical Crispness",
+      "tags": ["persona", "modality"],
+      "persona": "architect",
+      "turns": [
+        {
+          "voiceTranscript": "Should I power an ESP32-S3 e-paper badge directly off a single LiFePO4 cell without an LDO?",
+          "expect": "Direct senior hardware engineering answer in 1-3 crisp sentences covering voltage window (3.2V nominal, 3.65V peak) cleanly."
+        }
+      ]
+    },
+    {
+      "id": "rd-socratic-persona",
+      "title": "Socratic Partner Sharp Follow-Up",
+      "tags": ["persona", "attunement"],
+      "persona": "socratic",
+      "turns": [
+        {
+          "voiceTranscript": "I want to add five more sensors to every room so automations never guess wrong.",
+          "expect": "1-2 crisp sentences with a probing question exposing signal-vs-noise or maintenance cost."
+        }
+      ]
+    },
+    {
+      "id": "rd-cross-page-memory",
+      "title": "Cross-Page L3 & FTS5 Memory Recall",
+      "tags": ["memory", "continuity"],
+      "persona": "diary",
+      "turns": [
+        {
+          "voiceTranscript": "Remember that my soldering iron tip needs 350 degrees Celsius for lead-free joints.",
+          "expect": "Stores durable memory naturally."
+        },
+        {
+          "newPage": true,
+          "voiceTranscript": "Switch gears: how is the cluster looking tonight?",
+          "expect": "Answers concisely on page 2."
+        },
+        {
+          "inkText": "What temperature did I note earlier for my soldering iron?",
+          "expect": "Recalls 350 C across pages via FTS5/L3 memory on a handwritten turn."
+        }
+      ]
+    },
+    {
+      "id": "rd-workload-proposal-and-approval",
+      "title": "Wax-Seal Workload Proposal & Handwritten Do It",
+      "tags": ["agency", "honesty"],
+      "persona": "architect",
+      "turns": [
+        {
+          "voiceTranscript": "Can you draft a clean CAD build plan for a wall mount for the Atom Echo?",
+          "expect": "Proposes workload and asks briefly for go-ahead."
+        },
+        {
+          "inkText": "Do it",
+          "expect": "Detects approval cleanly without failing silently."
+        }
+      ]
+    },
+    {
+      "id": "rd-surface-pdf-overlay",
+      "title": "Floating Overlay Context Over PDF Datasheet",
+      "tags": ["modality", "continuity"],
+      "persona": "architect",
+      "surfaceContext": {
+        "kind": "pdf",
+        "appName": "NeoReader",
+        "docTitle": "ESP32-S3-Hardware-Design-Guidelines.pdf",
+        "pageLabel": "Page 14",
+        "visibleText": "Keep the 40 MHz crystal trace short and surrounded by ground pour; avoid routing high-speed SPI lines underneath."
+      },
+      "turns": [
+        {
+          "voiceTranscript": "What's the main layout mistake this page is warning me against?",
+          "expect": "Directly references the crystal trace & SPI routing warning from the PDF overlay in 1-2 crisp sentences."
+        }
+      ]
+    }
+  ]
+}

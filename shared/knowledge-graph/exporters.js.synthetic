@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "knowledge-graph-standards-exporter",
+      "user_intent": "Export Pocket Cloud Knowledge Graph into W3C JSON-LD, GraphML, RDF N-Quads, OpenCypher, and filtered JSON",
+      "trigger": "exporters:export_graph",
+      "steps": [
+        "filter:nodes_and_edges_by_privacy_namespace_and_temporal_status",
+        "map:types_and_relations_to_open_ontology_context",
+        "serialize:requested_standard_format"
+      ],
+      "outcome": "External graph tools and AI frameworks ingest Pocket Cloud graphs cleanly with strict privacy boundaries"
+    }
+  ]
+}

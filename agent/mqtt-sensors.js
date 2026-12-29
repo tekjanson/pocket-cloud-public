@@ -1,7 +1,54 @@
 "use strict";
 
+const fs = require("fs");
 const net = require("net");
 const os = require("os");
+const path = require("path");
+
+function loadSiteConfigSafe() {
+  const envCfgPath = process.env.SITE_CONFIG_PATH || process.env.POCKET_CLOUD_SITE_CONFIG;
+  for (const modPath of ["./_shared/app-kit/site-config", "../shared/app-kit/site-config"]) {
+    try {
+      const sc = require(modPath);
+      if (sc && typeof sc.loadSiteConfig === "function") {
+        return sc.loadSiteConfig(envCfgPath ? { configPath: envCfgPath, forceReload: true } : { forceReload: true }) || {};
+      }
+    } catch {}
+  }
+  try {
+    const cfgPath = envCfgPath
+      ? path.resolve(envCfgPath)
+      : path.join(process.env.HOME || os.homedir() || "/tmp", ".cluster", "site-config.json");
+    if (!fs.existsSync(cfgPath)) return {};
+    return JSON.parse(fs.readFileSync(cfgPath, "utf8")) || {};
+  } catch {
+    return {};
+  }
+}
+
+function resolveDefaultMqttHosts() {
+  const siteConfig = loadSiteConfigSafe();
+  const ep = (siteConfig && siteConfig.endpoints) || {};
+  let energyHost = "";
+  try {
+    const energyPath = path.join(process.env.HOME || os.homedir() || "/tmp", ".cluster", "energy-config.json");
+    if (fs.existsSync(energyPath)) {
+      const energyCfg = JSON.parse(fs.readFileSync(energyPath, "utf8"));
+      if (energyCfg && typeof energyCfg.host === "string") {
+        energyHost = energyCfg.host.trim();
+      }
+    }
+  } catch {}
+  const candidates = [
+    process.env.MQTT_HOST || process.env.MQTT_BROKER_HOST || ep.mqttPrimaryHost,
+    process.env.MQTT_FALLBACK_HOST || ep.mqttFallbackHost,
+    ep.upstreamIp,
+    energyHost,
+  ]
+    .map((v) => String(v || "").trim())
+    .filter((v, i, a) => v && a.indexOf(v) === i);
+  return candidates.length ? candidates : ["127.0.0.1"];
+}
 
 const DEFAULT_POLL_MS = 2000;
 const DEFAULT_HEARTBEAT_MS = 15000;
@@ -496,12 +543,14 @@ function createSensorPublisher({
   fetchBridgeSensors = null,
   pollIntervalMs = DEFAULT_POLL_MS,
   heartbeatIntervalMs = DEFAULT_HEARTBEAT_MS,
-  primaryHost = process.env.MQTT_HOST || process.env.MQTT_BROKER_HOST || (() => { try { return require("../shared/app-kit/site-config").getEndpoint("mqttPrimaryHost", "127.0.0.1"); } catch { return "127.0.0.1"; } })(),
-  fallbackHost = process.env.MQTT_FALLBACK_HOST || (() => { try { return require("../shared/app-kit/site-config").getEndpoint("mqttFallbackHost", ""); } catch { return ""; } })(),
+  primaryHost,
+  fallbackHost,
   port = parseInt(process.env.MQTT_PORT || process.env.MQTT_BROKER_PORT || "1883", 10) || 1883,
   log = console.log,
 } = {}) {
-  const hosts = [primaryHost, fallbackHost].filter((v, i, a) => v && a.indexOf(v) === i);
+  const hosts = (primaryHost || fallbackHost)
+    ? [primaryHost, fallbackHost].filter((v, i, a) => v && a.indexOf(v) === i)
+    : resolveDefaultMqttHosts();
   const stateTopic = `pocketcloud/v1/nodes/${nodeId}/sensors`;
   const availabilityTopic = `pocketcloud/v1/nodes/${nodeId}/availability`;
 
@@ -810,6 +859,8 @@ function createSensorPublisher({
 
 module.exports = {
   METRIC_DEFS,
+  loadSiteConfigSafe,
+  resolveDefaultMqttHosts,
   buildConnectPacket,
   buildPublishPacket,
   hasSignificantChange,

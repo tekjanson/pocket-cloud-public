@@ -24,13 +24,120 @@ host_fqdn() {
   printf '%s.local\n' "${h%.local}"
 }
 
+run_with_timeout() {
+  local secs="${1:-5}"
+  shift || true
+  if [ "$#" -eq 0 ]; then
+    return 0
+  fi
+  if command -v perl >/dev/null 2>&1; then
+    perl -MPOSIX -e '
+      my $t = shift @ARGV;
+      my $pid = fork();
+      if (!defined $pid) { exit 125; }
+      if ($pid == 0) {
+        POSIX::setsid();
+        exec @ARGV;
+        POSIX::_exit(127);
+      }
+      my $timed_out = 0;
+      local $SIG{ALRM} = sub {
+        $timed_out = 1;
+        kill "TERM", -$pid;
+        my $dead = 0;
+        for (1..6) {
+          select(undef, undef, undef, 0.05);
+          if (waitpid($pid, POSIX::WNOHANG) == $pid) {
+            $dead = 1;
+            last;
+          }
+        }
+        if (!$dead) {
+          kill "KILL", -$pid;
+          waitpid($pid, 0);
+        }
+        exit 124;
+      };
+      alarm($t);
+      waitpid($pid, 0);
+      my $st = $?;
+      alarm(0);
+      if ($timed_out) { exit 124; }
+      if ($st == -1) { exit 125; }
+      if ($st & 127) { exit(128 + ($st & 127)); }
+      exit($st >> 8);
+    ' "$secs" "$@"
+  else
+    "$@"
+  fi
+}
+
 detect_optical_dev() {
   local dev=""
-  dev="$(drutil status 2>/dev/null | awk '/Name:/ {for (i=1; i<=NF; i++) if ($i=="Name:") {print $(i+1); exit}}' || true)"
+  dev="$(run_with_timeout 4 drutil status 2>/dev/null | awk '/Name:/ {for (i=1; i<=NF; i++) if ($i=="Name:") {print $(i+1); exit}}' || true)"
   if [ -z "$dev" ]; then
-    dev="$(diskutil list 2>/dev/null | awk '/^\/dev\/disk/ {d=$1} /CD_ROM|DVD|Audio CD|UDF|ISO_9660/ {print d; exit}' || true)"
+    dev="$(run_with_timeout 4 diskutil list 2>/dev/null | awk '/^\/dev\/disk/ {d=$1} /CD_ROM|DVD|Audio CD|UDF|ISO_9660/ {print d; exit}' || true)"
   fi
   printf '%s\n' "$dev"
+}
+
+detect_optical_mount() {
+  local dev="${1:-}" mnt=""
+  [ -n "$dev" ] || return 0
+  mnt="$(run_with_timeout 4 diskutil info "$dev" 2>/dev/null | awk -F: '/^[[:space:]]*Mount Point:/ {sub(/^[[:space:]]*Mount Point:[[:space:]]*/, ""); print; exit}' || true)"
+  case "$mnt" in
+    ""|"Not applicable"*) mnt="" ;;
+  esac
+  if [ -z "$mnt" ]; then
+    mnt="$(run_with_timeout 4 mount 2>/dev/null | awk -v d="$dev" '$1==d && $2=="on" {
+      line=$0
+      sub(/^[^ ]+ on /, "", line)
+      sub(/ \([^)]*\)$/, "", line)
+      print line
+      exit
+    }' || true)"
+  fi
+  printf '%s\n' "$mnt"
+}
+
+is_drive_empty() {
+  local out=""
+  out="$(run_with_timeout 4 drutil status 2>/dev/null || true)"
+  [ -n "$out" ] && printf '%s\n' "$out" | grep -qi "No Media Inserted"
+}
+
+wait_for_drive_empty() {
+  local max_tenths="${1:-30}" elapsed=0
+  while [ "$elapsed" -lt "$max_tenths" ]; do
+    if is_drive_empty; then
+      return 0
+    fi
+    sleep 0.3
+    elapsed=$((elapsed + 3))
+  done
+  is_drive_empty
+}
+
+kill_pid_graceful() {
+  local pid="${1:-}" comm="" base="" i
+  case "$pid" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  if [ "$pid" = "1" ] || [ "$pid" = "$$" ] || [ "$pid" = "$PPID" ]; then
+    return 0
+  fi
+  kill -0 "$pid" 2>/dev/null || return 0
+  comm="$(ps -p "$pid" -o comm= 2>/dev/null || true)"
+  base="$(basename "${comm:-}")"
+  case "$base" in
+    node|launchd|diskarbitrationd|WindowServer|loginwindow|sshd) return 0 ;;
+  esac
+  kill "$pid" 2>/dev/null || true
+  for i in 1 2 3 4 5; do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  kill -9 "$pid" 2>/dev/null || true
 }
 
 raw_dev_of() {
@@ -90,15 +197,33 @@ cmd_status() {
 }
 
 cmd_stop_stream() {
-  local pid
+  local pid i _p="" args=""
   if pid="$(stream_is_running)"; then
     kill "$pid" 2>/dev/null || true
-    sleep 1
-    kill -9 "$pid" 2>/dev/null || true
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
     echo "Stopped live media stream (pid=$pid)."
   else
     echo "No active live media stream."
   fi
+  for _p in $(pgrep -x VLC 2>/dev/null || true); do
+    [ -n "$_p" ] || continue
+    args="$(ps -p "$_p" -o args= 2>/dev/null || true)"
+    case "$args" in
+      *"-I dummy"*)
+        case "$args" in
+          *dvdsimple://*|*cdda://*|*--http-port*|*/stream.ts*|*/stream.mp3*)
+            kill_pid_graceful "$_p"
+            echo "Stopped orphaned optical-stream VLC (pid=$_p)."
+            ;;
+        esac
+        ;;
+    esac
+  done
+  pkill -x crash_report_sender >/dev/null 2>&1 || true
   rm -rf "$PID_FILE" "$STATE_FILE" "$HLS_DIR"
 }
 
@@ -108,9 +233,11 @@ cmd_stream_disc() {
   local control_port="${STREAM_CONTROL_PORT:-8097}"
   local bitrate=2200
   local title=""
+  local chapter=""
   local audio_lang="en"
   local transcode=0
   local start_time=0
+  local stream_gen=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       cd|dvd) kind="$1"; shift ;;
@@ -118,6 +245,7 @@ cmd_stream_disc() {
       --control-port) control_port="${2:-8097}"; shift 2 ;;
       --bitrate) bitrate="${2:-2200}"; shift 2 ;;
       --title) title="${2:-}"; shift 2 ;;
+      --chapter) chapter="${2:-}"; shift 2 ;;
       --audio-lang) audio_lang="${2:-en}"; shift 2 ;;
       --start-time) start_time="${2:-0}"; shift 2 ;;
       --transcode) transcode=1; shift ;;
@@ -130,6 +258,12 @@ cmd_stream_disc() {
   case "$start_time" in
     ''|*[!0-9]*) start_time=0 ;;
   esac
+  case "$chapter" in
+    ''|*[!0-9]*) chapter="" ;;
+  esac
+  if [ -n "$chapter" ] && [ "$chapter" -le 0 ]; then
+    chapter=""
+  fi
   [ "$bitrate" -lt 800 ] && bitrate=800
   [ "$bitrate" -gt 6000 ] && bitrate=6000
 
@@ -164,14 +298,19 @@ cmd_stream_disc() {
       title="$(lsdvd "$rdev" 2>/dev/null | awk '/Longest track:/ {print $3; exit}' || true)"
       title="${title:-1}"
     fi
-    mrl="dvdsimple://${rdev}#${title}"
-    extra_args+=(--audio-language="$audio_lang" --no-sout-spu --no-sout-all --sout-avcodec-strict=-2 --disc-caching=2000 --sout-mux-caching=2000)
+    if [ -n "$chapter" ]; then
+      mrl="dvdsimple://${rdev}#${title}:${chapter}"
+    else
+      mrl="dvdsimple://${rdev}#${title}"
+    fi
+    extra_args+=(--audio-language="$audio_lang" --no-sout-spu --no-sout-all --sout-avcodec-strict=-2 --disc-caching=1000 --sout-mux-caching=1000)
     if [ "$transcode" -eq 1 ]; then
       rm -rf "$HLS_DIR"
       mkdir -p "$HLS_DIR"
+      stream_gen="$(date +%s)-$$"
       maxrate=$((bitrate * 125 / 100))
       bufsize=$((bitrate * 2))
-      sout="#transcode{vcodec=h264,vb=${bitrate},fps=29.97,venc=x264{preset=ultrafast,tune=zerolatency,profile=baseline,keyint=30,min-keyint=30,scenecut=0,vbv-maxrate=${maxrate},vbv-bufsize=${bufsize}},acodec=mp3,ab=192,channels=2,samplerate=48000}:duplicate{dst=std{access=http,mux=ts,dst=0.0.0.0:${port}/stream.ts},dst=std{access=livehttp{seglen=1,delsegs=true,numsegs=20,index=${HLS_DIR}/stream.m3u8,index-url=seg-########.ts},mux=ts{use-key-frames},dst=${HLS_DIR}/seg-########.ts}}"
+      sout="#transcode{vcodec=h264,vb=${bitrate},fps=29.97,venc=x264{preset=ultrafast,tune=zerolatency,profile=baseline,keyint=30,min-keyint=30,scenecut=0,vbv-maxrate=${maxrate},vbv-bufsize=${bufsize}},acodec=mp3,ab=192,channels=2,samplerate=48000}:duplicate{dst=std{access=http,mux=ts,dst=0.0.0.0:${port}/stream.ts},dst=std{access=livehttp{seglen=1,delsegs=true,numsegs=12,index=${HLS_DIR}/stream.m3u8,index-url=s${stream_gen}-########.ts},mux=ts{use-key-frames},dst=${HLS_DIR}/s${stream_gen}-########.ts}}"
     else
       sout="#standard{access=http,mux=ts,dst=0.0.0.0:${port}/stream.ts}"
     fi
@@ -190,6 +329,7 @@ PID=$vlc_pid
 TYPE=$kind
 DEVICE=$rdev
 TITLE=${title:-}
+CHAPTER=${chapter:-}
 AUDIO_LANG=${audio_lang:-}
 TRANSCODE=$transcode
 BITRATE=${bitrate}
@@ -198,9 +338,10 @@ PORT=$port
 CONTROL_PORT=${control_port}
 URL=$url
 HLS_DIR=${HLS_DIR}
+HLS_GEN=${stream_gen:-}
 STARTED=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 EOF
-  sleep 1
+  sleep 0.25
   if ! kill -0 "$vlc_pid" 2>/dev/null; then
     echo "ERROR: VLC stream failed to stay running. Log:" >&2
     tail -n 20 "$STREAM_LOG" >&2 || true
@@ -300,48 +441,229 @@ cmd_rip_dvd() {
   echo "Playlist: http://${host}:${MEDIA_PORT}/media/DVD/${title}/playlist.m3u"
 }
 
-cmd_eject() {
-  local ppid dev
+kill_known_optical_holders() {
+  local dev="${1:-}" mnt="${2:-}" ppid="" _p="" args="" _b="" pid="" i
   cmd_stop_stream >/dev/null 2>&1 || true
+
   if [ -f "$PLAYER_PID_FILE" ]; then
     ppid="$(cat "$PLAYER_PID_FILE" 2>/dev/null || true)"
-    if [ -n "$ppid" ] && kill -0 "$ppid" 2>/dev/null; then
-      kill "$ppid" 2>/dev/null || true
-      sleep 0.5
-      kill -9 "$ppid" 2>/dev/null || true
+    if [ -n "$ppid" ]; then
+      kill_pid_graceful "$ppid"
     fi
     rm -f "$PLAYER_PID_FILE"
   fi
+
   for _p in $(pgrep -x VLC 2>/dev/null || true); do
-    ps -p "$_p" -o args= 2>/dev/null | grep -qE "dvdsimple|cdda|/dev/rdisk" && kill "$_p" 2>/dev/null || true
+    args="$(ps -p "$_p" -o args= 2>/dev/null || true)"
+    case "$args" in
+      *dvdsimple*|*cdda*|*/dev/rdisk*|*/dev/disk*|*/Volumes/*)
+        kill_pid_graceful "$_p"
+        ;;
+      *)
+        if [ -n "$mnt" ] && printf '%s\n' "$args" | grep -Fq "$mnt"; then
+          kill_pid_graceful "$_p"
+        fi
+        ;;
+    esac
   done
-  for _b in lsdvd dvdbackup cdparanoia; do
+
+  for _p in $(pgrep -x "DVD Player" 2>/dev/null || true); do
+    kill_pid_graceful "$_p"
+  done
+
+  for _b in lsdvd dvdbackup cdparanoia flac lame HandBrakeCLI makemkvcon crash_report_sender; do
     pkill -x "$_b" >/dev/null 2>&1 || true
   done
-  sleep 1
+  sleep 0.2
+  for _b in lsdvd dvdbackup cdparanoia flac lame HandBrakeCLI makemkvcon crash_report_sender; do
+    pkill -9 -x "$_b" >/dev/null 2>&1 || true
+  done
+
+  # Reap any orphaned lsof processes stuck scanning optical disk devices
+  local lsof_cmd=""
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    line="${line#"${line%%[![:space:]]*}"}"
+    pid="${line%%[[:space:]]*}"
+    args="${line#"$pid"}"
+    args="${args#"${args%%[![:space:]]*}"}"
+    case "$pid" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    lsof_cmd="${args%%[[:space:]]*}"
+    case "$(basename "${lsof_cmd:-}")" in
+      lsof)
+        case "$args" in
+          */dev/disk*|*/dev/rdisk*)
+            if [ "$pid" != "$$" ] && [ "$pid" != "$PPID" ]; then
+              kill -9 "$pid" 2>/dev/null || true
+            fi
+            ;;
+        esac
+        ;;
+    esac
+  done < <(ps -eo pid=,args= 2>/dev/null || true)
+}
+
+release_optical_holders() {
+  local dev="${1:-}" mnt="${2:-}" rdev="" line="" pid="" comm="" base="" pid_csv="" cur_pid="" val="" matched=""
+  local -a cand_pids=()
+  local -a hit_pids=()
+  local run_user="${USER:-}"
+
+  kill_known_optical_holders "$dev" "$mnt"
+
+  [ -n "$dev" ] && rdev="$(raw_dev_of "$dev")"
+  [ -n "$run_user" ] || run_user="$(id -un 2>/dev/null || true)"
+
+  # Build a scoped candidate PID list — never call unscoped global lsof on OS X 10.9.5
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    line="${line#"${line%%[![:space:]]*}"}"
+    pid="${line%%[[:space:]]*}"
+    comm="${line#"$pid"}"
+    comm="${comm#"${comm%%[![:space:]]*}"}"
+    case "$pid" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    if [ "$pid" = "1" ] || [ "$pid" = "$$" ] || [ "$pid" = "$PPID" ]; then
+      continue
+    fi
+    base="$(basename "${comm:-}")"
+    case "$base" in
+      node|Finder|launchd|diskarbitrationd|WindowServer|loginwindow|sshd|bash|sh)
+        continue
+        ;;
+      VLC|"DVD Player"|iTunes|"QuickTime Player"|mpv|ffmpeg|ffprobe|HandBrake|HandBrakeCLI|MakeMKV|makemkvcon|lsdvd|dvdbackup|cdparanoia|Preview|mdworker)
+        cand_pids+=("$pid")
+        ;;
+    esac
+  done < <(
+    if [ -n "$run_user" ]; then
+      ps -u "$run_user" -o pid=,comm= 2>/dev/null || ps -eo pid=,comm= 2>/dev/null || true
+    else
+      ps -eo pid=,comm= 2>/dev/null || true
+    fi
+  )
+
+  if [ "${#cand_pids[@]}" -gt 0 ]; then
+    pid_csv=""
+    for pid in "${cand_pids[@]}"; do
+      if [ -z "$pid_csv" ]; then
+        pid_csv="$pid"
+      else
+        pid_csv="${pid_csv},${pid}"
+      fi
+    done
+
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      case "$line" in
+        p*)
+          cur_pid="${line#p}"
+          ;;
+        n*)
+          val="${line#n}"
+          matched=0
+          if [ -n "$dev" ]; then
+            case "$val" in
+              "$dev"|"$dev"s[0-9]*) matched=1 ;;
+            esac
+          fi
+          if [ "$matched" -eq 0 ] && [ -n "$rdev" ] && [ "$rdev" != "$dev" ]; then
+            case "$val" in
+              "$rdev"|"$rdev"s[0-9]*) matched=1 ;;
+            esac
+          fi
+          if [ "$matched" -eq 0 ] && [ -n "$mnt" ]; then
+            case "$val" in
+              "$mnt"|"$mnt"/*) matched=1 ;;
+            esac
+          fi
+          if [ "$matched" -eq 1 ] && [ -n "$cur_pid" ]; then
+            hit_pids+=("$cur_pid")
+          fi
+          ;;
+      esac
+    done < <(run_with_timeout 2 lsof -n -P -F pn -p "$pid_csv" 2>/dev/null || true)
+
+    if [ "${#hit_pids[@]}" -gt 0 ]; then
+      local -a uniq_pids=()
+      while IFS= read -r pid; do
+        [ -n "$pid" ] && uniq_pids+=("$pid")
+      done < <(printf '%s\n' "${hit_pids[@]}" | sort -u)
+      if [ "${#uniq_pids[@]}" -gt 0 ]; then
+        for pid in "${uniq_pids[@]}"; do
+          kill_pid_graceful "$pid"
+        done
+      fi
+    fi
+  fi
+}
+
+cmd_eject() {
+  local dev="" rdev="" mnt=""
 
   dev="$(detect_optical_dev)"
-  if [ -n "$dev" ]; then
-    diskutil unmountDisk force "$dev" 2>&1 || true
-    if ! diskutil eject "$dev" 2>&1; then
-      drutil tray eject 2>&1 || drutil eject 2>&1 || true
-    fi
-  else
-    drutil tray eject 2>&1 || drutil eject 2>&1 || true
+  rdev="${dev:+$(raw_dev_of "$dev")}"
+  mnt="$(detect_optical_mount "$dev")"
+
+  kill_known_optical_holders "$dev" "$mnt"
+
+  if [ -z "$dev" ] && is_drive_empty; then
+    echo "Optical drive is already empty."
+    exit 0
   fi
 
-  sleep 1.5
-  if ! drutil status 2>/dev/null | grep -qi "No Media Inserted"; then
-    drutil eject 2>&1 || true
-    sleep 1
+  release_optical_holders "$dev" "$mnt"
+
+  # Stage 1: Clean unmount + diskutil eject
+  [ -n "$mnt" ] && run_with_timeout 5 diskutil unmount force "$mnt" 2>&1 || true
+  if [ -n "$dev" ]; then
+    run_with_timeout 5 diskutil unmountDisk force "$dev" 2>&1 || true
+    run_with_timeout 8 diskutil eject "$dev" 2>&1 || true
+  else
+    run_with_timeout 8 drutil tray eject 2>&1 || run_with_timeout 8 drutil eject 2>&1 || true
   fi
-  if ! drutil status 2>/dev/null | grep -qi "No Media Inserted"; then
-    echo "ERROR: Optical disc still present after eject attempt." >&2
-    [ -n "$dev" ] && lsof "$dev" 2>&1 || true
-    drutil status 2>&1 || true
-    exit 1
+  if wait_for_drive_empty 30; then
+    echo "Disc ejected cleanly."
+    exit 0
   fi
-  echo "Disc ejected cleanly."
+
+  # Stage 2: Re-release holders + hdiutil detach -force + drutil tray eject
+  dev="$(detect_optical_dev)"
+  mnt="$(detect_optical_mount "$dev")"
+  release_optical_holders "$dev" "$mnt"
+  [ -n "$mnt" ] && run_with_timeout 5 diskutil unmount force "$mnt" 2>&1 || true
+  if [ -n "$dev" ]; then
+    run_with_timeout 5 diskutil unmountDisk force "$dev" 2>&1 || true
+    run_with_timeout 6 hdiutil detach -force "$dev" 2>&1 || true
+  fi
+  run_with_timeout 8 drutil tray eject 2>&1 || run_with_timeout 8 drutil eject 2>&1 || true
+  if wait_for_drive_empty 35; then
+    echo "Disc ejected cleanly (force detach + drutil)."
+    exit 0
+  fi
+
+  # Stage 3: Final fallback (umount -f + hdiutil eject -force + diskutil eject + drutil eject)
+  dev="$(detect_optical_dev)"
+  mnt="$(detect_optical_mount "$dev")"
+  release_optical_holders "$dev" "$mnt"
+  [ -n "$mnt" ] && run_with_timeout 4 umount -f "$mnt" 2>&1 || true
+  if [ -n "$dev" ]; then
+    run_with_timeout 5 diskutil unmountDisk force "$dev" 2>&1 || true
+    run_with_timeout 6 hdiutil eject -force "$dev" 2>&1 || true
+    run_with_timeout 6 diskutil eject "$dev" 2>&1 || true
+  fi
+  run_with_timeout 8 drutil eject 2>&1 || true
+  if wait_for_drive_empty 40; then
+    echo "Disc ejected cleanly (fallback recovery)."
+    exit 0
+  fi
+
+  echo "ERROR: Optical disc still present after eject attempt." >&2
+  run_with_timeout 3 drutil status 2>&1 || true
+  exit 1
 }
 
 usage() {

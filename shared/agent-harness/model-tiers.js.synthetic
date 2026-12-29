@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "agent-harness-model-tiers",
+      "user_intent": "Resolve canonical AGY model tiers with optional runtime overrides and classify legacy or speed-tier model IDs",
+      "trigger": "harness.resolve_model_tier",
+      "steps": [
+        "read:load_optional_agy_model_tiers_override_json",
+        "merge:overlay_valid_string_overrides_onto_defaults",
+        "emit:return_tier_map_or_model_classification"
+      ],
+      "outcome": "Every cluster agent, app, and script shares one authoritative AGY model tier registry"
+    }
+  ]
+}

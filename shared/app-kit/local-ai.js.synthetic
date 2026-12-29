@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "shared-local-gpu-ai-client",
+      "user_intent": "Query local cluster GPU AI services (Ollama embeddings, Qwen structured JSON, Whisper STT transcription, Kokoro streaming TTS and voice listing) with fail-open timeouts",
+      "trigger": "local-ai:health_embed_or_extract",
+      "steps": [
+        "resolve:local_gpu_service_endpoints",
+        "dispatch:http_json_request_with_bounded_timeout",
+        "return:structured_result_or_graceful_fallback"
+      ],
+      "outcome": "Cluster apps leverage zero-cost local GPU inference without blocking when GPU host is offline"
+    }
+  ]
+}

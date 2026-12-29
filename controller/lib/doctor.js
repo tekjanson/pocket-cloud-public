@@ -1,6 +1,7 @@
 "use strict";
 
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const { execFileSync } = require("child_process");
 const {
@@ -9,6 +10,8 @@ const {
   loadInventory,
   upsertNode,
   filterNodes,
+  buildPeersPayload,
+  isUserEndpoint,
   nodeRequest,
   resolveSshTarget,
   runSshCommand,
@@ -23,41 +26,15 @@ function readRepoVersion(relPath, fallback = "1.0.0") {
   }
 }
 
-function buildPeersPayload(nodes) {
-  return (
-    JSON.stringify(
-      (nodes || []).map((n) => ({
-        id: n.id,
-        platform: n.platform || "android",
-        osName: n.osName || n.model || null,
-        mdnsHost: n.mdnsHost === undefined ? null : n.mdnsHost,
-        lanIp: n.lanIp || null,
-        tailscaleIp: n.tailscaleIp || null,
-        agentPort: n.agentPort || 8080,
-        haEligible:
-          n.haEligible !== undefined
-            ? Boolean(n.haEligible)
-            : (!n.platform || n.platform === "android") && Number(n.agentPort || 8080) === 8080,
-        haPriority: n.haPriority !== undefined ? Number(n.haPriority) : 100,
-        roles: Array.isArray(n.roles) ? n.roles : [],
-        capabilities: Array.isArray(n.capabilities) ? n.capabilities : [],
-        agyVersion: n.agyVersion || null,
-        model: n.model || null,
-        androidVersion: n.androidVersion || null,
-      })),
-      null,
-      2
-    ) + "\n"
-  );
-}
-
 async function syncCluster({ logger = () => {} } = {}) {
   const inv = loadInventory();
   const syncedNodes = [];
   const offlineNodes = [];
+  const asleepEndpoints = [];
 
   await Promise.all(
     (inv.nodes || []).map(async (node) => {
+      const endpoint = isUserEndpoint(node);
       try {
         const res = await nodeRequest(node, "GET", "/api/status?refresh=1", null, { timeoutMs: 4500 });
         if (!res.ok || !res.data) throw new Error(`HTTP ${res.status}`);
@@ -98,9 +75,13 @@ async function syncCluster({ logger = () => {} } = {}) {
           }
         }
 
-        syncedNodes.push({ nodeId: node.id, lanIp, tailscaleIp, via: res.via });
+        syncedNodes.push({ nodeId: node.id, lanIp, tailscaleIp, via: res.via, isEndpoint: endpoint });
       } catch (err) {
-        offlineNodes.push({ nodeId: node.id, error: err.message });
+        if (endpoint) {
+          asleepEndpoints.push({ nodeId: node.id, presence: "asleep" });
+        } else {
+          offlineNodes.push({ nodeId: node.id, error: err.message });
+        }
       }
     })
   );
@@ -108,6 +89,14 @@ async function syncCluster({ logger = () => {} } = {}) {
   const updatedInv = loadInventory();
   const peersJson = buildPeersPayload(updatedInv.nodes);
   const onlineIds = new Set(syncedNodes.map((n) => n.nodeId));
+
+  try {
+    const localPeersDir = path.join(os.homedir(), ".cluster");
+    fs.mkdirSync(localPeersDir, { recursive: true });
+    fs.writeFileSync(path.join(localPeersDir, "peers.json"), peersJson, { mode: 0o600 });
+  } catch {
+    // non-fatal
+  }
 
   await Promise.allSettled(
     (updatedInv.nodes || [])
@@ -123,11 +112,12 @@ async function syncCluster({ logger = () => {} } = {}) {
       )
   );
 
-  logger(`[sync] Synced ${syncedNodes.length} online node(s); offline: ${offlineNodes.length}`);
+  logger(`[sync] Synced ${syncedNodes.length} online node(s); offline: ${offlineNodes.length}; asleep endpoints: ${asleepEndpoints.length}`);
   return {
     ok: offlineNodes.length === 0,
     syncedNodes,
     offlineNodes,
+    asleepEndpoints,
     peersCount: (updatedInv.nodes || []).length,
   };
 }
@@ -141,7 +131,9 @@ function resolveHaVipIp() {
   }
 }
 
-async function inspectClusterState(targetNodes, repoAgentVer, repoBridgeVer) {
+async function inspectClusterState(targetNodes, repoAgentVer, repoBridgeVer, opts = {}) {
+  const requestFn = opts.requestFn || nodeRequest;
+  const checkHa = opts.checkHa !== false;
   const issues = [];
   const remainingManualActions = [];
   const nodeReports = [];
@@ -154,7 +146,7 @@ async function inspectClusterState(targetNodes, repoAgentVer, repoBridgeVer) {
     let errMsg = null;
 
     try {
-      const r = await nodeRequest(node, "GET", "/api/status?refresh=1", null, { timeoutMs: 4500 });
+      const r = await requestFn(node, "GET", "/api/status?refresh=1", null, { timeoutMs: 4500 });
       if (r.ok && r.data) {
         reachable = true;
         via = r.via;
@@ -166,7 +158,20 @@ async function inspectClusterState(targetNodes, repoAgentVer, repoBridgeVer) {
       errMsg = err.message;
     }
 
+    const endpoint = isUserEndpoint(node);
     if (!reachable) {
+      if (endpoint) {
+        nodeReports.push({
+          nodeId: node.id,
+          platform: node.platform || "android",
+          nodeClass: "endpoint",
+          isEndpoint: true,
+          online: false,
+          presence: "asleep",
+          note: "User endpoint asleep (expected)",
+        });
+        continue;
+      }
       issues.push({ severity: "error", nodeId: node.id, code: "node_unreachable", detail: errMsg });
       nodeReports.push({ nodeId: node.id, online: false, error: errMsg });
       continue;
@@ -181,14 +186,14 @@ async function inspectClusterState(targetNodes, repoAgentVer, repoBridgeVer) {
 
     if (status.version !== repoAgentVer) {
       issues.push({
-        severity: "warn",
+        severity: endpoint ? "info" : "warn",
         nodeId: node.id,
         code: "agent_version_drift",
         detail: `running v${status.version}, repo is v${repoAgentVer}`,
       });
     }
 
-    if (isAndroid) {
+    if (isAndroid && !endpoint) {
       if (!br.available) {
         issues.push({ severity: "error", nodeId: node.id, code: "bridge_unavailable", detail: "ClusterBridge :8765 not responding" });
       } else {
@@ -231,25 +236,59 @@ async function inspectClusterState(targetNodes, repoAgentVer, repoBridgeVer) {
           issues.push({ severity: "error", nodeId: node.id, code: "service_not_running", service: coreSvc, detail: `${coreSvc} state=${s.state}` });
         }
       }
-    } else if ((status.serviceManager || node.serviceManager) === "systemd-user" || (status.serviceManager || node.serviceManager) === "launchd-user") {
+    } else if (!endpoint && ((status.serviceManager || node.serviceManager) === "systemd-user" || (status.serviceManager || node.serviceManager) === "launchd-user")) {
+      const svcMgr = status.serviceManager || node.serviceManager;
       const s = svcMap["pocket-cloud-agent"];
       if (!s) {
         issues.push({ severity: "warn", nodeId: node.id, code: "service_missing", service: "pocket-cloud-agent", detail: "pocket-cloud-agent not registered" });
       } else if (s.state !== "run") {
         issues.push({ severity: "error", nodeId: node.id, code: "service_not_running", service: "pocket-cloud-agent", detail: `pocket-cloud-agent state=${s.state}` });
       }
+      if (platform === "linux" && svcMgr === "systemd-user") {
+        const wd = svcMap["watchdog"];
+        if (!wd) {
+          issues.push({
+            severity: "warn",
+            nodeId: node.id,
+            code: "service_missing",
+            service: "watchdog",
+            detail: "pocket-cloud-watchdog not registered",
+          });
+        } else if (wd.state !== "run") {
+          issues.push({
+            severity: "error",
+            nodeId: node.id,
+            code: "service_not_running",
+            service: "watchdog",
+            detail: `pocket-cloud-watchdog state=${wd.state}`,
+          });
+        }
+        if (status.watchdog && !status.watchdog.tier2Installed && !status.watchdog.isContainer) {
+          const installTarget =
+            node.transport === "local"
+              ? "./scripts/install-linux-watchdog-root.sh --local"
+              : `./scripts/install-linux-watchdog-root.sh --ssh ${node.sshUser || "user"}@${node.lanIp || node.mdnsHost || node.id}${node.sshPort && Number(node.sshPort) !== 22 ? ` --ssh-port ${node.sshPort}` : ""}`;
+          issues.push({
+            severity: "info",
+            nodeId: node.id,
+            code: "linux_net_watchdog_uninstalled",
+            detail: "Tier 2 root network watchdog not installed",
+          });
+          remainingManualActions.push(`Install Tier 2 root network watchdog on ${node.id}: ${installTarget}`);
+        }
+      }
     }
 
     if (status.lanIp && status.lanIp !== "unknown" && node.lanIp && status.lanIp !== node.lanIp) {
-      issues.push({ severity: "warn", nodeId: node.id, code: "inventory_ip_drift", detail: `LAN ${node.lanIp} -> ${status.lanIp}` });
+      issues.push({ severity: endpoint ? "info" : "warn", nodeId: node.id, code: "inventory_ip_drift", detail: `LAN ${node.lanIp} -> ${status.lanIp}` });
     }
-    if (node.tailscaleIp && !status.tailscaleIp) {
+    if (!endpoint && node.tailscaleIp && !status.tailscaleIp) {
       issues.push({ severity: "warn", nodeId: node.id, code: "tailscale_disconnected", detail: `Expected ${node.tailscaleIp}, currently disconnected` });
     } else if (status.tailscaleIp && status.tailscaleIp !== node.tailscaleIp) {
-      issues.push({ severity: "warn", nodeId: node.id, code: "inventory_ip_drift", detail: `Tailscale ${node.tailscaleIp || "none"} -> ${status.tailscaleIp}` });
+      issues.push({ severity: endpoint ? "info" : "warn", nodeId: node.id, code: "inventory_ip_drift", detail: `Tailscale ${node.tailscaleIp || "none"} -> ${status.tailscaleIp}` });
     }
 
-    if (status.battery) {
+    if (status.battery && !endpoint) {
       if (typeof status.battery.temperature === "number" && status.battery.temperature >= 42) {
         issues.push({ severity: "warn", nodeId: node.id, code: "high_temperature", detail: `${status.battery.temperature}C` });
       }
@@ -261,6 +300,9 @@ async function inspectClusterState(targetNodes, repoAgentVer, repoBridgeVer) {
     nodeReports.push({
       nodeId: node.id,
       platform,
+      nodeClass: endpoint ? "endpoint" : "worker",
+      isEndpoint: endpoint,
+      presence: endpoint ? "active" : "online",
       online: true,
       via,
       agentVersion: status.version,
@@ -271,11 +313,14 @@ async function inspectClusterState(targetNodes, repoAgentVer, repoBridgeVer) {
       btPeerCount: isAndroid ? status.btPeerCount || 0 : 0,
       lanIp: status.lanIp,
       tailscaleIp: status.tailscaleIp,
+      watchdog: status.watchdog || null,
       services: svcs.map((s) => `${s.name}:${s.state}`),
     });
   }
 
-  const androidOnlineEntries = onlineEntries.filter((e) => (e.status.platform || e.node.platform || "android") === "android");
+  const androidOnlineEntries = onlineEntries.filter(
+    (e) => !isUserEndpoint(e.node) && (e.status.platform || e.node.platform || "android") === "android"
+  );
   if (androidOnlineEntries.length >= 2) {
     for (const e of androidOnlineEntries) {
       if ((e.status.btPeerCount || 0) === 0) {
@@ -289,9 +334,9 @@ async function inspectClusterState(targetNodes, repoAgentVer, repoBridgeVer) {
     }
   }
 
-  const haIp = resolveHaVipIp();
-  let haOverviewOk = false;
-  if (haIp) {
+  const haIp = checkHa ? resolveHaVipIp() : null;
+  let haOverviewOk = !checkHa;
+  if (checkHa && haIp) {
     try {
       const r = await fetch("http://pocket-cloud.local:8080/api/cluster/overview", {
         signal: AbortSignal.timeout(4000),
@@ -301,7 +346,7 @@ async function inspectClusterState(targetNodes, repoAgentVer, repoBridgeVer) {
       haOverviewOk = false;
     }
   }
-  if (!haIp || !haOverviewOk) {
+  if (checkHa && (!haIp || !haOverviewOk)) {
     issues.push({
       severity: "error",
       nodeId: "cluster",
@@ -391,7 +436,8 @@ async function runDoctor({ fix = false, nodeId = null, logger = () => {} } = {})
     for (const iss of report.issues) {
       if (
         iss.code === "agent_version_drift" ||
-        (iss.code === "service_missing" && (iss.service === "cluster-watchdog" || iss.service === "mdns-responder"))
+        (iss.code === "service_missing" &&
+          (iss.service === "cluster-watchdog" || iss.service === "mdns-responder" || iss.service === "watchdog"))
       ) {
         nodesNeedingRollout.add(iss.nodeId);
       }
@@ -399,7 +445,13 @@ async function runDoctor({ fix = false, nodeId = null, logger = () => {} } = {})
     for (const nid of nodesNeedingRollout) {
       const targetNode = targetNodes.find((n) => n.id === nid);
       const isAndroid = !targetNode || (targetNode.platform || "android") === "android";
-      const rolloutComponents = isAndroid ? ["agent", "mdns", "boot", "watchdog"] : ["agent"];
+      const isLinuxSystemd =
+        targetNode && targetNode.platform === "linux" && (targetNode.serviceManager || "systemd-user") === "systemd-user";
+      const rolloutComponents = isAndroid
+        ? ["agent", "mdns", "boot", "watchdog"]
+        : isLinuxSystemd
+          ? ["agent", "watchdog"]
+          : ["agent"];
       try {
         await updateCluster({
           nodeId: nid,
@@ -488,4 +540,4 @@ async function runDoctor({ fix = false, nodeId = null, logger = () => {} } = {})
   };
 }
 
-module.exports = { syncCluster, runDoctor };
+module.exports = { syncCluster, runDoctor, inspectClusterState, buildPeersPayload };

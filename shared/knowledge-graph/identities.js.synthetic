@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "knowledge-graph-identities-collector",
+      "user_intent": "Resolve household people and identities and connect them across devices, rooms, hosts, and Drive documents",
+      "trigger": "identities:collect_identities",
+      "steps": [
+        "seed:household_and_cached_contact_people_with_identities",
+        "discover:extended_people_referenced_in_drive_and_waymark",
+        "link:hosts_rooms_devices_automations_and_documents_to_people"
+      ],
+      "outcome": "People and identities bridge physical home infrastructure and personal documents in one graph"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "clusterctl-drive-cli-handler",
+      "user_intent": "Expose drive auth, scan, status, search, and report commands through clusterctl",
+      "trigger": "drive:handle_drive_command",
+      "steps": [
+        "parse:subcommand_and_flags_for_auth_scan_status_search_or_report",
+        "invoke:shared_drive_indexer_store_auth_and_crawler",
+        "format:human_or_json_cli_output"
+      ],
+      "outcome": "Single canonical CLI entrypoint for full Google Drive indexing and search"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "cluster-agent-shared-loader",
+      "user_intent": "Resolve Pocket Cloud shared SDK packages from bundled _shared directory or monorepo shared folder",
+      "trigger": "agent.module_init",
+      "steps": [
+        "validate:probe_sdk_env_bundled_and_repo_paths",
+        "resolve:require_first_available_shared_package",
+        "emit:return_loaded_shared_module"
+      ],
+      "outcome": "Deployed cluster-agent loads shared libraries without monorepo parent directories"
+    }
+  ]
+}

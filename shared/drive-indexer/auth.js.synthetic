@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "drive-indexer-oauth-manager",
+      "user_intent": "Authorize and refresh dedicated read-only Google Drive tokens per account without widening Waymark's web OAuth scope",
+      "trigger": "auth:discover_or_exchange_token",
+      "steps": [
+        "build:oauth_consent_url_with_drive_readonly_scope",
+        "exchange:authorization_code_or_callback_url_for_refresh_token",
+        "verify:account_email_and_effective_drive_scope"
+      ],
+      "outcome": "Dedicated 0600 per-account tokens ready for 100% Google Drive crawling"
+    }
+  ]
+}

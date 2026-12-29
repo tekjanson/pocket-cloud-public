@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "context-router-prompt-compiler",
+      "user_intent": "Compile surface-specific prompts with thread briefs, rolling summary, recent turns, and Knowledge Graph context",
+      "trigger": "router.compile_prompt",
+      "steps": [
+        "validate:resolve_surface_profile_and_budget",
+        "transform:assemble_brief_summary_and_turns",
+        "emit:return_compiled_prompt_and_metadata"
+      ],
+      "outcome": "Every surface receives a bounded, persona-aligned prompt without duplicating context builders"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "sync-and-report-google-homegraph",
+      "user_intent": "Proactively trigger Google HomeGraph requestSync and reportStateAndNotification using a local service account key so linked Google Home lights stay fresh without manual voice syncs",
+      "trigger": "google-homegraph:keepalive-or-post-execute",
+      "steps": [
+        "validate:verify_service_account_key_and_linked_status",
+        "external:exchange_rs256_jwt_and_call_homegraph_api",
+        "emit:record_sync_or_report_state_outcome"
+      ],
+      "outcome": "Google Home Graph stays synchronized and reflects live Pocket Cloud light states automatically"
+    }
+  ]
+}

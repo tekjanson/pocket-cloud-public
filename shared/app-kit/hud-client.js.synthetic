@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "app-kit-hud-client",
+      "user_intent": "Push scenes, dashboards, toasts, and clears to Even Caster HUD over HTTP with MQTT fallback and retained channel state",
+      "trigger": "hud.push_request",
+      "steps": [
+        "resolve:candidate_even_caster_urls_and_envelope_push_id",
+        "external:post_hud_push_http_or_publish_mqtt_channel_and_push_topics",
+        "emit:return_delivery_transport_and_push_id"
+      ],
+      "outcome": "Any Pocket Cloud app or agent can update the Even Realities G2 glasses HUD uniformly"
+    }
+  ]
+}

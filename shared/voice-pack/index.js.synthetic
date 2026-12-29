@@ -1,0 +1,14 @@
+{
+  "workflows": [
+    {
+      "id": "voice-pack-sdk",
+      "user_intent": "Expose unified entry point for My Voice Pack mining, profile synthesis, pack building, and book rewriting",
+      "trigger": "voice_pack.load_module",
+      "steps": [
+        "setup:aggregate_corpus_analyzer_builder_and_rewriter",
+        "transform:expose_unified_voice_pack_exports"
+      ],
+      "outcome": "CLI tools, skills, and tests consume one consistent Voice Pack SDK"
+    }
+  ]
+}

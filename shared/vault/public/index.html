@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Pocket Cloud Secret Drop</title>
+    <link rel="stylesheet" href="../shared-ui/tokens.css" />
+    <link rel="stylesheet" href="../assets/styles.css" />
+  </head>
+  <body>
+    <main class="drop-shell">
+      <section class="drop-card" aria-labelledby="drop-heading">
+        <header class="drop-header">
+          <div class="drop-eyebrow">Air-Gapped One-Time Vault Ingest</div>
+          <h1 id="drop-heading">Pocket Cloud Secret Drop</h1>
+          <div class="target-meta">
+            <span id="target-badge" class="badge">Loading target...</span>
+            <span id="expiry-badge" class="badge badge-muted">Single-use</span>
+          </div>
+          <p id="reason-text" class="reason-text">
+            Enter your credential below. It is encrypted directly in RAM using your local vault key before saving.
+          </p>
+        </header>
+
+        <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
+
+        <form id="drop-form" class="drop-form" autocomplete="off">
+          <div class="field">
+            <label for="username-input">Username / Login</label>
+            <input
+              id="username-input"
+              name="username"
+              type="text"
+              autocomplete="username"
+              placeholder="Optional username"
+            />
+          </div>
+
+          <div class="field">
+            <label for="password-input">Password / Secret</label>
+            <div class="password-row">
+              <input
+                id="password-input"
+                name="password"
+                type="password"
+                required
+                autocomplete="current-password"
+                placeholder="Enter secret or password"
+                autofocus
+              />
+              <button
+                id="toggle-vis-btn"
+                class="btn btn-secondary"
+                type="button"
+                aria-controls="password-input"
+                aria-pressed="false"
+              >
+                Show
+              </button>
+            </div>
+          </div>
+
+          <button id="submit-btn" class="btn btn-primary" type="submit">
+            Encrypt &amp; Save to Vault
+          </button>
+        </form>
+
+        <footer class="drop-footer">
+          <p class="airgap-note">
+            Encrypted in RAM with local <code>vault.key</code> (AES-256-GCM) before writing to Google Sheets.
+            Single-use link. Never visible to AI.
+          </p>
+        </footer>
+      </section>
+    </main>
+
+    <script src="../assets/app.js"></script>
+  </body>
+</html>

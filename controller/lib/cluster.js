@@ -5,6 +5,15 @@ const os = require("os");
 const net = require("net");
 const path = require("path");
 const { execFile } = require("child_process");
+const {
+  NODE_CLASSES,
+  getNodeClass,
+  isUserEndpoint,
+  isComputeWorker,
+  getPowerMode,
+  getNodePresence,
+  applyNodeClassDefaults,
+} = require("../../shared/app-kit");
 
 const REPO_ROOT = path.resolve(__dirname, "../..");
 const ENV_PATH = path.join(REPO_ROOT, ".cluster", "cluster.env");
@@ -84,7 +93,7 @@ function getNode(nodeId) {
   return node;
 }
 
-function filterNodes({ nodeId, role } = {}) {
+function filterNodes({ nodeId, role, workersOnly = false } = {}) {
   const inv = loadInventory();
   let nodes = inv.nodes;
   if (nodeId && nodeId !== "all") {
@@ -95,7 +104,47 @@ function filterNodes({ nodeId, role } = {}) {
   if (role) {
     nodes = nodes.filter((n) => Array.isArray(n.roles) && n.roles.includes(role));
   }
+  if (workersOnly && role !== "endpoint") {
+    nodes = nodes.filter((n) => !isUserEndpoint(n));
+  }
   return nodes;
+}
+
+function buildPeersPayload(nodes) {
+  return (
+    JSON.stringify(
+      (nodes || []).map((n) => {
+        const nodeClass = getNodeClass(n);
+        const powerMode = getPowerMode(n);
+        const endpoint = nodeClass === NODE_CLASSES.ENDPOINT;
+        return {
+          id: n.id,
+          platform: n.platform || "android",
+          osName: n.osName || n.model || null,
+          mdnsHost: n.mdnsHost === undefined ? null : n.mdnsHost,
+          lanIp: n.lanIp || null,
+          tailscaleIp: n.tailscaleIp || null,
+          agentPort: n.agentPort || 8080,
+          nodeClass,
+          powerMode,
+          haEligible:
+            n.haEligible !== undefined
+              ? Boolean(n.haEligible)
+              : endpoint
+                ? false
+                : (!n.platform || n.platform === "android") && Number(n.agentPort || 8080) === 8080,
+          haPriority: n.haPriority !== undefined ? Number(n.haPriority) : 100,
+          roles: Array.isArray(n.roles) ? n.roles : [],
+          capabilities: Array.isArray(n.capabilities) ? n.capabilities : [],
+          agyVersion: n.agyVersion || null,
+          model: n.model || null,
+          androidVersion: n.androidVersion || null,
+        };
+      }),
+      null,
+      2
+    ) + "\n"
+  );
 }
 
 function isTailscaleIp(ip) {
@@ -325,6 +374,7 @@ function runSshCommand(sshInfo, remoteScript, stdinBuffer = null, timeoutMs = 60
       });
     });
     if (stdinBuffer && child.stdin) {
+      child.stdin.on("error", () => {});
       child.stdin.write(stdinBuffer);
       child.stdin.end();
     }
@@ -341,6 +391,14 @@ module.exports = {
   upsertNode,
   getNode,
   filterNodes,
+  buildPeersPayload,
+  NODE_CLASSES,
+  getNodeClass,
+  isUserEndpoint,
+  isComputeWorker,
+  getPowerMode,
+  getNodePresence,
+  applyNodeClassDefaults,
   isTailscaleIp,
   localHasTailscale,
   resolveNodeEndpoints,

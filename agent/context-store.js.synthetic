@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "cluster-agent-context-store",
+      "user_intent": "Persist cross-surface AI threads, bounded recent turns, rolling summaries, and bidirectional AGY session links",
+      "trigger": "router.thread_crud",
+      "steps": [
+        "validate:sanitize_thread_fields_and_privacy_level",
+        "transform:append_bounded_turns_and_update_summary",
+        "emit:atomic_json_persist_and_return_thread"
+      ],
+      "outcome": "Active thread state survives restarts and stays synchronized with AGY sessions"
+    }
+  ]
+}

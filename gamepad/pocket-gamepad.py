@@ -58,6 +58,7 @@ EV_ABS = 0x03
 EV_MSC = 0x04
 SYN_REPORT = 0x00
 
+BTN_JOYSTICK = 288
 BTN_SOUTH = 304
 BTN_EAST = 305
 BTN_NORTH = 307
@@ -428,19 +429,47 @@ def read_evdev_descriptor(event_path):
         os.close(fd)
 
 
-def matches_gamepad(desc):
-    if desc.get("vendor") == 0x18d1 and desc.get("product") == 0x9400:
-        return True
-    nm = (desc.get("name") or "").lower()
-    if "stadia" in nm:
-        return True
+GAMEPAD_VENDORS = set([0x18d1, 0x2dc8, 0x045e, 0x054c, 0x057e])
+GAMEPAD_NAME_TOKENS = (
+    "stadia",
+    "8bitdo",
+    "xbox",
+    "dualshock",
+    "dualsense",
+    "wireless controller",
+    "pro controller",
+    "gamepad",
+)
+
+
+def is_bt_gamepad_name(name):
+    nm = (name or "").lower()
+    if not nm:
+        return False
+    for tok in GAMEPAD_NAME_TOKENS:
+        if tok in nm:
+            return True
     for extra in EXTRA_MATCH:
         if extra and extra in nm:
             return True
     return False
 
 
-def scan_physical_gamepad():
+def matches_gamepad(desc):
+    if desc.get("vendor") == 0x18d1 and desc.get("product") == 0x9400:
+        return True
+    key_bits = set(desc.get("keyBits") or [])
+    if BTN_SOUTH not in key_bits and BTN_JOYSTICK not in key_bits:
+        return False
+    if desc.get("vendor") in GAMEPAD_VENDORS:
+        return True
+    if is_bt_gamepad_name(desc.get("name")):
+        return True
+    return False
+
+
+def scan_physical_gamepads():
+    pads = []
     paths = sorted(glob.glob("/dev/input/event*"))
     for p in paths:
         if is_virtual_input_device(p):
@@ -448,10 +477,15 @@ def scan_physical_gamepad():
         try:
             desc = read_evdev_descriptor(p)
             if matches_gamepad(desc):
-                return desc
+                pads.append(desc)
         except Exception:
             continue
-    return None
+    return pads
+
+
+def scan_physical_gamepad():
+    pads = scan_physical_gamepads()
+    return pads[0] if pads else None
 
 
 def create_uinput_device(desc):
@@ -556,6 +590,43 @@ def write_uinput_events(fd, events):
     for ev_type, code, value in events:
         chunks.append(struct.pack(EVENT_FMT, sec, usec, ev_type, code, value))
     os.write(fd, b"".join(chunks))
+
+
+def reset_uinput_neutral(fd, desc):
+    if fd is None or not isinstance(desc, dict):
+        return
+    events = []
+    for code in (desc.get("keyBits") or []):
+        try:
+            events.append((EV_KEY, int(code), 0))
+        except Exception:
+            pass
+    for ax in (desc.get("absAxes") or []):
+        try:
+            if isinstance(ax, dict):
+                code = int(ax.get("code", -1))
+                amin = int(ax.get("min", 0))
+            elif isinstance(ax, (list, tuple)) and len(ax) >= 2:
+                code = int(ax[0])
+                amin = int(ax[1])
+            else:
+                continue
+            if code < 0:
+                continue
+            if code in (0, 1, 2, 3, 4, 5, 16, 17):
+                val = 0
+            elif code in (9, 10) or amin >= 0:
+                val = amin
+            else:
+                val = 0
+            events.append((EV_ABS, code, val))
+        except Exception:
+            pass
+    events.append((EV_SYN, SYN_REPORT, 0))
+    try:
+        write_uinput_events(fd, events)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -775,7 +846,7 @@ class SimpleMqttClient(object):
 # Bluetooth helpers (BlueZ 5.50 & 5.66 compatible)
 # ---------------------------------------------------------------------------
 
-def list_paired_stadia_devices():
+def list_paired_bt_gamepads():
     found = []
     try:
         out = subprocess.check_output(["bluetoothctl", "devices"], timeout=4, stderr=subprocess.STDOUT).decode("utf-8", errors="replace")
@@ -787,7 +858,7 @@ def list_paired_stadia_devices():
             if len(parts) < 3:
                 continue
             mac, name = parts[1].strip(), parts[2].strip()
-            if "stadia" not in name.lower():
+            if not is_bt_gamepad_name(name):
                 continue
             paired = False
             trusted = False
@@ -815,6 +886,9 @@ def list_paired_stadia_devices():
     except Exception:
         pass
     return found
+
+
+list_paired_stadia_devices = list_paired_bt_gamepads
 
 
 # ---------------------------------------------------------------------------
@@ -861,6 +935,7 @@ class GamepadRouter(object):
         # Target telemetry
         self.uinput_lock = threading.Lock()
         self.uinput_fd = None
+        self.uinput_desc = None
         self.uinput_desc_sig = None
         self.uinput_device_name = None
         self.uinput_source_node = None
@@ -957,7 +1032,7 @@ class GamepadRouter(object):
             self.manual_override_until = time.time() + 120.0
 
         if old_target and old_target != target_id and self.rx_connected:
-            self._send_pcgp(old_target, MSG_RELEASE, json.dumps({"sourceNode": NODE_ID}).encode("utf-8"))
+            self._send_pcgp(old_target, MSG_RELEASE, json.dumps({"sourceNode": NODE_ID, "reason": "route-change"}).encode("utf-8"))
         if self.rx_connected and self.rx_last_desc:
             self.rx_force_rehello.set()
 
@@ -1139,6 +1214,7 @@ class GamepadRouter(object):
             v_src = self.uinput_source_node
             v_modern = self.uinput_used_modern
             last_ago = int((time.time() - self.tx_last_rx_ts) * 1000) if self.tx_last_rx_ts > 0 else None
+        bt_paired = self.get_bt_paired(force=include_bt_refresh and not self.bt_paired_cache)
         return {
             "ok": True,
             "nodeId": NODE_ID,
@@ -1162,7 +1238,8 @@ class GamepadRouter(object):
                 "vendor": self.rx_vendor,
                 "product": self.rx_product,
                 "packetsSent": self.rx_packets_sent,
-                "btPairedStadia": self.get_bt_paired(force=include_bt_refresh and not self.bt_paired_cache),
+                "btPairedStadia": bt_paired,
+                "btPairedControllers": bt_paired,
                 "btPairing": dict(self.bt_pairing),
             },
             "target": {
@@ -1209,6 +1286,7 @@ class GamepadRouter(object):
                                 self.uinput_fd = None
                             fd, used_modern = create_uinput_device(desc)
                             self.uinput_fd = fd
+                            self.uinput_desc = desc
                             self.uinput_desc_sig = sig
                             self.uinput_device_name = desc.get("name")
                             self.uinput_source_node = desc.get("sourceNode")
@@ -1235,13 +1313,25 @@ class GamepadRouter(object):
                             self.tx_last_rx_ts = time.time()
 
                 elif msg_type == MSG_RELEASE:
+                    reason = "route-change"
+                    try:
+                        rel_data = json.loads(payload.decode("utf-8")) if payload else {}
+                        if isinstance(rel_data, dict) and rel_data.get("reason"):
+                            reason = str(rel_data.get("reason"))
+                    except Exception:
+                        pass
                     with self.uinput_lock:
                         if self.uinput_fd is not None:
-                            destroy_uinput_device(self.uinput_fd)
-                            self.uinput_fd = None
-                            self.uinput_desc_sig = None
-                            self.uinput_device_name = None
-                            self.uinput_source_node = None
+                            if reason == "disconnect":
+                                reset_uinput_neutral(self.uinput_fd, self.uinput_desc)
+                                self.tx_last_rx_ts = time.time()
+                            else:
+                                destroy_uinput_device(self.uinput_fd)
+                                self.uinput_fd = None
+                                self.uinput_desc = None
+                                self.uinput_desc_sig = None
+                                self.uinput_device_name = None
+                                self.uinput_source_node = None
                     self.publish_mqtt_status()
 
             except socket.timeout:
@@ -1254,9 +1344,10 @@ class GamepadRouter(object):
                 last_watchdog = now
                 expired = False
                 with self.uinput_lock:
-                    if self.uinput_fd is not None and self.tx_last_rx_ts > 0 and (now - self.tx_last_rx_ts) > 15.0:
+                    if self.uinput_fd is not None and self.tx_last_rx_ts > 0 and (now - self.tx_last_rx_ts) > 300.0:
                         destroy_uinput_device(self.uinput_fd)
                         self.uinput_fd = None
+                        self.uinput_desc = None
                         self.uinput_desc_sig = None
                         self.uinput_device_name = None
                         self.uinput_source_node = None
@@ -1330,69 +1421,184 @@ class GamepadRouter(object):
             out.append((ev_type, code, value))
         return out
 
-    def _receiver_loop(self):
-        while not self.stop_evt.is_set():
-            desc = scan_physical_gamepad()
-            if not desc:
-                time.sleep(1.0)
-                continue
-
-            path = desc["path"]
-            fd = None
+    def _close_pad(self, entry):
+        fd = entry.get("fd")
+        if fd is not None:
             try:
-                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                fcntl.ioctl(fd, EVIOCGRAB, 0)
+            except Exception:
+                pass
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+
+    def _activate_pad(self, path, entry, send_hello_now=False):
+        desc = entry["desc"]
+        desc_payload = dict(desc)
+        desc_payload["sourceNode"] = NODE_ID
+        self.rx_connected = True
+        self.rx_device_name = desc["name"]
+        self.rx_device_path = path
+        self.rx_vendor = "0x%04x" % desc["vendor"]
+        self.rx_product = "0x%04x" % desc["product"]
+        self.rx_last_desc = desc_payload
+        self.held_keys.clear()
+        if send_hello_now:
+            with self.state_lock:
+                target_id = self.state.get("activeTargetId")
+            self._send_pcgp(target_id, MSG_HELLO, json.dumps(desc_payload).encode("utf-8"))
+        else:
+            self.rx_force_rehello.set()
+        self.publish_mqtt_event(
+            "connected",
+            "Controller '%s' connected on %s" % (desc["name"], NODE_ID),
+            {"receiverNodeId": NODE_ID, "deviceName": desc["name"]},
+        )
+        self.publish_mqtt_status()
+
+    def _clear_active_pad(self):
+        with self.state_lock:
+            cur_target = self.state.get("activeTargetId")
+        self._send_pcgp(cur_target, MSG_RELEASE, json.dumps({"sourceNode": NODE_ID, "reason": "disconnect"}).encode("utf-8"))
+        self.rx_connected = False
+        self.rx_device_name = None
+        self.rx_device_path = None
+        self.rx_vendor = None
+        self.rx_product = None
+        self.rx_last_desc = None
+        self.held_keys.clear()
+        self.publish_mqtt_status()
+
+    def _receiver_loop(self):
+        open_pads = {}
+        active_path = None
+        last_scan = 0.0
+        last_hb = 0.0
+        last_dev_mtime = 0
+        try:
+            while not self.stop_evt.is_set():
+                now = time.time()
+                dev_changed = False
                 try:
-                    fcntl.ioctl(fd, EVIOCGRAB, 1)
-                except Exception:
+                    cur_mtime = os.stat("/dev/input").st_mtime_ns
+                    if cur_mtime != last_dev_mtime:
+                        dev_changed = True
+                        last_dev_mtime = cur_mtime
+                except OSError:
                     pass
+                if (not open_pads and (now - last_scan >= 1.5)) or dev_changed:
+                    last_scan = now
+                    # Drop disappeared paths
+                    for p in list(open_pads.keys()):
+                        if not os.path.exists(p):
+                            self._close_pad(open_pads.pop(p))
+                            if p == active_path:
+                                active_path = None
 
-                desc_payload = dict(desc)
-                desc_payload["sourceNode"] = NODE_ID
+                    # Discover and grab newly appeared physical gamepads
+                    newly_added = []
+                    for desc in scan_physical_gamepads():
+                        p = desc["path"]
+                        if p in open_pads:
+                            continue
+                        fd = None
+                        try:
+                            fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+                            try:
+                                fcntl.ioctl(fd, EVIOCGRAB, 1)
+                            except Exception:
+                                pass
+                            open_pads[p] = {"fd": fd, "desc": desc, "buf": b""}
+                            newly_added.append(p)
+                        except OSError:
+                            if fd is not None:
+                                try:
+                                    os.close(fd)
+                                except Exception:
+                                    pass
 
-                self.rx_connected = True
-                self.rx_device_name = desc["name"]
-                self.rx_device_path = path
-                self.rx_vendor = "0x%04x" % desc["vendor"]
-                self.rx_product = "0x%04x" % desc["product"]
-                self.rx_last_desc = desc_payload
-                self.held_keys.clear()
-                self.rx_force_rehello.set()
+                    if active_path is None and open_pads:
+                        chosen = newly_added[-1] if newly_added else sorted(open_pads.keys())[-1]
+                        active_path = chosen
+                        self._activate_pad(active_path, open_pads[active_path], send_hello_now=False)
+                        last_hb = 0.0
+                    elif active_path is None and self.rx_connected:
+                        self._clear_active_pad()
 
-                self.publish_mqtt_event(
-                    "connected",
-                    "Controller '%s' connected on %s" % (desc["name"], NODE_ID),
-                    {"receiverNodeId": NODE_ID, "deviceName": desc["name"]},
-                )
-                self.publish_mqtt_status()
+                if not open_pads:
+                    time.sleep(1.0)
+                    continue
 
-                last_hb = 0.0
-                buf = b""
-                while not self.stop_evt.is_set():
-                    with self.state_lock:
-                        target_id = self.state.get("activeTargetId")
+                with self.state_lock:
+                    target_id = self.state.get("activeTargetId")
 
-                    now = time.time()
+                if active_path is not None and active_path in open_pads:
                     if self.rx_force_rehello.is_set():
                         self.rx_force_rehello.clear()
-                        self._send_pcgp(target_id, MSG_HELLO, json.dumps(desc_payload).encode("utf-8"))
+                        self._send_pcgp(target_id, MSG_HELLO, json.dumps(self.rx_last_desc).encode("utf-8"))
                         last_hb = now
                     elif now - last_hb >= 2.0:
                         self._send_pcgp(target_id, MSG_HEARTBEAT, b"")
                         last_hb = now
 
-                    r, _, _ = select.select([fd], [], [], 0.25)
-                    if not r:
+                fd_to_path = {entry["fd"]: p for p, entry in open_pads.items()}
+                try:
+                    ready, _, _ = select.select(list(fd_to_path.keys()), [], [], 0.05)
+                except (OSError, ValueError):
+                    ready = []
+
+                for rfd in ready:
+                    p = fd_to_path.get(rfd)
+                    entry = open_pads.get(p)
+                    if not entry:
                         continue
-                    chunk = os.read(fd, EVENT_SIZE * 64)
-                    if not chunk:
-                        break
-                    buf += chunk
+                    chunk = b""
+                    eof = False
+                    while True:
+                        try:
+                            part = os.read(rfd, EVENT_SIZE * 64)
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            eof = True
+                            break
+                        if not part:
+                            eof = True
+                            break
+                        chunk += part
+                        if len(part) < EVENT_SIZE * 64:
+                            break
+                    if eof and not chunk:
+                        self._close_pad(open_pads.pop(p))
+                        if p == active_path:
+                            if open_pads:
+                                active_path = sorted(open_pads.keys())[-1]
+                                self._activate_pad(active_path, open_pads[active_path], send_hello_now=False)
+                                last_hb = 0.0
+                            else:
+                                active_path = None
+                                self._clear_active_pad()
+                        continue
+
+                    entry["buf"] += chunk
                     raw_events = []
-                    while len(buf) >= EVENT_SIZE:
-                        ev_tuple = struct.unpack_from(EVENT_FMT, buf, 0)
-                        buf = buf[EVENT_SIZE:]
+                    while len(entry["buf"]) >= EVENT_SIZE:
+                        ev_tuple = struct.unpack_from(EVENT_FMT, entry["buf"], 0)
+                        entry["buf"] = entry["buf"][EVENT_SIZE:]
                         ev_type, code, value = ev_tuple[2], ev_tuple[3], ev_tuple[4]
                         raw_events.append((ev_type, code, value))
+
+                    if not raw_events:
+                        continue
+
+                    if p != active_path:
+                        has_real_input = any(t in (EV_KEY, EV_ABS) for (t, _c, _v) in raw_events)
+                        if not has_real_input:
+                            continue
+                        active_path = p
+                        self._activate_pad(active_path, entry, send_hello_now=True)
+                        last_hb = time.time()
 
                     filtered = self._process_hotkey_and_filter(raw_events)
                     if filtered:
@@ -1401,47 +1607,27 @@ class GamepadRouter(object):
                         packed = b"".join([struct.pack(WIRE_EVENT_FMT, t, c, v) for (t, c, v) in filtered])
                         if self._send_pcgp(cur_target, MSG_INPUT_BATCH, packed):
                             self.rx_packets_sent += 1
-            except OSError:
-                pass
-            except Exception:
-                pass
-            finally:
-                if fd is not None:
-                    try:
-                        fcntl.ioctl(fd, EVIOCGRAB, 0)
-                    except Exception:
-                        pass
-                    try:
-                        os.close(fd)
-                    except Exception:
-                        pass
-                with self.state_lock:
-                    cur_target = self.state.get("activeTargetId")
-                self._send_pcgp(cur_target, MSG_RELEASE, json.dumps({"sourceNode": NODE_ID}).encode("utf-8"))
-                self.rx_connected = False
-                self.rx_device_name = None
-                self.rx_device_path = None
-                self.rx_vendor = None
-                self.rx_product = None
-                self.rx_last_desc = None
-                self.held_keys.clear()
-                self.publish_mqtt_status()
-                time.sleep(1.0)
+        finally:
+            for p in list(open_pads.keys()):
+                self._close_pad(open_pads.pop(p))
+            if self.rx_connected:
+                self._clear_active_pad()
 
     # -----------------------------------------------------------------------
     # Bluetooth pairing & test injection
     # -----------------------------------------------------------------------
 
-    def start_bt_pair(self, timeout_sec=30):
+    def start_bt_pair(self, timeout_sec=30, target_mac=None):
         if self.bt_pairing.get("active"):
             return dict(self.bt_pairing)
         timeout_sec = max(10, min(90, int(timeout_sec or 30)))
+        wanted_mac = str(target_mac or "").strip().lower() or None
         self.bt_pairing = {
             "active": True,
             "status": "scanning",
             "mac": None,
             "name": None,
-            "message": "Put Stadia controller in pairing mode (hold Y + Stadia for 2s until orange flash)...",
+            "message": "Put your Bluetooth controller in pairing mode (8BitDo: hold Pair 3s; Stadia: hold Y + Stadia 2s)...",
             "startedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "finishedAt": None,
         }
@@ -1467,14 +1653,17 @@ class GamepadRouter(object):
                     if not r:
                         continue
                     line = proc.stdout.readline().decode("utf-8", errors="replace").strip()
-                    if "stadia" in line.lower() and "Device " in line:
-                        parts = line.split("Device ", 1)[1].split(" ", 1)
-                        mac = parts[0].strip()
-                        name = parts[1].strip() if len(parts) > 1 else "Stadia Controller"
-                        if len(mac) == 17 and mac.count(":") == 5:
-                            found_mac = mac
-                            found_name = name
-                            break
+                    if "Device " not in line:
+                        continue
+                    parts = line.split("Device ", 1)[1].split(" ", 1)
+                    mac = parts[0].strip()
+                    name = parts[1].strip() if len(parts) > 1 else ""
+                    if len(mac) != 17 or mac.count(":") != 5:
+                        continue
+                    if (wanted_mac and mac.lower() == wanted_mac) or (not wanted_mac and is_bt_gamepad_name(name)):
+                        found_mac = mac
+                        found_name = name or mac
+                        break
 
                 if not found_mac:
                     try:
@@ -1485,7 +1674,7 @@ class GamepadRouter(object):
                     self.bt_pairing.update({
                         "active": False,
                         "status": "timeout",
-                        "message": "No Stadia controller discovered within %ds." % timeout_sec,
+                        "message": "No Bluetooth controller discovered within %ds." % timeout_sec,
                         "finishedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                     })
                     self.publish_mqtt_status()
@@ -1495,22 +1684,80 @@ class GamepadRouter(object):
                     "status": "pairing",
                     "mac": found_mac,
                     "name": found_name,
-                    "message": "Found %s (%s), pairing & trusting..." % (found_name, found_mac),
+                    "message": "Found %s (%s), stopping scan & bonding..." % (found_name, found_mac),
                 })
-                cmds = "scan off\npair %s\ntrust %s\nconnect %s\nquit\n" % (found_mac, found_mac, found_mac)
-                proc.stdin.write(cmds.encode("utf-8"))
+                # Stop LE scan BEFORE pair so BlueZ 5.66 completes LTK bonding cleanly
+                proc.stdin.write(b"scan off\n")
                 proc.stdin.flush()
-                out, _ = proc.communicate(timeout=15)
-                out_str = out.decode("utf-8", errors="replace") if out else ""
+                time.sleep(0.35)
+                pair_log = []
+                pair_done = False
+                for attempt in range(2):
+                    proc.stdin.write(("pair %s\n" % found_mac).encode("utf-8"))
+                    proc.stdin.flush()
+                    pair_deadline = time.time() + 12.0
+                    attempt_failed = False
+                    while time.time() < pair_deadline and not self.stop_evt.is_set():
+                        r, _, _ = select.select([proc.stdout], [], [], 0.35)
+                        if not r:
+                            continue
+                        ln = proc.stdout.readline().decode("utf-8", errors="replace").strip()
+                        if ln:
+                            pair_log.append(ln)
+                        low = ln.lower()
+                        if "confirm passkey" in low or "authorize service" in low or "request confirmation" in low:
+                            try:
+                                proc.stdin.write(b"yes\n")
+                                proc.stdin.flush()
+                            except Exception:
+                                pass
+                        if "Pairing successful" in ln or "Bonded: yes" in ln or "AlreadyExists" in ln:
+                            pair_done = True
+                            break
+                        if "Failed to pair" in ln or ("Authentication" in ln and "Failed" in ln):
+                            attempt_failed = True
+                            break
+                    if pair_done:
+                        break
+                    if attempt == 0 and attempt_failed:
+                        time.sleep(0.6)
 
+                proc.stdin.write(("trust %s\nconnect %s\n" % (found_mac, found_mac)).encode("utf-8"))
+                proc.stdin.flush()
+                conn_deadline = time.time() + 8.0
+                while time.time() < conn_deadline and not self.stop_evt.is_set():
+                    r, _, _ = select.select([proc.stdout], [], [], 0.35)
+                    if not r:
+                        continue
+                    ln = proc.stdout.readline().decode("utf-8", errors="replace").strip()
+                    if ln:
+                        pair_log.append(ln)
+                    low = ln.lower()
+                    if "confirm passkey" in low or "authorize service" in low or "request confirmation" in low:
+                        try:
+                            proc.stdin.write(b"yes\n")
+                            proc.stdin.flush()
+                        except Exception:
+                            pass
+                    if "Connection successful" in ln or "Connected: yes" in ln or "Failed to connect" in ln:
+                        break
+
+                try:
+                    proc.stdin.write(b"quit\n")
+                    proc.stdin.flush()
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+
+                out_str = "\n".join(pair_log)
                 paired_list = self.get_bt_paired(force=True)
-                ok_pair = any(d["mac"].lower() == found_mac.lower() for d in paired_list) or ("Pairing successful" in out_str)
+                ok_pair = any(d["mac"].lower() == found_mac.lower() and d.get("paired") for d in paired_list) or pair_done
                 self.bt_pairing.update({
                     "active": False,
                     "status": "paired" if ok_pair else "failed",
                     "mac": found_mac,
                     "name": found_name,
-                    "message": "Paired and trusted %s (%s)" % (found_name, found_mac) if ok_pair else out_str[-240:],
+                    "message": "Bonded, paired, and trusted %s (%s)" % (found_name, found_mac) if ok_pair else out_str[-240:],
                     "finishedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 })
                 self.publish_mqtt_status()
@@ -1747,7 +1994,7 @@ def make_handler(router):
                 return
 
             if p == "/bt/pair":
-                res = router.start_bt_pair(body.get("timeoutSec", 30))
+                res = router.start_bt_pair(body.get("timeoutSec", 30), body.get("mac"))
                 self._send_json(202, {"ok": True, "pairing": res})
                 return
 

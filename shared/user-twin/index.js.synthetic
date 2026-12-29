@@ -1,0 +1,14 @@
+{
+  "workflows": [
+    {
+      "id": "user-twin-sdk",
+      "user_intent": "Expose unified entry point for User Twin session mining, storage, playbook distillation, prediction, evaluation, and AGY hooks",
+      "trigger": "twin.load_module",
+      "steps": [
+        "setup:aggregate_miner_store_playbook_predictor_evaluator_and_hooks",
+        "transform:expose_unified_user_twin_exports"
+      ],
+      "outcome": "CLI tools, hook runner, and tests consume one consistent User Twin SDK"
+    }
+  ]
+}

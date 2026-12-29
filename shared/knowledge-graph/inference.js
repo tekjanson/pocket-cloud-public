@@ -684,6 +684,7 @@ function runInferenceEngine(store, context = {}) {
     "integration:zigbee2mqtt": { deps: ["singleton:zigbee2mqtt"], rooms: [] },
     "integration:google_nest": { deps: [], rooms: ["dining_room", "office"] },
     "integration:3d_printer": { deps: ["device:3d_printer", "app:cad-studio"], rooms: ["office"] },
+    "integration:bambu_lab": { deps: ["app:cad-studio"], rooms: ["office"] },
     "integration:frigate_nvr": { deps: [...(frigateContainer ? [frigateContainer.id] : []), "mqtt_topic:frigate/#"], rooms: [] },
     "integration:govee_lan_ble": { deps: [], rooms: ["office", "grill", "patio"] },
     "integration:switchbot_ble": { deps: [], rooms: ["upstairs_bathroom"] },
@@ -691,6 +692,10 @@ function runInferenceEngine(store, context = {}) {
     "integration:lg_webos_thinq": { deps: [], rooms: ["media_room", "stairs"] },
     "integration:esphome": { deps: [], rooms: ["sitting_room"] },
     "integration:tuya_localtuya": { deps: [], rooms: ["foyer", "kitchen"] },
+    "integration:a_o_smith": { deps: [], rooms: ["basement"] },
+    "integration:ge_smarthq": { deps: [], rooms: ["basement"] },
+    "integration:yolink": { deps: [], rooms: ["hot_tub"] },
+    "integration:kia_uvo_bluelink": { deps: [], rooms: ["garage"] },
     "integration:google_cast_snapcast": { deps: ["media_provider:sound-caster"], rooms: ["kitchen", "office"] },
     "integration:google_cast": { deps: ["media_provider:sound-caster"], rooms: ["sitting_room", "bedroom"] },
     "integration:google_mesh_wifi": { deps: ["app:home-hub"], rooms: ["office"] },
@@ -904,7 +909,7 @@ function runInferenceEngine(store, context = {}) {
   );
 
   const toolTargets = {
-    "tool:cluster_home": ["app:home-hub", "singleton:zigbee2mqtt"],
+    "tool:cluster_home": ["app:home-hub", "singleton:zigbee2mqtt", ...(haContainer ? [haContainer.id] : [])],
     "tool:cluster_media": ["media_provider:disc-caster", "app:disc-caster"],
     "tool:cluster_sound": ["media_provider:sound-caster", "app:sound-caster"],
     "tool:cluster_mqtt_profile": ["app:mqtt-profiler", "singleton:mosquitto"],
@@ -913,7 +918,6 @@ function runInferenceEngine(store, context = {}) {
     "tool:cluster_gamepad": ["app:game-caster", ...(gameHost ? [gameHost.id] : [])],
     "tool:cluster_cad": ["app:cad-studio", "device:3d_printer"],
     "tool:cluster_apps": ["app:waymark", "app:home-hub", "app:knowledge-graph"],
-    "tool:cluster_ideas": ["app:waymark"],
     "tool:cluster_agy": [workstationHost ? workstationHost.id : null, tabletHost ? tabletHost.id : null].filter(Boolean),
     "tool:cluster_guardian": [tvHost ? tvHost.id : null, "singleton:mosquitto"].filter(Boolean),
     "tool:cluster_status": [tvHost ? tvHost.id : null, "singleton:mosquitto"].filter(Boolean),

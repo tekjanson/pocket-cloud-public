@@ -1,0 +1,16 @@
+{
+  "workflows": [
+    {
+      "id": "clusterctl-blog-onboard-wizard",
+      "user_intent": "Launch a local loopback Onboarding Handoff UI, Waymark Setup Checklist tab, and headed Google Chrome tabs to assist with Tier 1 blog platform signup, IndexNow setup, and Vault API verification",
+      "trigger": "blog:start_blog_onboarding",
+      "steps": [
+        "ensure:waymark_setup_checklist_workbench_and_vault_passwords",
+        "serve:loopback_handoff_ui_with_session_token_auth",
+        "launch:headed_chrome_with_handoff_checklist_and_platform_tabs",
+        "verify:api_credentials_and_indexnow_then_sync_waymark_checklist"
+      ],
+      "outcome": "User completes CAPTCHA/email checks in Chrome, stores verified Tier 1 API tokens in Waymark Vault, and checks off Waymark Setup Checklist items automatically"
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+[Unit]
+Description=Pocket Cloud BLE Lights Bridge (__NODE_ID__)
+After=network-online.target bluetooth.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=NODE_ID=__NODE_ID__
+Environment=CLUSTER_AGENT_URL=http://127.0.0.1:8080
+Environment=MQTT_HOST=__MQTT_HOST__
+Environment=MQTT_FALLBACK_HOST=__MQTT_FALLBACK_HOST__
+Environment=MQTT_PORT=1883
+ExecStart=/usr/bin/python3 %h/apps/pocket-ble-lights/pocket-ble-lights.py
+Restart=always
+RestartSec=5
+StandardOutput=append:%h/.cluster/logs/ble-lights.log
+StandardError=append:%h/.cluster/logs/ble-lights.log
+
+[Install]
+WantedBy=default.target

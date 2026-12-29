@@ -1,0 +1,17 @@
+{
+  "workflows": [
+    {
+      "id": "voice-pack-builder",
+      "user_intent": "Assemble a portable single-file My Voice Pack markdown document and structured profile outside git",
+      "trigger": "voice_pack.build",
+      "steps": [
+        "setup:mine_sources_and_compute_metrics",
+        "transform:select_stratified_exemplars_and_synthesize_profile",
+        "transform:render_portable_self_contained_voice_pack_markdown",
+        "guard:audit_generated_pack_for_toddler_safety",
+        "emit:write_voice_pack_md_profile_json_corpus_jsonl_and_report_json"
+      ],
+      "outcome": "Self-contained portable my-voice-pack.md and machine-readable voice-profile.json ready for any AI"
+    }
+  ]
+}

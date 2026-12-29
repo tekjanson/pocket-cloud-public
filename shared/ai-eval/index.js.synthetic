@@ -1,0 +1,14 @@
+{
+  "workflows": [
+    {
+      "id": "ai-eval-sdk",
+      "user_intent": "Provide a unified entry point for Pocket Cloud human-feel LLM evaluation, judging, acoustic roundtrips, and reporting",
+      "trigger": "eval.load_module",
+      "steps": [
+        "setup:aggregate_rubric_judge_acoustic_report_and_runner",
+        "transform:expose_unified_eval_exports"
+      ],
+      "outcome": "CLI scripts and tests consume one consistent evaluation harness"
+    }
+  ]
+}

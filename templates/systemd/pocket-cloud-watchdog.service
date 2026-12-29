@@ -1,0 +1,19 @@
+[Unit]
+Description=Pocket Cloud Local Self-Healing Watchdog (__NODE_ID__)
+After=network-online.target pocket-cloud-agent.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.cluster/node.env
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+ExecStart=%h/.cluster/bin/linux-watchdog.sh
+Restart=always
+RestartSec=5
+MemoryMax=48M
+StandardOutput=append:%h/.cluster/logs/watchdog.log
+StandardError=append:%h/.cluster/logs/watchdog.log
+
+[Install]
+WantedBy=default.target

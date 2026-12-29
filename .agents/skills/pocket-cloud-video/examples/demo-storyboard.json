@@ -1,0 +1,185 @@
+{
+  "version": 1,
+  "title": "Six Tactile Buttons Built for My Two-Year-Old",
+  "format": "16:9",
+  "fps": 30,
+  "styleLock": {
+    "theme": "dark-studio",
+    "visualFamily": "layered-2d-sprites",
+    "allowedVisualTypes": [
+      "motion-html",
+      "app-stage"
+    ],
+    "accent": "#f59e0b",
+    "secondaryAccent": "#38bdf8",
+    "artStylePrompt": "Warm twilight storybook gouache and colored-pencil illustration, cozy golden hearth glow, deep indigo shadows, strictly textless"
+  },
+  "voiceLock": {
+    "enforce": true,
+    "anchorSeed": 42,
+    "maxExagDelta": 0.25,
+    "maxSpeedDelta": 0.06,
+    "maxF0DriftSt": 2.5,
+    "maxLoudnessDriftDb": 2.8,
+    "maxEmotionChangesPerScene": 2,
+    "allowPitchShift": false
+  },
+  "voice": {
+    "mode": "cloned",
+    "voiceId": "narrator",
+    "engine": "chatterbox",
+    "speed": 1.0,
+    "emotion": "warm"
+  },
+  "music": {
+    "track": "ambient-tech.wav",
+    "volumeDb": -26
+  },
+  "captions": {
+    "burnIn": false,
+    "style": "bottom"
+  },
+  "thumbnail": {
+    "title": "SMALL HANDS, BIG MAGIC",
+    "subtitle": "",
+    "accent": "#f59e0b",
+    "badge": "LAYERED STORYBOARD",
+    "style": "default",
+    "layout": "hero-bold",
+    "bgImage": "thumb-hero.jpg",
+    "bgSceneId": ""
+  },
+  "closingLoop": {
+    "enabled": true,
+    "githubHandle": "example",
+    "repoUrl": "https://github.com/example/pocket-cloud-demo"
+  },
+  "scenes": [
+    {
+      "id": "hook-heart",
+      "chapter": "Built With Love",
+      "emotion": "warm",
+      "storyBeat": {
+        "intent": "hook",
+        "expectedMood": "warm",
+        "visualSubject": "Creator and toddler on living room rug with glowing star lantern composited over painted twilight background plate",
+        "keyTerms": ["building", "magic", "people", "love"]
+      },
+      "narration": "[warm] The best part of building with AI isn't faster code. [pause 0.25s] It's making real-world magic for the people you love.",
+      "pauseAfterSec": 0.25,
+      "seed": 42,
+      "speed": 1.0,
+      "transition": "fade",
+      "visual": {
+        "type": "motion-html",
+        "template": "custom",
+        "htmlSrc": "scene1-heart.html",
+        "kicker": "SMALL HANDS · BIG MAGIC",
+        "title": "Built for an Audience of One",
+        "subtitle": "Making real-world magic for the people you love"
+      }
+    },
+    {
+      "id": "the-problem",
+      "chapter": "The Problem",
+      "emotion": "curious",
+      "storyBeat": {
+        "intent": "problem",
+        "expectedMood": "curious",
+        "visualSubject": "Layered library tote and disc gliding into an old laptop while characters settle on the couch",
+        "keyTerms": ["library", "disc", "laptop", "couch"]
+      },
+      "narration": "[curious] Movie night starts with a real library disc in our bag, [pause 0.25s] [warm] slid into an old laptop before we curl up on the couch.",
+      "pauseAfterSec": 0.25,
+      "seed": 42,
+      "speed": 1.0,
+      "transition": "dissolve",
+      "visual": {
+        "type": "motion-html",
+        "template": "custom",
+        "htmlSrc": "scene2-library.html",
+        "kicker": "THE LIBRARY RITUAL",
+        "title": "A Real Disc, Beginning to End",
+        "subtitle": "Library disc into an old laptop before curling up on the couch"
+      }
+    },
+    {
+      "id": "christmas-wonder",
+      "chapter": "Small Hands, Big Wonder",
+      "emotion": "curious",
+      "storyBeat": {
+        "intent": "proof",
+        "expectedMood": "curious",
+        "visualSubject": "Six-button remote sprite with tactile press ripple and toddler pose cross-fade from reaching to joyful wonder",
+        "keyTerms": ["button", "remote", "ceiling", "stars"]
+      },
+      "narration": "[curious] By the tree, a chunky six-button remote puts wonder in her tiny hands. [pause 0.25s] [warm] One press paints the ceiling with stars, and she turns back laughing.",
+      "pauseAfterSec": 0.25,
+      "seed": 42,
+      "speed": 1.0,
+      "transition": "dissolve",
+      "visual": {
+        "type": "motion-html",
+        "template": "custom",
+        "htmlSrc": "scene3-wonder.html",
+        "kicker": "SAFE AGENCY & WONDER",
+        "title": "Six Tactile Buttons, Whole Room Alive",
+        "subtitle": "One tactile button press paints the ceiling with stars"
+      }
+    },
+    {
+      "id": "live-demo",
+      "chapter": "Live Walkthrough",
+      "emotion": "warm",
+      "storyBeat": {
+        "intent": "solution",
+        "expectedMood": "warm",
+        "visualSubject": "Read-only live browser interface showing the self-hosted remote controls",
+        "keyTerms": ["live", "browser", "local", "controls"]
+      },
+      "narration": "[warm] Everything runs locally on our own hardware, [pause 0.25s] so every button maps cleanly in a fast browser view.",
+      "pauseAfterSec": 0.25,
+      "seed": 42,
+      "speed": 1.0,
+      "transition": "smoothleft",
+      "visual": {
+        "type": "app-stage",
+        "url": "http://pocket-cloud.local:8080/",
+        "label": "Live Local Interface Walkthrough",
+        "readyWaitMs": 2600,
+        "steps": [
+          { "action": "wait", "ms": 1000 },
+          { "action": "callout", "x": 0.45, "y": 0.24, "label": "Local Hardware Controls", "accent": "#f59e0b", "durationMs": 2000 },
+          { "action": "smoothScroll", "y": 240, "durationMs": 2000 },
+          { "action": "wait", "ms": 1000 }
+        ]
+      }
+    },
+    {
+      "id": "cta-outro",
+      "chapter": "Get Started",
+      "emotion": "warm",
+      "storyBeat": {
+        "intent": "cta",
+        "expectedMood": "warm",
+        "visualSubject": "Layered waving characters beside glowing lantern with StageKit.outroStripHtml displaying @example and github.com/example/pocket-cloud-demo",
+        "keyTerms": ["open", "source", "github", "repo", "example"]
+      },
+      "narration": "[warm] Every hour saved on tech is an hour back on the rug. [pause 0.25s] Our open notes live at github.com/example/pocket-cloud-demo or @example on GitHub.",
+      "pauseAfterSec": 0.35,
+      "seed": 42,
+      "speed": 1.0,
+      "transition": "fade",
+      "visual": {
+        "type": "motion-html",
+        "template": "custom",
+        "htmlSrc": "scene4-outro.html",
+        "kicker": "PASSING ON THE MAGIC",
+        "title": "Hours Back on the Rug",
+        "subtitle": "Open notes at github.com/example/pocket-cloud-demo",
+        "repoUrl": "https://github.com/example/pocket-cloud-demo",
+        "githubHandle": "example"
+      }
+    }
+  ]
+}

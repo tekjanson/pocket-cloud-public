@@ -4,12 +4,14 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
+const zlib = require("zlib");
 const { execFileSync } = require("child_process");
 const {
   REPO_ROOT,
   getClusterConfig,
   loadInventory,
   filterNodes,
+  buildPeersPayload,
   nodeRequest,
   resolveSshTarget,
   runSshCommand,
@@ -18,26 +20,7 @@ const {
 
 function buildPeersJson() {
   const inv = loadInventory();
-  const list = (inv.nodes || []).map((n) => ({
-    id: n.id,
-    platform: n.platform || "android",
-    osName: n.osName || n.model || null,
-    mdnsHost: n.mdnsHost === undefined ? null : n.mdnsHost,
-    lanIp: n.lanIp || null,
-    tailscaleIp: n.tailscaleIp || null,
-    agentPort: n.agentPort || 8080,
-    haEligible:
-      n.haEligible !== undefined
-        ? Boolean(n.haEligible)
-        : (!n.platform || n.platform === "android") && Number(n.agentPort || 8080) === 8080,
-    haPriority: n.haPriority !== undefined ? Number(n.haPriority) : 100,
-    roles: Array.isArray(n.roles) ? n.roles : [],
-    capabilities: Array.isArray(n.capabilities) ? n.capabilities : [],
-    agyVersion: n.agyVersion || null,
-    model: n.model || null,
-    androidVersion: n.androidVersion || null,
-  }));
-  return JSON.stringify(list, null, 2) + "\n";
+  return buildPeersPayload(inv.nodes);
 }
 
 async function syncPeersFile(node, sshInfo) {
@@ -49,13 +32,46 @@ async function syncPeersFile(node, sshInfo) {
       Buffer.from(peersJson, "utf8"),
       15000
     );
-    if (!r.ok) throw new Error(`peers.json sync failed: ${r.stderr}`);
-    return;
+    if (r.ok) return;
+    if (r.exitCode !== 255) {
+      throw new Error(`peers.json sync failed: ${r.stderr}`);
+    }
   }
   await nodeRequest(node, "PUT", "/api/files?path=.cluster/peers.json", {
     content: peersJson,
     mode: "600",
   });
+}
+
+const AGENT_SHARED_LIBS = ["agent-harness", "app-kit", "command-bus", "context-router", "event-bus", "ui-kit"];
+
+function copyDirFiltered(srcDir, destDir, { skipNames = new Set(["node_modules", ".git", "test", "tmp", ".cache"]), skipExt = [] } = {}) {
+  if (!fs.existsSync(srcDir)) return;
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (skipNames.has(ent.name)) continue;
+    if (skipExt.some((ext) => ent.name.endsWith(ext))) continue;
+    const src = path.join(srcDir, ent.name);
+    const dst = path.join(destDir, ent.name);
+    if (ent.isDirectory()) {
+      copyDirFiltered(src, dst, { skipNames, skipExt });
+    } else if (ent.isFile()) {
+      fs.copyFileSync(src, dst);
+    }
+  }
+}
+
+function bundleAgentSharedLibs(destAgentDir) {
+  const sharedRoot = path.join(REPO_ROOT, "shared");
+  const destSharedRoot = path.join(destAgentDir, "_shared");
+  fs.mkdirSync(destSharedRoot, { recursive: true });
+  for (const pkg of AGENT_SHARED_LIBS) {
+    const srcPkg = path.join(sharedRoot, pkg);
+    if (!fs.existsSync(srcPkg)) continue;
+    const dstPkg = path.join(destSharedRoot, pkg);
+    fs.rmSync(dstPkg, { recursive: true, force: true });
+    copyDirFiltered(srcPkg, dstPkg);
+  }
 }
 
 function createTarGz(cwd, files = ["."]) {
@@ -64,14 +80,48 @@ function createTarGz(cwd, files = ["."]) {
   });
 }
 
-function createAgentTarGz(agentDir) {
-  const readmePath = path.join(REPO_ROOT, "README.md");
-  if (fs.existsSync(readmePath)) {
-    return execFileSync("tar", ["-czf", "-", "-C", agentDir, ".", "-C", REPO_ROOT, "README.md"], {
-      maxBuffer: 50 * 1024 * 1024,
+function withStagedAgentDir(agentDir, fn) {
+  const stageDir = path.join(os.tmpdir(), `cluster-agent-pkg-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
+  try {
+    copyDirFiltered(agentDir, stageDir, {
+      skipNames: new Set(["node_modules", ".git", "tmp", ".cache"]),
+      skipExt: [".synthetic"],
     });
+    const readmePath = path.join(REPO_ROOT, "README.md");
+    if (fs.existsSync(readmePath)) {
+      fs.copyFileSync(readmePath, path.join(stageDir, "README.md"));
+    }
+    bundleAgentSharedLibs(stageDir);
+    return fn(stageDir);
+  } finally {
+    fs.rmSync(stageDir, { recursive: true, force: true });
   }
-  return createTarGz(agentDir, ["."]);
+}
+
+function createAgentTarGz(agentDir) {
+  return withStagedAgentDir(agentDir, (stageDir) => createTarGz(stageDir, ["."]));
+}
+
+function collectBundleFiles(dir, rootDir, out = []) {
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) {
+      collectBundleFiles(full, rootDir, out);
+    } else if (ent.isFile()) {
+      out.push({
+        rel: path.relative(rootDir, full).replace(/\\/g, "/"),
+        b64: fs.readFileSync(full).toString("base64"),
+      });
+    }
+  }
+  return out;
+}
+
+function createAgentJsonBundleGz(agentDir) {
+  return withStagedAgentDir(agentDir, (stageDir) => {
+    const files = collectBundleFiles(stageDir, stageDir);
+    return zlib.gzipSync(Buffer.from(JSON.stringify(files), "utf8"));
+  });
 }
 
 async function execViaSshOrHttp(node, sshInfo, command, stdinBuf = null, timeoutMs = 60000) {
@@ -137,6 +187,7 @@ async function updateAgentComponent(node, sshInfo, log) {
       fs.copyFileSync(repoReadme, tmpReadme);
       fs.renameSync(tmpReadme, dstReadme);
     }
+    bundleAgentSharedLibs(destDir);
     fs.mkdirSync(path.join(os.homedir(), ".cluster"), { recursive: true });
     fs.writeFileSync(path.join(os.homedir(), ".cluster", "peers.json"), buildPeersJson());
     execFileSync("systemctl", ["--user", "restart", "pocket-cloud-agent.service"], { stdio: "pipe" });
@@ -179,9 +230,73 @@ async function updateAgentComponent(node, sshInfo, log) {
         60000
       );
       if (!uploadRes.ok) {
-        throw new Error(`Remote agent update failed: ${uploadRes.stderr || uploadRes.stdout}`);
+        if (!isMacos && uploadRes.exitCode === 255) {
+          log(`[${node.id}] SSH auth/connect failed; falling back to HTTP agent update...`);
+        } else {
+          throw new Error(`Remote agent update failed: ${uploadRes.stderr || uploadRes.stdout}`);
+        }
+      } else {
+        return { ok: true, version, via: isMacos ? "ssh:launchd-user" : "ssh:systemd-user" };
       }
-      return { ok: true, version, via: isMacos ? "ssh:launchd-user" : "ssh:systemd-user" };
+    }
+
+    if (!isAndroid && node.platform !== "macos" && node.serviceManager !== "launchd-user") {
+      await syncPeersFile(node, null);
+      const bundleGz = createAgentJsonBundleGz(agentDir);
+      const putRes = await nodeRequest(
+        node,
+        "PUT",
+        "/api/files?path=.cluster/tmp/agent-update.json.gz",
+        { content: bundleGz.toString("base64"), encoding: "base64", mode: "600" },
+        { timeoutMs: 60000 }
+      );
+      if (!putRes.ok) {
+        throw new Error(`HTTP Linux agent upload failed (HTTP ${putRes.status})`);
+      }
+      const unpackScript = [
+        'const fs=require("fs"),path=require("path"),zlib=require("zlib"),{execFileSync}=require("child_process");',
+        'const home=process.env.HOME,tmpDir=path.join(home,".cluster","tmp"),bundle=path.join(tmpDir,"agent-update.json.gz");',
+        'const staging=path.join(home,"apps","cluster-agent.staging"),dest=path.join(home,"apps","cluster-agent");',
+        'function cpDir(s,d){fs.mkdirSync(d,{recursive:true});for(const e of fs.readdirSync(s,{withFileTypes:true})){const a=path.join(s,e.name),b=path.join(d,e.name);if(e.isDirectory())cpDir(a,b);else if(e.isFile())fs.copyFileSync(a,b);}}',
+        'fs.rmSync(staging,{recursive:true,force:true});fs.mkdirSync(staging,{recursive:true});fs.mkdirSync(dest,{recursive:true});',
+        'const files=JSON.parse(zlib.gunzipSync(fs.readFileSync(bundle)).toString("utf8"));',
+        'for(const f of files){const p=path.join(staging,f.rel);fs.mkdirSync(path.dirname(p),{recursive:true});fs.writeFileSync(p,Buffer.from(f.b64,"base64"));}',
+        'for(const e of fs.readdirSync(staging)){if(e.endsWith(".js"))execFileSync(process.execPath,["--check",path.join(staging,e)],{stdio:"pipe"});}',
+        'cpDir(staging,dest);fs.rmSync(staging,{recursive:true,force:true});fs.rmSync(bundle,{force:true});fs.rmSync(path.join(tmpDir,"agent-update.tar.gz"),{force:true});',
+      ].join("");
+      const stageCmd = [
+        "set -euo pipefail",
+        'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"',
+        `node -e '${unpackScript}'`,
+      ].join(" && ");
+      const stageRes = await execViaSshOrHttp(node, null, stageCmd, null, 60000);
+      if (!stageRes.ok) {
+        throw new Error(`HTTP Linux agent staging failed: ${stageRes.stderr || stageRes.stdout}`);
+      }
+      await execViaSshOrHttp(
+        node,
+        null,
+        "systemctl --user restart --no-block pocket-cloud-agent.service",
+        null,
+        10000
+      ).catch(() => {});
+      let backUp = false;
+      for (let i = 0; i < 30; i += 1) {
+        await new Promise((r) => setTimeout(r, 1000));
+        try {
+          const stRes = await nodeRequest(node, "GET", "/api/status", null, { timeoutMs: 2500 });
+          if (stRes.ok && stRes.data && stRes.data.version === version) {
+            backUp = true;
+            break;
+          }
+        } catch {
+          // wait for agent restart
+        }
+      }
+      if (!backUp) {
+        throw new Error(`HTTP Linux agent update restarted but v${version} did not answer /api/status in time`);
+      }
+      return { ok: true, version, via: "http:systemd-user" };
     }
 
     const runTemplate = fs.readFileSync(path.join(REPO_ROOT, "templates", "runit", "cluster-agent.run"), "utf8");
@@ -780,6 +895,103 @@ async function updateWatchdogComponent(node, sshInfo, log) {
   return { ok: true };
 }
 
+async function updateLinuxWatchdogComponent(node, sshInfo, isLocalHost, log) {
+  const scriptTpl = fs.readFileSync(path.join(REPO_ROOT, "templates", "linux", "linux-watchdog.sh"), "utf8");
+  const unitTpl = fs.readFileSync(path.join(REPO_ROOT, "templates", "systemd", "pocket-cloud-watchdog.service"), "utf8");
+  const renderedUnit = unitTpl.replace(/__NODE_ID__/g, node.id);
+
+  log(`[${node.id}] Updating pocket-cloud-watchdog (Tier 1)...`);
+
+  if (isLocalHost) {
+    const homeDir = os.homedir();
+    const binDir = path.join(homeDir, ".cluster", "bin");
+    const logDir = path.join(homeDir, ".cluster", "logs");
+    const unitDir = path.join(homeDir, ".config", "systemd", "user");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.mkdirSync(unitDir, { recursive: true });
+
+    const scriptDst = path.join(binDir, "linux-watchdog.sh");
+    const scriptTmp = `${scriptDst}.tmp.${process.pid}`;
+    fs.writeFileSync(scriptTmp, scriptTpl, { mode: 0o700 });
+    fs.renameSync(scriptTmp, scriptDst);
+    fs.chmodSync(scriptDst, 0o700);
+    execFileSync("bash", ["-n", scriptDst], { stdio: "pipe" });
+
+    const unitDst = path.join(unitDir, "pocket-cloud-watchdog.service");
+    const unitTmp = `${unitDst}.tmp.${process.pid}`;
+    fs.writeFileSync(unitTmp, renderedUnit, { mode: 0o644 });
+    fs.renameSync(unitTmp, unitDst);
+
+    execFileSync("systemctl", ["--user", "daemon-reload"], { stdio: "pipe" });
+    execFileSync("systemctl", ["--user", "enable", "pocket-cloud-watchdog.service"], { stdio: "pipe" });
+    execFileSync("systemctl", ["--user", "restart", "pocket-cloud-watchdog.service"], { stdio: "pipe" });
+    const active = execFileSync("systemctl", ["--user", "is-active", "pocket-cloud-watchdog.service"], {
+      encoding: "utf8",
+    }).trim();
+    if (active !== "active") {
+      throw new Error(`pocket-cloud-watchdog.service is '${active}' after restart`);
+    }
+    return { ok: true, via: "local:systemd-user" };
+  }
+
+  const installCmd = [
+    "set -euo pipefail",
+    "chmod 700 ~/.cluster/bin/linux-watchdog.sh",
+    "bash -n ~/.cluster/bin/linux-watchdog.sh",
+    "systemctl --user daemon-reload",
+    "systemctl --user enable pocket-cloud-watchdog.service >/dev/null 2>&1 || true",
+    "systemctl --user restart pocket-cloud-watchdog.service",
+    'OK=0; for i in 1 2 3 4 5 6 7 8 9 10; do if [ "$(systemctl --user is-active pocket-cloud-watchdog.service 2>/dev/null || true)" = "active" ]; then OK=1; break; fi; sleep 0.5; done; test "$OK" -eq 1',
+  ].join(" && ");
+
+  if (sshInfo) {
+    const rScript = await runSshCommand(
+      sshInfo,
+      "mkdir -p ~/.cluster/bin ~/.cluster/logs ~/.config/systemd/user && cat > ~/.cluster/bin/linux-watchdog.sh",
+      Buffer.from(scriptTpl, "utf8"),
+      30000
+    );
+    if (rScript.ok) {
+      const rUnit = await runSshCommand(
+        sshInfo,
+        "cat > ~/.config/systemd/user/pocket-cloud-watchdog.service",
+        Buffer.from(renderedUnit, "utf8"),
+        30000
+      );
+      if (!rUnit.ok) throw new Error(`Linux watchdog unit upload failed: ${rUnit.stderr || rUnit.stdout}`);
+      const rStart = await runSshCommand(sshInfo, installCmd, null, 30000);
+      if (!rStart.ok) throw new Error(`pocket-cloud-watchdog.service start failed: ${rStart.stderr || rStart.stdout}`);
+      return { ok: true, via: "ssh:systemd-user" };
+    }
+    if (rScript.exitCode !== 255) {
+      throw new Error(`Linux watchdog script upload failed: ${rScript.stderr || rScript.stdout}`);
+    }
+    log(`[${node.id}] SSH auth/connect failed for watchdog; falling back to HTTP...`);
+  }
+
+  await nodeRequest(
+    node,
+    "PUT",
+    "/api/files?path=.cluster/bin/linux-watchdog.sh",
+    { content: scriptTpl, mode: "700" },
+    { timeoutMs: 15000 }
+  );
+  await nodeRequest(
+    node,
+    "PUT",
+    "/api/files?path=.config/systemd/user/pocket-cloud-watchdog.service",
+    { content: renderedUnit, mode: "644" },
+    { timeoutMs: 15000 }
+  );
+  const httpCmd = `mkdir -p ~/.cluster/logs && ${installCmd}`;
+  const httpRes = await execViaSshOrHttp(node, null, httpCmd, null, 30000);
+  if (!httpRes.ok) {
+    throw new Error(`HTTP Linux watchdog start failed: ${httpRes.stderr || httpRes.stdout}`);
+  }
+  return { ok: true, via: "http:systemd-user" };
+}
+
 async function updateAptComponent(node, sshInfo, log) {
   log(`[${node.id}] Running non-interactive apt-get update && upgrade...`);
   const cmd =
@@ -808,8 +1020,18 @@ async function updateSingleNode(node, components, log, { bumpedApps = null } = {
       results[comp] = { skipped: true, reason: `Not HA-eligible on ${node.platform || "non-android"}` };
       continue;
     }
-    if (!isAndroid && ["boot", "watchdog", "bridge", "apt"].includes(comp)) {
+    if (!isAndroid && ["boot", "bridge", "apt"].includes(comp)) {
       results[comp] = { skipped: true, reason: `Not applicable on ${node.platform || "non-android"}` };
+      continue;
+    }
+    if (!isAndroid && comp === "watchdog") {
+      const isLinuxSystemd =
+        node.platform === "linux" && (node.serviceManager || "systemd-user") === "systemd-user";
+      if (!isLinuxSystemd) {
+        results.watchdog = { skipped: true, reason: `Not applicable on ${node.platform || "non-android"}` };
+        continue;
+      }
+      results.watchdog = await updateLinuxWatchdogComponent(node, sshInfo, isLocalHost, log);
       continue;
     }
     if (comp === "agent") {
@@ -886,6 +1108,7 @@ function orderUpdateTargets(targets, localHostname = os.hostname()) {
 async function updateCluster({
   nodeId = "all",
   role = null,
+  includeEndpoints = false,
   components = ["agent", "mdns", "boot", "watchdog", "bridge"],
   continueOnError = false,
   logger = () => {},
@@ -894,7 +1117,18 @@ async function updateCluster({
   if (!clusterToken) {
     throw new Error("CLUSTER_TOKEN is not set in .cluster/cluster.env");
   }
-  const rawTargets = filterNodes({ nodeId, role });
+  const allMatching = filterNodes({ nodeId, role });
+  const skipEndpoints = nodeId === "all" && !includeEndpoints && role !== "endpoint";
+  const rawTargets = skipEndpoints ? filterNodes({ nodeId, role, workersOnly: true }) : allMatching;
+  const targetIds = new Set(rawTargets.map((n) => n.id));
+  const skippedEndpoints = skipEndpoints
+    ? allMatching.filter((n) => !targetIds.has(n.id)).map((n) => n.id)
+    : [];
+  if (skippedEndpoints.length > 0) {
+    logger(
+      `[update] Skipping ${skippedEndpoints.length} mobile user endpoint(s): ${skippedEndpoints.join(", ")} (use --node <id> or --include-endpoints when awake)`
+    );
+  }
   if (!rawTargets.length) {
     throw new Error("No matching nodes found in inventory/nodes.json");
   }
@@ -921,7 +1155,7 @@ async function updateCluster({
     }
   }
 
-  return { ok: allOk, results: summary };
+  return { ok: allOk, skippedEndpoints, results: summary };
 }
 
-module.exports = { updateCluster, updateSingleNode, getOtaManifest, orderUpdateTargets };
+module.exports = { updateCluster, updateSingleNode, updateLinuxWatchdogComponent, getOtaManifest, orderUpdateTargets };

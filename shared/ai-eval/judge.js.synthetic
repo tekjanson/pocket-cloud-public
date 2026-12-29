@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "ai-eval-judge",
+      "user_intent": "Grade multi-turn human-feel quality and perform position-swapped pairwise A/B evaluation across local and frontier models",
+      "trigger": "eval.score_or_compare_transcripts",
+      "steps": [
+        "validate:format_multi_turn_transcript_and_latency_context",
+        "external:query_cross_family_or_local_ollama_judge_with_schema",
+        "emit:return_rubric_scores_and_position_swapped_win_rate"
+      ],
+      "outcome": "Objective calibrated scores and unbiased A/B win rates guide tuning iterations"
+    }
+  ]
+}

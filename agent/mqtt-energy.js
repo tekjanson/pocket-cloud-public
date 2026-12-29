@@ -3,6 +3,7 @@
 const net = require("net");
 const fs = require("fs");
 const path = require("path");
+const { loadSiteConfigSafe } = require("./mqtt-sensors");
 
 const MAX_HISTORY = 360;
 const SAVE_THROTTLE_MS = 30000;
@@ -108,13 +109,10 @@ function createEnergyMonitor({ clusterDir, nodeId, log = console.log }) {
   let pingTimer = null;
 
   function defaultConfig() {
-    let siteHost = "";
-    let siteTopic = "";
-    try {
-      const sc = require("../shared/app-kit/site-config");
-      siteHost = sc.getEndpoint("mqttFallbackHost", "");
-      siteTopic = sc.loadSiteConfig().energyTopic || "";
-    } catch {}
+    const siteConfig = loadSiteConfigSafe();
+    const ep = (siteConfig && siteConfig.endpoints) || {};
+    const siteHost = String(ep.mqttFallbackHost || ep.upstreamIp || ep.mqttPrimaryHost || "").trim();
+    const siteTopic = String(siteConfig.energyTopic || "").trim();
     return {
       enabled: process.env.MQTT_ENERGY_ENABLED !== "false",
       host: (process.env.MQTT_BROKER_HOST || siteHost || "127.0.0.1").trim(),

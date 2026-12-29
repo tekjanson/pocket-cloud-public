@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "knowledge-graph-waymark-context-sync",
+      "user_intent": "Compile compact Knowledge Graph, code graph, and active roadmap context into a private Google Drive folder with native Waymark sheets and living Google Docs for Google Gemini brainstorming",
+      "trigger": "waymark_context_sync:publish_context_bundle",
+      "steps": [
+        "compile:build_deterministic_bundle_from_kg_code_graph_catalog_and_repos",
+        "sanitize:enforce_privacy_denylist_secret_redaction_and_size_budgets",
+        "publish:idempotently_create_or_patch_drive_docs_and_waymark_sheets_by_sha256"
+      ],
+      "outcome": "Gemini receives fresh, bounded, privacy-audited Pocket Cloud context with stable Drive file IDs and a Brainstorm Inbox loop back into Polly"
+    }
+  ]
+}

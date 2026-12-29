@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "cluster-agent-app-drawer-store",
+      "user_intent": "Persist and cluster-sync app drawer launch frecency scores, pinned apps, and user-editable purpose groups",
+      "trigger": "agent.app_drawer",
+      "steps": [
+        "validate:sanitize_app_keys_group_ids_and_layout_payload",
+        "transform:record_throttled_launches_and_compute_frecency",
+        "emit:atomic_json_persist_and_lww_peer_merge"
+      ],
+      "outcome": "App drawer smart top row and custom purpose groups stay synchronized across cluster nodes"
+    }
+  ]
+}

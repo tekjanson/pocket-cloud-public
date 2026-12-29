@@ -16,6 +16,7 @@ function loadPlaywright() {
     process.env.PLAYWRIGHT_MODULE,
     "playwright",
     "@playwright/test",
+    path.join(REPO_ROOT, "..", "Waymark", "node_modules", "playwright"),
   ].filter(Boolean);
   for (const mod of candidates) {
     try {
@@ -37,6 +38,19 @@ const APP_FACTORIES = [
   { name: "esp-flasher", exportName: "createEspFlasherApp", basePath: "/esp-flasher", extraOpts: { httpsPort: 0 } },
   { name: "media-caster", exportName: "createMediaCasterApp", basePath: "/media-caster" },
   { name: "paper-caster", exportName: "createPaperCasterApp", basePath: "/paper-caster", extraOpts: { disableScheduler: true } },
+  { name: "even-caster", exportName: "createEvenCasterApp", basePath: "/even-caster" },
+  { name: "site-pulse", exportName: "createSitePulseApp", basePath: "/site-pulse" },
+  { name: "riddles-diary", exportName: "createRiddlesDiaryApp", basePath: "/riddles-diary" },
+  { name: "pocket-call", exportName: "createPocketCallApp", basePath: "/pocket-call" },
+  { name: "work-timeline", exportName: "createWorkTimelineApp", basePath: "/work-timeline" },
+  { name: "video-studio", exportName: "createVideoStudioApp", basePath: "/video-studio" },
+  { name: "christmas-caster", exportName: "createChristmasCasterApp", basePath: "/christmas-caster", extraOpts: { disableIntegrations: true } },
+  { name: "remote-caster", exportName: "createRemoteCasterApp", basePath: "/remote-caster", extraOpts: { disableMqtt: true, disableNetwork: true } },
+  { name: "agent-studio", exportName: "createAgentStudioApp", basePath: "/agent-studio", extraOpts: { disableScheduler: true, disableNetwork: true } },
+  { name: "game-studio", exportName: "createGameStudioApp", basePath: "/game-studio" },
+  { name: "blink-breaker", exportName: "createBlinkBreakerApp", basePath: "/blink-breaker" },
+  { name: "chrono-spark", exportName: "createChronoSparkApp", basePath: "/chrono-spark" },
+  { name: "qa-recon", exportName: "createQaReconApp", basePath: "/qa-recon" },
 ];
 
 async function bootApp(spec, tmpDir) {
@@ -100,11 +114,23 @@ async function smokeOneApp(browser, spec) {
       const check = await page.evaluate(() => {
         const rootStyle = getComputedStyle(document.documentElement);
         const h1 = document.querySelector("h1");
+        const hasMotionLink = Boolean(document.querySelector('link[href*="shared-ui/motion.css"]'));
         return {
           title: document.title,
           pcBg: rootStyle.getPropertyValue("--pc-bg").trim().toLowerCase(),
+          pcEaseEnter: rootStyle.getPropertyValue("--pc-ease-enter").trim(),
+          hasMotionLink,
           hasH1: Boolean(h1),
           bodyLen: (document.body && document.body.innerText || "").trim().length,
+        };
+      });
+
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      const reducedCheck = await page.evaluate(() => {
+        const rootStyle = getComputedStyle(document.documentElement);
+        return {
+          motionScale: rootStyle.getPropertyValue("--pc-motion-scale").trim(),
+          durBase: rootStyle.getPropertyValue("--pc-dur-base").trim(),
         };
       });
 
@@ -118,6 +144,12 @@ async function smokeOneApp(browser, spec) {
       }
       if (check.pcBg !== "#050811") {
         throw new Error(`${spec.name} (${vp.name}) expected --pc-bg=#050811, got '${check.pcBg}'`);
+      }
+      if (!check.hasMotionLink || !check.pcEaseEnter) {
+        throw new Error(`${spec.name} (${vp.name}) missing shared-ui/motion.css link or --pc-ease-enter token`);
+      }
+      if (reducedCheck.motionScale !== "0" || reducedCheck.durBase !== "1ms") {
+        throw new Error(`${spec.name} (${vp.name}) reduced-motion failed: scale=${reducedCheck.motionScale}, dur=${reducedCheck.durBase}`);
       }
       if (!check.hasH1) {
         throw new Error(`${spec.name} (${vp.name}) missing <h1>`);

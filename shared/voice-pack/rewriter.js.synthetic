@@ -1,0 +1,17 @@
+{
+  "workflows": [
+    {
+      "id": "voice-pack-rewriter",
+      "user_intent": "Load .txt, .md, or .epub books and rewrite them chapter-by-chapter in the user's 2-year-old-friendly voice with resumable progress",
+      "trigger": "voice_pack.rewrite_book",
+      "steps": [
+        "setup:load_voice_pack_and_parse_txt_md_or_epub_chapters",
+        "transform:chunk_chapters_along_paragraph_boundaries",
+        "external:rewrite_each_uncompleted_chunk_with_rolling_continuity_sheet",
+        "guard:audit_each_chunk_for_toddler_safety_and_retry_once_if_needed",
+        "emit:assemble_final_markdown_book_and_audit_report"
+      ],
+      "outcome": "Complete resumable rewritten book in the user's authentic 2-year-old-friendly voice"
+    }
+  ]
+}

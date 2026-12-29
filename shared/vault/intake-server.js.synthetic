@@ -1,0 +1,16 @@
+{
+  "workflows": [
+    {
+      "id": "air-gapped-secret-drop-intake",
+      "user_intent": "Accept a user credential through a one-time localhost/LAN web form and encrypt it directly into the Waymark Vault with local vault.key",
+      "trigger": "intake-server:start_and_receive_secret",
+      "steps": [
+        "create:ephemeral_token_and_http_server",
+        "serve:air_gapped_secret_drop_ui",
+        "encrypt:submitted_secret_in_memory_with_vault_key",
+        "write:encrypted_cell_to_waymark_sheet_and_shutdown"
+      ],
+      "outcome": "User submits a password once in browser without manual sheet editing or AI exposure"
+    }
+  ]
+}

@@ -270,7 +270,7 @@ async function setGamepadMode(mode, { actor = "cli" } = {}) {
   return { ...status, routingMode: normalized, results };
 }
 
-async function pairGamepad(nodeId = null, { timeoutSec = 30 } = {}) {
+async function pairGamepad(nodeId = null, { timeoutSec = 30, mac = null } = {}) {
   const targets = listGamepadTargets();
   const site = loadSiteConfig();
   const wantedId = nodeId || (site.nodes && site.nodes.gameHost) || (targets[0] && targets[0].id);
@@ -278,14 +278,16 @@ async function pairGamepad(nodeId = null, { timeoutSec = 30 } = {}) {
   if (!node) {
     throw new Error(`Unknown gamepad node '${wantedId}'. Valid nodes: ${targets.map((t) => t.id).join(", ")}`);
   }
-  const res = await httpGamepadJson(node.ip, node.httpPort, "/bt/pair", "POST", { timeoutSec }, 5000);
+  const payload = { timeoutSec };
+  if (mac) payload.mac = String(mac).trim();
+  const res = await httpGamepadJson(node.ip, node.httpPort, "/bt/pair", "POST", payload, 5000);
   if (!res.ok) {
     throw new Error((res.data && res.data.error) || `Pairing trigger failed (${res.status})`);
   }
   return {
     ok: true,
     nodeId: node.id,
-    instructions: "Hold Y + Stadia button on the Stadia controller for 2 seconds until the light flashes orange.",
+    instructions: "Put your Bluetooth controller in pairing mode (8BitDo: hold Pair 3s; Stadia: hold Y + Stadia 2s).",
     pairing: res.data.pairing || res.data,
   };
 }
@@ -423,7 +425,7 @@ if data.get("configureRetropie"):
                 f.write(updated)
 
 if data.get("isDockerGamepad"):
-    cname = f"pocket-gamepad-{data['nodeId']}"
+    cname = "pocket-gamepad-" + data["nodeId"]
     chk = subprocess.call(["docker", "inspect", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if chk == 0:
         subprocess.check_call(["docker", "restart", cname])

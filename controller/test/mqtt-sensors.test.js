@@ -1,9 +1,13 @@
 "use strict";
 
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const {
   METRIC_DEFS,
+  resolveDefaultMqttHosts,
   buildConnectPacket,
   buildPublishPacket,
   hasSignificantChange,
@@ -142,5 +146,41 @@ describe("agent/mqtt-sensors", () => {
     assert.equal(metadata.model, "ModelB");
     assert.equal(metadata.configurationUrl, "http://192.0.2.48:8080");
     assert.ok(Object.keys(METRIC_DEFS).includes("lux"));
+  });
+
+  it("resolves ordered MQTT primary, fallback, and upstreamIp hosts from SITE_CONFIG_PATH", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mqtt-sensors-test-"));
+    const cfgPath = path.join(tmpDir, "site-config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        endpoints: {
+          mqttPrimaryHost: "192.0.2.47",
+          mqttFallbackHost: "100.64.0.39",
+          upstreamIp: "192.0.2.187",
+        },
+      })
+    );
+    const savedEnv = {
+      SITE_CONFIG_PATH: process.env.SITE_CONFIG_PATH,
+      HOME: process.env.HOME,
+      MQTT_HOST: process.env.MQTT_HOST,
+      MQTT_BROKER_HOST: process.env.MQTT_BROKER_HOST,
+      MQTT_FALLBACK_HOST: process.env.MQTT_FALLBACK_HOST,
+    };
+    try {
+      process.env.SITE_CONFIG_PATH = cfgPath;
+      process.env.HOME = tmpDir;
+      delete process.env.MQTT_HOST;
+      delete process.env.MQTT_BROKER_HOST;
+      delete process.env.MQTT_FALLBACK_HOST;
+      assert.deepEqual(resolveDefaultMqttHosts(), ["192.0.2.47", "100.64.0.39", "192.0.2.187"]);
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

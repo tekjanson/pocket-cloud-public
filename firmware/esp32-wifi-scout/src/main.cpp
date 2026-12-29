@@ -11,11 +11,12 @@
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
 #include <esp_ota_ops.h>
+#include <mbedtls/base64.h>
 #include <algorithm>
 #include <vector>
 
 #ifndef FW_VERSION
-#define FW_VERSION "1.2.1"
+#define FW_VERSION "1.3.0"
 #endif
 
 static const int PIN_FLASH_LED  = 4;
@@ -98,6 +99,25 @@ portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;
 String rxAccum = "";
 std::vector<String> pendingBleCmds;
 
+// BLE Central / GATT Client state
+static const size_t NOTIFY_RING_SIZE = 64;
+struct NotifyEntry {
+  uint32_t tsMs;
+  String service;
+  String characteristic;
+  String hex;
+  size_t length;
+  bool isNotify;
+};
+portMUX_TYPE notifyMux = portMUX_INITIALIZER_UNLOCKED;
+NotifyEntry notifyRing[NOTIFY_RING_SIZE];
+size_t notifyHead = 0;
+size_t notifyCount = 0;
+
+NimBLEClient *bleClient = nullptr;
+String blePeerAddr = "";
+int blePeerAddrType = -1;
+
 // --- Helpers ---
 
 void setStatusLed(bool on) {
@@ -127,6 +147,21 @@ String toAsciiPreview(const uint8_t *data, size_t len) {
     out += (c >= 32 && c <= 126) ? (char)c : '.';
   }
   return out;
+}
+
+String toBase64(const uint8_t *data, size_t len) {
+  if (!len) return "";
+  size_t outLen = ((len + 2) / 3) * 4 + 4;
+  std::vector<unsigned char> buf(outLen, 0);
+  size_t actualLen = 0;
+  if (mbedtls_base64_encode(buf.data(), buf.size(), &actualLen, data, len) != 0) {
+    return "";
+  }
+  return String((const char *)buf.data(), actualLen);
+}
+
+bool isBlePeerConnected() {
+  return bleClient != nullptr && bleClient->isConnected();
 }
 
 bool parseHexBytes(const String &hexIn, std::vector<uint8_t> &out) {
@@ -278,6 +313,9 @@ void buildStatusJson(JsonDocument &doc) {
   doc["uptimeSec"] = millis() / 1000UL;
   doc["bleOtaSupported"] = true;
   doc["bleOtaActive"] = bleOtaActive;
+  doc["bleCentralSupported"] = true;
+  doc["blePeerConnected"] = isBlePeerConnected();
+  doc["blePeerAddr"] = isBlePeerConnected() ? blePeerAddr : String("");
   doc["otaUrl"] = String("http://") + (apPortal ? WiFi.softAPIP().toString() : WiFi.localIP().toString()) + "/update";
   doc["status"] = lastStatusMsg;
 }
@@ -434,7 +472,223 @@ void initBleSlave() {
                 cfg.hostname.c_str(), getBleMacString().c_str(), SCOUT_SERVICE_UUID);
 }
 
+void disconnectBlePeer() {
+  if (bleClient) {
+    if (bleClient->isConnected()) {
+      bleClient->disconnect();
+    }
+    NimBLEDevice::deleteClient(bleClient);
+    bleClient = nullptr;
+    blePeerAddr = "";
+    blePeerAddrType = -1;
+  }
+}
+
+void pushNotification(const String &svcUuid, const String &chrUuid, const uint8_t *data, size_t len, bool isNotify) {
+  String hexStr = toHex(data, len);
+  uint32_t nowMs = millis();
+
+  portENTER_CRITICAL(&notifyMux);
+  size_t idx = (notifyHead + notifyCount) % NOTIFY_RING_SIZE;
+  if (notifyCount == NOTIFY_RING_SIZE) {
+    notifyHead = (notifyHead + 1) % NOTIFY_RING_SIZE;
+  } else {
+    notifyCount++;
+  }
+  notifyRing[idx].tsMs = nowMs;
+  notifyRing[idx].service = svcUuid;
+  notifyRing[idx].characteristic = chrUuid;
+  notifyRing[idx].hex = hexStr;
+  notifyRing[idx].length = len;
+  notifyRing[idx].isNotify = isNotify;
+  portEXIT_CRITICAL(&notifyMux);
+}
+
+void bleNotifyCallback(NimBLERemoteCharacteristic *pChr, uint8_t *pData, size_t length, bool isNotify) {
+  String chrUuid = pChr ? String(pChr->getUUID().toString().c_str()) : String("");
+  String svcUuid = "";
+  if (pChr && pChr->getRemoteService()) {
+    svcUuid = String(pChr->getRemoteService()->getUUID().toString().c_str());
+  }
+  pushNotification(svcUuid, chrUuid, pData, length, isNotify);
+}
+
+void runBleScanToJson(int durationSec, bool activeScan, const String &filterText, JsonDocument &doc) {
+  durationSec = constrain(durationSec, 1, 30);
+  NimBLEScan *scan = NimBLEDevice::getScan();
+  scan->setActiveScan(activeScan);
+  scan->setInterval(100);
+  scan->setWindow(80);
+  scan->clearResults();
+
+  NimBLEScanResults results = scan->getResults((uint32_t)durationSec * 1000U, false);
+  String filterLower = filterText;
+  filterLower.toLowerCase();
+
+  doc["ok"] = true;
+  doc["durationSec"] = durationSec;
+  doc["active"] = activeScan;
+  doc["totalSeen"] = results.getCount();
+  JsonArray devices = doc["devices"].to<JsonArray>();
+
+  int matched = 0;
+  for (int i = 0; i < results.getCount(); i++) {
+    const NimBLEAdvertisedDevice *dev = results.getDevice(i);
+    if (!dev) continue;
+
+    String addr = String(dev->getAddress().toString().c_str());
+    String name = String(dev->getName().c_str());
+
+    if (filterLower.length() > 0) {
+      String addrLower = addr;
+      String nameLower = name;
+      addrLower.toLowerCase();
+      nameLower.toLowerCase();
+      if (addrLower.indexOf(filterLower) < 0 && nameLower.indexOf(filterLower) < 0) {
+        continue;
+      }
+    }
+
+    JsonObject item = devices.add<JsonObject>();
+    item["address"] = addr;
+    item["addrType"] = dev->getAddress().getType();
+    item["name"] = name;
+    item["rssi"] = dev->getRSSI();
+    item["connectable"] = dev->isConnectable();
+    if (dev->haveTXPower()) {
+      item["txPower"] = dev->getTXPower();
+    } else {
+      item["txPower"] = nullptr;
+    }
+
+    if (dev->haveManufacturerData()) {
+      std::string mfg = dev->getManufacturerData();
+      item["manufacturerDataHex"] = toHex((const uint8_t *)mfg.data(), mfg.size());
+    } else {
+      item["manufacturerDataHex"] = "";
+    }
+
+    JsonArray svcUuids = item["serviceUUIDs"].to<JsonArray>();
+    uint8_t svcCount = dev->getServiceUUIDCount();
+    for (uint8_t j = 0; j < svcCount; j++) {
+      svcUuids.add(dev->getServiceUUID(j).toString().c_str());
+    }
+
+    JsonObject svcData = item["serviceData"].to<JsonObject>();
+    uint8_t sdCount = dev->getServiceDataCount();
+    for (uint8_t j = 0; j < sdCount; j++) {
+      std::string sd = dev->getServiceData(j);
+      String sdUuid = String(dev->getServiceDataUUID(j).toString().c_str());
+      svcData[sdUuid] = toHex((const uint8_t *)sd.data(), sd.size());
+    }
+
+    const std::vector<uint8_t> &raw = dev->getPayload();
+    item["rawPayloadHex"] = toHex(raw.data(), raw.size());
+    matched++;
+  }
+  doc["count"] = matched;
+  scan->clearResults();
+}
+
+void buildGattTree(JsonDocument &doc) {
+  doc["ok"] = true;
+  doc["address"] = blePeerAddr;
+  doc["addrType"] = blePeerAddrType;
+  JsonArray servicesArr = doc["services"].to<JsonArray>();
+
+  const std::vector<NimBLERemoteService *> &svcs = bleClient->getServices(true);
+  for (size_t i = 0; i < svcs.size(); i++) {
+    NimBLERemoteService *svc = svcs[i];
+    if (!svc) continue;
+    JsonObject svcObj = servicesArr.add<JsonObject>();
+    svcObj["uuid"] = svc->getUUID().toString().c_str();
+    JsonArray charsArr = svcObj["characteristics"].to<JsonArray>();
+
+    const std::vector<NimBLERemoteCharacteristic *> &chrs = svc->getCharacteristics(true);
+    for (size_t j = 0; j < chrs.size(); j++) {
+      NimBLERemoteCharacteristic *chr = chrs[j];
+      if (!chr) continue;
+      JsonObject cObj = charsArr.add<JsonObject>();
+      cObj["uuid"] = chr->getUUID().toString().c_str();
+      cObj["handle"] = chr->getHandle();
+      cObj["canRead"] = chr->canRead();
+      cObj["canWrite"] = chr->canWrite();
+      cObj["canWriteNoResponse"] = chr->canWriteNoResponse();
+      cObj["canNotify"] = chr->canNotify();
+      cObj["canIndicate"] = chr->canIndicate();
+    }
+  }
+}
+
+bool connectBlePeer(const String &address, int addrType, int timeoutMs, String &errOut) {
+  String addrTrim = address;
+  addrTrim.trim();
+  if (addrTrim.length() < 11) {
+    errOut = "Invalid BLE MAC address";
+    return false;
+  }
+
+  disconnectBlePeer();
+
+  bleClient = NimBLEDevice::createClient();
+  if (!bleClient) {
+    errOut = "Failed to allocate NimBLEClient";
+    return false;
+  }
+  bleClient->setConnectTimeout((uint32_t)constrain(timeoutMs, 2000, 30000));
+
+  bool connected = false;
+  int usedType = addrType;
+  if (addrType == 0 || addrType == 1) {
+    NimBLEAddress target(addrTrim.c_str(), (uint8_t)addrType);
+    connected = bleClient->connect(target);
+  } else {
+    NimBLEAddress pubAddr(addrTrim.c_str(), BLE_ADDR_PUBLIC);
+    connected = bleClient->connect(pubAddr);
+    usedType = BLE_ADDR_PUBLIC;
+    if (!connected) {
+      NimBLEAddress rndAddr(addrTrim.c_str(), BLE_ADDR_RANDOM);
+      connected = bleClient->connect(rndAddr);
+      usedType = BLE_ADDR_RANDOM;
+    }
+  }
+
+  if (!connected) {
+    NimBLEDevice::deleteClient(bleClient);
+    bleClient = nullptr;
+    errOut = String("BLE connect failed to ") + addrTrim;
+    return false;
+  }
+
+  blePeerAddr = addrTrim;
+  blePeerAddrType = usedType;
+  return true;
+}
+
+NimBLERemoteCharacteristic *resolveCharacteristic(const String &svcStr, const String &chrStr, String &errOut) {
+  if (!isBlePeerConnected()) {
+    errOut = "No active BLE peer connected";
+    return nullptr;
+  }
+  NimBLERemoteService *svc = bleClient->getService(NimBLEUUID(svcStr.c_str()));
+  if (!svc) {
+    errOut = String("Service not found: ") + svcStr;
+    return nullptr;
+  }
+  NimBLERemoteCharacteristic *chr = svc->getCharacteristic(NimBLEUUID(chrStr.c_str()));
+  if (!chr) {
+    errOut = String("Characteristic not found: ") + chrStr;
+    return nullptr;
+  }
+  return chr;
+}
+
 void stopBleBeforeOta() {
+  NimBLEScan *scan = NimBLEDevice::getScan();
+  if (scan && scan->isScanning()) {
+    scan->stop();
+  }
+  disconnectBlePeer();
   NimBLEAdvertising *pAdv = NimBLEDevice::getAdvertising();
   if (pAdv) pAdv->stop();
   if (pBleServer && bleMasterConnected && activeConnHandle != BLE_HS_CONN_HANDLE_NONE) {
@@ -1174,6 +1428,164 @@ void handleHealth() {
   sendJsonDoc(200, doc);
 }
 
+void handleBleScanHttp() {
+  int dur = webServer.hasArg("duration") ? webServer.arg("duration").toInt() : 6;
+  bool active = webServer.hasArg("active") ? (webServer.arg("active") != "0" && webServer.arg("active") != "false") : true;
+  String filter = webServer.hasArg("filter") ? webServer.arg("filter") : "";
+  JsonDocument doc;
+  runBleScanToJson(dur, active, filter, doc);
+  sendJsonDoc(200, doc);
+}
+
+void handleBleConnectHttp() {
+  JsonDocument req;
+  String err;
+  if (!parseHttpBodyJson(req, err)) return sendJsonError(400, err);
+  String addr = String((const char *)(req["address"] | ""));
+  int addrType = req["addrType"] | -1;
+  int timeoutMs = req["timeoutMs"] | 10000;
+  if (!connectBlePeer(addr, addrType, timeoutMs, err)) {
+    return sendJsonError(502, err);
+  }
+  JsonDocument doc;
+  buildGattTree(doc);
+  sendJsonDoc(200, doc);
+}
+
+void handleBleGattHttp() {
+  if (!isBlePeerConnected()) return sendJsonError(409, "No active BLE peer connected");
+  JsonDocument doc;
+  buildGattTree(doc);
+  sendJsonDoc(200, doc);
+}
+
+void handleBleReadHttp() {
+  JsonDocument req;
+  String err;
+  if (!parseHttpBodyJson(req, err)) return sendJsonError(400, err);
+  String svc = String((const char *)(req["service"] | ""));
+  String chr = String((const char *)(req["characteristic"] | ""));
+  NimBLERemoteCharacteristic *pChr = resolveCharacteristic(svc, chr, err);
+  if (!pChr) return sendJsonError(404, err);
+  if (!pChr->canRead()) return sendJsonError(400, "Characteristic is not readable");
+
+  NimBLEAttValue val = pChr->readValue();
+  const uint8_t *buf = val.data();
+  size_t len = val.size();
+
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["service"] = svc;
+  doc["characteristic"] = chr;
+  doc["hex"] = toHex(buf, len);
+  doc["base64"] = toBase64(buf, len);
+  doc["ascii"] = toAsciiPreview(buf, len);
+  doc["length"] = len;
+  sendJsonDoc(200, doc);
+}
+
+void handleBleWriteHttp() {
+  JsonDocument req;
+  String err;
+  if (!parseHttpBodyJson(req, err)) return sendJsonError(400, err);
+  String svc = String((const char *)(req["service"] | ""));
+  String chr = String((const char *)(req["characteristic"] | ""));
+  String hexStr = String((const char *)(req["hex"] | ""));
+  bool withResp = req["response"].isNull() ? true : (bool)req["response"];
+
+  NimBLERemoteCharacteristic *pChr = resolveCharacteristic(svc, chr, err);
+  if (!pChr) return sendJsonError(404, err);
+  std::vector<uint8_t> bytes;
+  if (!parseHexBytes(hexStr, bytes)) return sendJsonError(400, "Invalid hex payload");
+
+  bool ok = pChr->writeValue(bytes.data(), bytes.size(), withResp);
+  if (!ok) return sendJsonError(502, "BLE writeValue failed");
+
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["service"] = svc;
+  doc["characteristic"] = chr;
+  doc["writtenBytes"] = bytes.size();
+  doc["response"] = withResp;
+  sendJsonDoc(200, doc);
+}
+
+void handleBleSubscribeHttp() {
+  JsonDocument req;
+  String err;
+  if (!parseHttpBodyJson(req, err)) return sendJsonError(400, err);
+  String svc = String((const char *)(req["service"] | ""));
+  String chr = String((const char *)(req["characteristic"] | ""));
+  bool indicate = req["indicate"] | false;
+
+  NimBLERemoteCharacteristic *pChr = resolveCharacteristic(svc, chr, err);
+  if (!pChr) return sendJsonError(404, err);
+
+  bool ok = pChr->subscribe(!indicate, bleNotifyCallback);
+  if (!ok) return sendJsonError(502, "BLE subscribe failed");
+
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["service"] = svc;
+  doc["characteristic"] = chr;
+  doc["mode"] = indicate ? "indicate" : "notify";
+  sendJsonDoc(200, doc);
+}
+
+void handleBleUnsubscribeHttp() {
+  JsonDocument req;
+  String err;
+  if (!parseHttpBodyJson(req, err)) return sendJsonError(400, err);
+  String svc = String((const char *)(req["service"] | ""));
+  String chr = String((const char *)(req["characteristic"] | ""));
+
+  NimBLERemoteCharacteristic *pChr = resolveCharacteristic(svc, chr, err);
+  if (!pChr) return sendJsonError(404, err);
+
+  bool ok = pChr->unsubscribe();
+  if (!ok) return sendJsonError(502, "BLE unsubscribe failed");
+
+  JsonDocument doc;
+  doc["ok"] = true;
+  doc["service"] = svc;
+  doc["characteristic"] = chr;
+  sendJsonDoc(200, doc);
+}
+
+void handleBleNotificationsHttp() {
+  bool clearAfter = webServer.hasArg("clear") && (webServer.arg("clear") == "1" || webServer.arg("clear") == "true");
+  JsonDocument doc;
+  doc["ok"] = true;
+  JsonArray arr = doc["notifications"].to<JsonArray>();
+
+  portENTER_CRITICAL(&notifyMux);
+  for (size_t i = 0; i < notifyCount; i++) {
+    size_t idx = (notifyHead + i) % NOTIFY_RING_SIZE;
+    JsonObject o = arr.add<JsonObject>();
+    o["tsMs"] = notifyRing[idx].tsMs;
+    o["service"] = notifyRing[idx].service;
+    o["characteristic"] = notifyRing[idx].characteristic;
+    o["hex"] = notifyRing[idx].hex;
+    o["length"] = notifyRing[idx].length;
+    o["isNotify"] = notifyRing[idx].isNotify;
+  }
+  if (clearAfter) {
+    notifyHead = 0;
+    notifyCount = 0;
+  }
+  portEXIT_CRITICAL(&notifyMux);
+
+  doc["count"] = arr.size();
+  sendJsonDoc(200, doc);
+}
+
+void handleBleDisconnectHttp() {
+  disconnectBlePeer();
+  JsonDocument doc;
+  doc["ok"] = true;
+  sendJsonDoc(200, doc);
+}
+
 void handleOtaDone() {
   if (!otaUploadHadData && webServer.hasArg("plain")) {
     String raw = webServer.arg("plain");
@@ -1317,6 +1729,16 @@ void setupWebRoutes() {
       if (!req["status"].isNull()) setStatusLed((req["status"] | 0) != 0);
       webServer.send(200, "application/json", "{\"ok\":true}");
     });
+
+    webServer.on("/ble/scan", HTTP_GET, handleBleScanHttp);
+    webServer.on("/ble/connect", HTTP_POST, handleBleConnectHttp);
+    webServer.on("/ble/gatt", HTTP_GET, handleBleGattHttp);
+    webServer.on("/ble/read", HTTP_POST, handleBleReadHttp);
+    webServer.on("/ble/write", HTTP_POST, handleBleWriteHttp);
+    webServer.on("/ble/subscribe", HTTP_POST, handleBleSubscribeHttp);
+    webServer.on("/ble/unsubscribe", HTTP_POST, handleBleUnsubscribeHttp);
+    webServer.on("/ble/notifications", HTTP_GET, handleBleNotificationsHttp);
+    webServer.on("/ble/disconnect", HTTP_POST, handleBleDisconnectHttp);
 
     webServer.on("/update", HTTP_POST, handleOtaDone, handleOtaUpload);
     webServer.onNotFound([]() {

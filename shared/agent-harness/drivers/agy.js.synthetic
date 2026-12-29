@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "agent-harness-agy-driver",
+      "user_intent": "Translate Pocket Cloud agent requests into Antigravity CLI arguments, stream-json events, usage queries, and transcript recovery",
+      "trigger": "harness.agy_driver",
+      "steps": [
+        "validate:resolve_agy_binary_and_build_cli_args",
+        "external:parse_agy_stream_json_and_usage_output",
+        "emit:normalized_harness_events_and_transcript_recovery"
+      ],
+      "outcome": "Antigravity CLI integrates seamlessly through the standard agent harness interface"
+    }
+  ]
+}

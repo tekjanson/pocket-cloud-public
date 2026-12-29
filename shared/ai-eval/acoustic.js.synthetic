@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "ai-eval-acoustic",
+      "user_intent": "Exercise Pocket Call end-to-end with real Kokoro TTS user audio over WebSocket and measure returned audio TTFA and Whisper roundtrip WER",
+      "trigger": "eval.run_acoustic_roundtrip",
+      "steps": [
+        "external:synthesize_user_pcm_via_kokoro_tts",
+        "external:stream_pcm16_over_pocket_call_websocket_and_capture_audio",
+        "emit:transcribe_returned_audio_via_whisper_and_compute_wer"
+      ],
+      "outcome": "Acoustic TTFA, jitter, and pronunciation roundtrip accuracy are measured objectively"
+    }
+  ]
+}

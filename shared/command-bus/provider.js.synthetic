@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "command-bus-provider",
+      "user_intent": "Publish retained capability manifests and handle MQTT RPC plus HTTP execute fallback with param and policy enforcement",
+      "trigger": "provider.start_or_execute",
+      "steps": [
+        "setup:validate_manifest_and_publish_retained_capabilities",
+        "validate:check_params_and_evaluate_command_policy",
+        "emit:run_action_handler_emit_audit_and_return_reply"
+      ],
+      "outcome": "Any app or daemon exposes self-describing actions over both MQTT RPC and HTTP"
+    }
+  ]
+}

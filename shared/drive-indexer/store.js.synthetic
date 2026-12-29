@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "drive-indexer-sqlite-catalog-store",
+      "user_intent": "Persist full Google Drive metadata, extracted document text, AI classifications, and FTS5 search indexes in WAL-mode SQLite",
+      "trigger": "store:create_drive_index_store",
+      "steps": [
+        "open:sqlite_wal_database_with_files_text_understanding_and_fts5_tables",
+        "upsert:accounts_and_batches_preserving_versioned_extract_state",
+        "query:bm25_ranked_full_text_search_and_inventory_stats"
+      ],
+      "outcome": "Fast, incremental, locally searchable catalog for 100% of Google Drive files"
+    }
+  ]
+}

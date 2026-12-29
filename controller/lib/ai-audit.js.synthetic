@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "audit-cluster-ai-usage",
+      "user_intent": "Audit Pocket Cloud AI token usage, quota pools, local GPU Ollama health, AGY transcripts, and Guardian sweeps",
+      "trigger": "clusterctl.agy:audit",
+      "steps": [
+        "read:agy_usage_sessions_guardian_and_brain_transcripts",
+        "probe:local_gpu_ollama_health",
+        "emit:ai_usage_audit_report_and_findings"
+      ],
+      "outcome": "Structured report of AI consumption by surface and actionable token optimization findings"
+    }
+  ]
+}

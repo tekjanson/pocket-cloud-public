@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<addon id="plugin.video.pocketcloud" name="Pocket Cloud" version="1.0.0" provider-name="Pocket Cloud">
+  <requires>
+    <import addon="xbmc.python" version="2.26.0"/>
+  </requires>
+  <extension point="xbmc.python.pluginsource" library="default.py">
+    <provides>video audio executable game</provides>
+  </extension>
+  <extension point="xbmc.addon.metadata">
+    <summary lang="en_GB">Pocket Cloud Hub for Discs, Streaming, Music, Games &amp; Smart Home</summary>
+    <description lang="en_GB">Play MacBook SuperDrive DVDs/CDs and rips via Disc Caster, launch Netflix/YouTube/Disney+/Max/Prime via Media Caster, stream ad-free YouTube Music, radio, and whole-house speakers via Sound Caster, launch RetroPie/PC games via Game Caster, and dim room lights via Home Hub.</description>
+    <platform>all</platform>
+    <license>MIT</license>
+    <assets>
+      <icon>icon.png</icon>
+      <fanart>fanart.png</fanart>
+    </assets>
+  </extension>
+</addon>

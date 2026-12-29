@@ -1,0 +1,44 @@
+FROM nvidia/cuda:12.4.1-devel-ubuntu22.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    ninja-build \
+    git \
+    ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+ARG LLAMA_CPP_TAG=v1.2.0
+RUN git clone --branch "${LLAMA_CPP_TAG}" --depth 1 https://github.com/ggml-org/llama.cpp.git /opt/llama.cpp
+
+WORKDIR /opt/llama.cpp
+RUN cmake -B build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DGGML_CUDA=ON \
+    -DCMAKE_CUDA_ARCHITECTURES=61 \
+    -DGGML_RPC=ON \
+    -DLLAMA_CURL=OFF \
+    -DLLAMA_BUILD_TESTS=OFF \
+    -DLLAMA_BUILD_EXAMPLES=OFF \
+ && cmake --build build --target ggml-rpc-server llama-server -j"$(nproc)"
+
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    libgomp1 \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /opt/llama.cpp/build/bin/ggml-rpc-server /usr/local/bin/ggml-rpc-server
+COPY --from=builder /opt/llama.cpp/build/bin/llama-server /usr/local/bin/llama-server
+
+EXPOSE 50052 5201
+
+ENTRYPOINT ["/usr/local/bin/ggml-rpc-server"]
+CMD ["-H", "0.0.0.0", "-p", "50052", "-c"]

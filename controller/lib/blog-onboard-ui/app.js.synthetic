@@ -1,0 +1,16 @@
+{
+  "workflows": [
+    {
+      "id": "blog-onboard-ui-client",
+      "user_intent": "Render Waymark checklist progress, sheet links, Tier 1 onboarding status, IndexNow verification, and cross-posting controls in the loopback UI",
+      "trigger": "ui:blog_onboard_load",
+      "steps": [
+        "fetch:loopback_state_and_waymark_sheet_links",
+        "copy:vault_generated_signup_password",
+        "submit:platform_api_key_for_live_verification_and_checklist_sync",
+        "setup:indexnow_key_and_trigger_crosspost_latest"
+      ],
+      "outcome": "User connects Tier 1 blog accounts, verifies IndexNow, and cross-posts articles while tracking progress in Waymark"
+    }
+  ]
+}

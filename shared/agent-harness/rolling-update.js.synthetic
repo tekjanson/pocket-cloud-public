@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "agent-harness-rolling-update",
+      "user_intent": "Detect new Antigravity CLI/model releases and runtime config drift, and atomically sync runtime model configs",
+      "trigger": "harness.rolling_update_check_or_sync",
+      "steps": [
+        "external:fetch_antigravity_releases_and_probe_local_agy_cli",
+        "compare:diff_available_models_cli_semver_and_runtime_configs",
+        "write:atomically_update_drifted_runtime_configs_and_record_state"
+      ],
+      "outcome": "Pocket Cloud detects new AGY releases and keeps settings.json, guardian, user-twin, and app envs synchronized"
+    }
+  ]
+}

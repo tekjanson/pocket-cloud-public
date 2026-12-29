@@ -1,0 +1,14 @@
+{
+  "workflows": [
+    {
+      "id": "app-kit-speech-text",
+      "user_intent": "Normalize LLM output for natural spoken TTS and cleanly truncate announcements on sentence boundaries",
+      "trigger": "speech.normalize_text",
+      "steps": [
+        "transform:strip_markdown_urls_code_and_arrows",
+        "emit:return_speakable_text_within_sentence_bounds"
+      ],
+      "outcome": "TTS engines speak natural prose without raw syntax or mid-word truncation"
+    }
+  ]
+}

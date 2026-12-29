@@ -1,0 +1,14 @@
+{
+  "workflows": [
+    {
+      "id": "command-bus-sdk",
+      "user_intent": "Expose unified Pocket Cloud Command Bus schema, policy, provider, and client primitives",
+      "trigger": "command_bus.load_module",
+      "steps": [
+        "setup:aggregate_schema_policy_provider_and_client",
+        "transform:expose_unified_command_bus_exports"
+      ],
+      "outcome": "Apps, cluster-agent, and surfaces share one zero-dependency command bus SDK"
+    }
+  ]
+}

@@ -69,6 +69,7 @@ const PLACEHOLDER_VALUE_RE = /^(?:YOUR_|<[^>]+>|example|changeme|placeholder|tes
 
 const ALLOWED_PRIVATE_IPS = new Set([
   "192.168.1.254",
+  "192.168.80.1",
   "192.168.4.1",
   "192.168.1.1",
   "172.16.0.1",
@@ -220,6 +221,8 @@ function loadLiveSecrets(scanRoot) {
   const candidateJsonFiles = [
     { path: path.join(realHome, ".cluster", "auth-config.json"), allKeys: true },
     { path: path.join(realHome, ".cluster", "remote-auth.json"), allKeys: true },
+    { path: path.join(realHome, ".cluster", "google-smarthome.json"), allKeys: true },
+    { path: path.join(realHome, ".cluster", "google-homegraph-sa.json"), allKeys: true },
     { path: path.join(realHome, ".cluster", "agy-prefs.json"), allKeys: true },
     { path: path.join(realHome, ".cluster", "cad-studio", "printers.json"), allKeys: true },
     { path: path.join(realHome, ".cluster", "site-config.json"), allKeys: false },
@@ -378,7 +381,7 @@ function scanContentRules(relPath, text, { denylistTerms, liveSecrets }, violati
 
   // 2. Canary denylist terms (mask canonical pocket-cloud* GitHub repo URLs so README repo links stay allowed)
   const denylistText = text.replace(
-    /(?:https?:\/\/github\.com\/|git@github\.com:)[^/\s:)]+\/pocket-cloud(?:-[A-Za-z0-9._-]+)?(?:\.git)?/gi,
+    /(?:https?:\/\/github\.com\/|git@github\.com:)[^/\s:)]+\/(?:pocket-cloud(?:-[A-Za-z0-9._-]+)?|Waymark|blink-the-end)(?:\.git)?/gi,
     (m) => " ".repeat(m.length)
   );
   const denylistLower = denylistText.toLowerCase();
@@ -504,7 +507,7 @@ function scanContentRules(relPath, text, { denylistTerms, liveSecrets }, violati
   // 7. Non-example emails
   const emailRe = /\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g;
   while ((m = emailRe.exec(text)) !== null) {
-    const domain = String(m[1] || "").toLowerCase();
+    const domain = String(m[1] || "").toLowerCase().replace(/\.json$/, "");
     if (!ALLOWED_EMAIL_DOMAINS.has(domain)) {
       addViolation(violations, {
         rule: "REAL_EMAIL",

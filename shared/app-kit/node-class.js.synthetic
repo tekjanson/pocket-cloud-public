@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "classify-cluster-node-and-presence",
+      "user_intent": "Distinguish always-on cloud compute workers from battery-powered mobile VIP user endpoints across scheduling, HA, Guardian, and UI",
+      "trigger": "cluster.node.classify",
+      "steps": [
+        "read:inspect_nodeClass_and_roles",
+        "validate:apply_endpoint_or_worker_defaults",
+        "emit:return_class_power_mode_and_presence_state"
+      ],
+      "outcome": "User endpoints report active or asleep cleanly without triggering outages, HA election, or worker dispatch"
+    }
+  ]
+}

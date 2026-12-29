@@ -115,6 +115,19 @@ async function run() {
   assert.strictEqual(norm2.isGroup, true);
   assert.strictEqual(norm2.roomId, null);
 
+  const pkt3 = buildMockMdnsResponse({
+    instanceName: "Kids-clock._googlecast._tcp.local",
+    hostName: "kids-clock.local",
+    ip: "192.0.2.156",
+    port: 8009,
+    txtMap: { fn: "Guest room clock speaker", md: "Lenovo CD-4N341Y", id: "guest-clk", rs: "" },
+  });
+  const parsed3 = castDiscovery.parseMdnsPacket(pkt3, "192.0.2.156");
+  const norm3 = castDiscovery.normalizeDiscoveredCast(parsed3[0]);
+  assert.strictEqual(norm3.id, "cast:guest-room-clock-speaker");
+  assert.strictEqual(norm3.isGroup, false);
+  assert.strictEqual(norm3.roomId, "bedroom_2");
+
   // 3. Mock TLS Castv2 server end-to-end handshake
   const { key, cert } = generateSelfSignedCert();
   let mockState = {

@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "knowledge-graph-sqlite-store",
+      "user_intent": "Store the core Knowledge Graph, FTS index, recursive traversals, and float32 vector embeddings in SQLite WAL",
+      "trigger": "sqlite_store:read_or_write_graph",
+      "steps": [
+        "open:initialize_sqlite_wal_schema_and_fts_tables",
+        "query:run_recursive_neighbors_impact_and_fts_search",
+        "persist:store_float32_embeddings_and_attach_federated_dbs"
+      ],
+      "outcome": "High-performance ACID graph and embedding storage for the unified Knowledge Graph"
+    }
+  ]
+}

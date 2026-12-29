@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "ai-eval-gumbridge-benchmark",
+      "user_intent": "Load GUMBridge corpus documents and evaluate bridging anaphora predictions for accuracy and Cohen's kappa",
+      "trigger": "ai_eval:run_gumbridge_benchmark",
+      "steps": [
+        "load:fetch_or_load_gumbridge_corpus_tsv_documents",
+        "predict:run_bridging_resolution_against_selected_model",
+        "score:compute_per_doc_and_aggregate_metrics"
+      ],
+      "outcome": "Reproducible benchmark metrics comparing bridging accuracy across models and genres"
+    }
+  ]
+}

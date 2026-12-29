@@ -29,11 +29,38 @@ function getGraphStore({ autoSyncIfEmpty = true } = {}) {
   return store;
 }
 
-async function syncGraph({ live = true } = {}) {
+async function syncGraph({ live = true, forceCodeIndex = false } = {}) {
   const store = new KnowledgeGraphStore({
     filePath: process.env.POCKET_CLOUD_GRAPH_PATH || path.join(REPO_ROOT, ".cluster", "knowledge-graph.json"),
   });
   store.load();
+
+  // Refresh federated code-graph.db before collectors run whenever missing or git HEAD drifted
+  try {
+    const { standards } = require("../../shared/knowledge-graph");
+    const cStore = standards.createCodeStore();
+    if (cStore.isAvailable() && fs.existsSync(path.join(REPO_ROOT, "apps"))) {
+      let gitHead = null;
+      try {
+        gitHead = require("child_process")
+          .execFileSync("git", ["-C", REPO_ROOT, "rev-parse", "--short", "HEAD"], {
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "ignore"],
+          })
+          .trim();
+      } catch {}
+      const stats = cStore.getStats();
+      if (forceCodeIndex || !stats.exists || stats.fileCount === 0 || (gitHead && stats.gitHead !== gitHead)) {
+        const dStore = standards.createDiscourseStore();
+        const indexed = standards.codeBridge.indexCodebase({
+          rootDir: REPO_ROOT,
+          discourseStore: dStore.isAvailable() ? dStore : null,
+          gitHead,
+        });
+        cStore.replaceIndex(indexed);
+      }
+    }
+  } catch {}
 
   let fleetOverview = null;
   if (live) {
@@ -58,12 +85,134 @@ async function syncGraph({ live = true } = {}) {
       }
     } catch {}
   }
-  return await syncKnowledgeGraph({
+  const syncRes = await syncKnowledgeGraph({
     store,
     repoRoot: REPO_ROOT,
     live,
     fleetOverview,
   });
+
+  if (live) {
+    await pushWorkstationOverlayToPeers(store, fleetOverview).catch(() => {});
+  }
+  return syncRes;
+}
+
+const OVERLAY_NODE_TYPES = new Set([
+  "person",
+  "identity",
+  "drive_document",
+  "drive_folder",
+  "waymark_sheet",
+  "memory",
+  "call_session",
+  "notebook",
+  "ai_thread",
+  "discourse_doc",
+  "doc_entity",
+]);
+
+async function pushWorkstationOverlayToPeers(store, fleetOverview) {
+  const token = (getClusterConfig().clusterToken || "").trim();
+  if (!token) return { pushed: 0, skipped: "missing clusterToken" };
+
+  const nodes = Object.values(store.state.nodes || {}).filter(
+    (n) => n && (OVERLAY_NODE_TYPES.has(n.type) || n.id === "integration:google-drive")
+  );
+  if (!nodes.length) return { pushed: 0 };
+
+  const overlayIds = new Set(nodes.map((n) => n.id));
+  const edges = (store.state.edges || []).filter(
+    (e) => e && (overlayIds.has(e.from) || overlayIds.has(e.to))
+  );
+  const payload = { syncedAt: new Date().toISOString(), nodes, edges };
+
+  const peerUrls = new Set(["http://pocket-cloud.local:8080/knowledge-graph/api/snapshot/sync"]);
+  const kgApp = ((fleetOverview && fleetOverview.apps) || []).find((a) => a && a.name === "knowledge-graph");
+  for (const inst of (kgApp && kgApp.instances) || []) {
+    if (!inst || !inst.online || (inst.state && inst.state !== "run")) continue;
+    const host = inst.lanIp || inst.tailscaleIp;
+    if (host) peerUrls.add(`http://${host}:3300/knowledge-graph/api/snapshot/sync`);
+  }
+  for (const baseUrl of resolveAppBaseUrls("knowledge-graph", 3300, "/knowledge-graph")) {
+    peerUrls.add(`${baseUrl.replace(/\/+$/, "")}/api/snapshot/sync`);
+  }
+
+  let pushed = 0;
+  await Promise.all(
+    Array.from(peerUrls).map(async (url) => {
+      try {
+        await fetchJsonHttp(url, {
+          method: "POST",
+          headers: { "X-Cluster-Token": token },
+          body: payload,
+          timeoutMs: 6000,
+        });
+        pushed += 1;
+      } catch {}
+    })
+  );
+
+  // Also replicate federated GUMBridge doc-discourse.db + benchmark report to peers
+  try {
+    const { standards } = require("../../shared/knowledge-graph");
+    const dStore = standards.createDiscourseStore();
+    const docList = dStore.isAvailable() && fs.existsSync(dStore.dbPath) ? dStore.listDocs({ limit: 80 }) : [];
+    const fullDocs = docList.map((d) => dStore.getDoc(d.docId)).filter(Boolean);
+    const os = require("os");
+    const benchPath =
+      process.env.POCKET_CLOUD_GUMBRIDGE_BENCH ||
+      path.join(os.homedir(), ".cluster", "data", "knowledge-graph", "gumbridge-benchmark.json");
+    let benchmark = null;
+    if (fs.existsSync(benchPath)) {
+      try {
+        benchmark = JSON.parse(fs.readFileSync(benchPath, "utf8"));
+      } catch {}
+    }
+    if (fullDocs.length > 0 || benchmark) {
+      const discPayload = { syncedAt: new Date().toISOString(), docs: fullDocs, benchmark };
+      await Promise.all(
+        Array.from(peerUrls).map(async (snapUrl) => {
+          const discUrl = snapUrl.replace(/\/api\/snapshot\/sync$/, "/api/discourse/sync");
+          try {
+            await fetchJsonHttp(discUrl, {
+              method: "POST",
+              headers: { "X-Cluster-Token": token },
+              body: discPayload,
+              timeoutMs: 8000,
+            });
+          } catch {}
+        })
+      );
+    }
+  } catch {}
+
+  // Also replicate federated code-graph.db to peers
+  try {
+    const { standards } = require("../../shared/knowledge-graph");
+    const cStore = standards.createCodeStore();
+    if (cStore.isAvailable() && fs.existsSync(cStore.dbPath)) {
+      const codeBundle = cStore.exportSyncBundle();
+      if (codeBundle && Array.isArray(codeBundle.files) && codeBundle.files.length > 0) {
+        const codePayload = { syncedAt: new Date().toISOString(), ...codeBundle };
+        await Promise.all(
+          Array.from(peerUrls).map(async (snapUrl) => {
+            const codeUrl = snapUrl.replace(/\/api\/snapshot\/sync$/, "/api/code/sync");
+            try {
+              await fetchJsonHttp(codeUrl, {
+                method: "POST",
+                headers: { "X-Cluster-Token": token },
+                body: codePayload,
+                timeoutMs: 25000,
+              });
+            } catch {}
+          })
+        );
+      }
+    }
+  } catch {}
+
+  return { pushed, peers: peerUrls.size };
 }
 
 async function fetchJsonHttp(url, { method = "GET", body = null, headers = {}, timeoutMs = 8000 } = {}) {
@@ -210,7 +359,7 @@ async function callMediaApi({
     return await callFirstBaseUrl(baseUrls, `/api/media/progress/${encodeURIComponent(mediaId)}`, { method: "DELETE" });
   }
   if (act === "eject") {
-    return await callFirstBaseUrl(baseUrls, "/api/eject", { method: "POST", body: {}, timeoutMs: 15000 });
+    return await callFirstBaseUrl(baseUrls, "/api/eject", { method: "POST", body: {}, timeoutMs: 35000 });
   }
 
   throw new Error(`Unsupported cluster_media action '${act}'`);
@@ -223,6 +372,16 @@ async function callHomeHubApi({
   state = null,
   brightness = null,
   colorTemp = null,
+  color = null,
+  rgbColor = null,
+  temperature = null,
+  hvacMode = null,
+  operationMode = null,
+  source = null,
+  domain = null,
+  service = null,
+  serviceData = null,
+  integration = null,
   confirmCritical = false,
   ip = null,
   name = null,
@@ -283,22 +442,61 @@ async function callHomeHubApi({
     const qs = new URLSearchParams();
     if (room) qs.set("room", room);
     if (device) qs.set("q", device);
+    if (source) qs.set("source", source);
+    if (domain) qs.set("domain", domain);
+    if (integration) qs.set("integration", integration);
     return await callFirstBaseUrl(baseUrls, `/api/entities?${qs.toString()}`, { headers });
+  }
+  if (act === "ha_devices" || act === "ha-devices") {
+    const qs = new URLSearchParams();
+    if (room) qs.set("room", room);
+    if (device) qs.set("q", device);
+    if (domain) qs.set("domain", domain);
+    if (integration) qs.set("integration", integration);
+    return await callFirstBaseUrl(baseUrls, `/api/ha/devices?${qs.toString()}`, { headers });
+  }
+  if (act === "ha_service" || act === "ha-service") {
+    if (!domain || !service) throw new Error("Missing domain or service for ha_service");
+    const data = { ...(serviceData && typeof serviceData === "object" ? serviceData : {}) };
+    if (device && !data.entity_id) data.entity_id = device;
+    const entityId = String(data.entity_id || "");
+    const crit = entityId ? isCriticalDeviceTarget(entityId) : { critical: false };
+    const isPowerOff =
+      ["turn_off", "toggle"].includes(String(service).toLowerCase()) ||
+      String(domain).toLowerCase() === "switch";
+    if (crit.critical && isPowerOff && confirmCritical !== true) {
+      return {
+        ok: false,
+        requiresConfirmation: true,
+        target: entityId,
+        warning: crit.reason,
+        hint: "Re-run with confirmCritical: true after explicit user confirmation.",
+      };
+    }
+    return await callFirstBaseUrl(baseUrls, "/api/ha/service", {
+      method: "POST",
+      body: { domain, service, data, confirmCritical: Boolean(confirmCritical) },
+      headers,
+    });
   }
   if (act === "lock_all" || act === "lock-all") {
     return await callFirstBaseUrl(baseUrls, "/api/z2m/lock-all", { method: "POST", body: {}, headers });
   }
   if (act === "control") {
-    const normState = state ? String(state).toUpperCase() : "ON";
+    const normState = state ? String(state).toUpperCase() : "";
     if (!device && room) {
-      const body = { roomId: room, state: normState };
+      const body = { roomId: room, state: normState || "ON" };
       if (typeof brightness === "number") body.brightness = brightness;
+      if (typeof colorTemp === "number") body.colorTemp = colorTemp;
+      if (color) body.color = color;
+      if (Array.isArray(rgbColor)) body.rgbColor = rgbColor;
       return await callFirstBaseUrl(baseUrls, "/api/z2m/room-lights", { method: "POST", body, headers });
     }
     if (!device) throw new Error("Missing device or room for control");
 
     const crit = isCriticalDeviceTarget(device);
-    const isOff = normState === "OFF" || normState === "TOGGLE";
+    const effectiveState = normState || (color || Array.isArray(rgbColor) || typeof brightness === "number" || typeof colorTemp === "number" ? "ON" : "");
+    const isOff = effectiveState === "OFF" || effectiveState === "TOGGLE";
     if (crit.critical && isOff && confirmCritical !== true) {
       return {
         ok: false,
@@ -309,15 +507,40 @@ async function callHomeHubApi({
       };
     }
 
-    const payload = { state: normState };
-    if (typeof brightness === "number") payload.brightness = brightness;
-    if (typeof colorTemp === "number") payload.color_temp = colorTemp;
+    const controlBody = {
+      target: device,
+      confirmCritical: Boolean(confirmCritical),
+    };
+    if (source) controlBody.source = source;
+    if (state) controlBody.state = state;
+    else if (effectiveState) controlBody.state = effectiveState;
+    if (typeof brightness === "number") controlBody.brightness = brightness;
+    if (typeof colorTemp === "number") controlBody.colorTemp = colorTemp;
+    if (color) controlBody.color = color;
+    if (Array.isArray(rgbColor)) controlBody.rgbColor = rgbColor;
+    if (typeof temperature === "number") controlBody.temperature = temperature;
+    if (hvacMode) controlBody.hvacMode = hvacMode;
+    if (operationMode) controlBody.operationMode = operationMode;
 
-    return await callFirstBaseUrl(baseUrls, "/api/z2m/control", {
-      method: "POST",
-      body: { target: device, payload, confirmCritical: Boolean(confirmCritical) },
-      headers,
-    });
+    try {
+      return await callFirstBaseUrl(baseUrls, "/api/control", {
+        method: "POST",
+        body: controlBody,
+        headers,
+      });
+    } catch (err) {
+      if (err && err.status === 404 && !source && (!err.data || !err.data.error || /Cannot POST/i.test(String(err.data.error)))) {
+        const payload = { state: effectiveState || "ON" };
+        if (typeof brightness === "number") payload.brightness = brightness;
+        if (typeof colorTemp === "number") payload.color_temp = colorTemp;
+        return await callFirstBaseUrl(baseUrls, "/api/z2m/control", {
+          method: "POST",
+          body: { target: device, payload, confirmCritical: Boolean(confirmCritical) },
+          headers,
+        });
+      }
+      throw err;
+    }
   }
 
   throw new Error(`Unsupported cluster_home action '${act}'`);
@@ -425,6 +648,7 @@ async function executeCachedAction({
   dryRun = false,
   confirmCritical = false,
   toolExecutor = null,
+  commandDispatcher = null,
 } = {}) {
   const store = getGraphStore({ autoSyncIfEmpty: true });
   const mergedParams = { ...(params || {}), confirmCritical: Boolean(confirmCritical) };
@@ -476,6 +700,41 @@ async function executeCachedAction({
           timeoutMs: 10000,
         });
         results.push({ kind: "http", url: step.url, result: res });
+      } else if (step.kind === "bus_cmd") {
+        if (typeof commandDispatcher === "function") {
+          const res = await commandDispatcher(step.actionId, step.params || {}, { confirmCritical: Boolean(confirmCritical) });
+          results.push({ kind: "bus_cmd", actionId: step.actionId, result: res });
+        } else {
+          const { clusterToken } = getClusterConfig();
+          const headers = clusterToken ? { "X-Cluster-Token": clusterToken } : {};
+          const urls = [
+            process.env.CLUSTER_AGENT_URL ? `${process.env.CLUSTER_AGENT_URL.replace(/\/+$/, "")}/api/cmd/dispatch` : null,
+            "http://127.0.0.1:8080/api/cmd/dispatch",
+            "http://pocket-cloud.local:8080/api/cmd/dispatch",
+          ].filter(Boolean);
+          let res = null;
+          let lastErr = null;
+          for (const u of urls) {
+            try {
+              res = await fetchJsonHttp(u, {
+                method: "POST",
+                headers,
+                body: {
+                  actionId: step.actionId,
+                  params: step.params || {},
+                  source: { surface: "mcp", actor: "knowledge-graph" },
+                  options: { confirmCritical: Boolean(confirmCritical) },
+                },
+                timeoutMs: 10000,
+              });
+              break;
+            } catch (e) {
+              lastErr = e;
+            }
+          }
+          if (!res) throw lastErr || new Error(`Failed dispatching bus_cmd '${step.actionId}'`);
+          results.push({ kind: "bus_cmd", actionId: step.actionId, result: res });
+        }
       } else {
         throw new Error(`Unsupported step kind '${step.kind}'`);
       }

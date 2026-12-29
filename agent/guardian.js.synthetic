@@ -7,7 +7,7 @@
       "steps": [
         "validate:mode_grace_period_and_critical_guards",
         "external:collect_fleet_telemetry_and_invoke_agy",
-        "emit:record_guardian_run_and_mood_state"
+        "emit:record_guardian_run_mood_and_mqtt_events"
       ],
       "outcome": "Cluster incidents are triaged and healed without unsafe side effects"
     }

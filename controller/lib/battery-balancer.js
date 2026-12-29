@@ -3,7 +3,7 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const { REPO_ROOT, nodeRequest } = require("./cluster");
+const { REPO_ROOT, nodeRequest, isUserEndpoint } = require("./cluster");
 const { getFleetStatus } = require("./ops");
 
 const SHEDDABLE_APPS = [
@@ -39,6 +39,10 @@ const DEFAULT_POLICY = {
   rejoinPct: 82,
   criticalTempC: 42,
   coolTempC: 38,
+  lowRamShedMB: 1100,
+  rejoinRamMB: 1400,
+  highSwapShedPct: 75,
+  rejoinSwapPct: 68,
   minActiveCarriers: 2,
   maxActiveCarriers: 3,
   rotationIntervalHours: 4,
@@ -74,8 +78,40 @@ function getBatteryInfo(entry) {
   return { pct, tempC, status, plugged };
 }
 
+function getMemoryInfo(entry) {
+  const mem = (entry && entry.status && entry.status.mem) || null;
+  if (!mem || typeof mem !== "object") {
+    return { totalMB: 0, availableMB: null, swapUsedPct: null };
+  }
+  const totalMB = typeof mem.totalMB === "number" && Number.isFinite(mem.totalMB) && mem.totalMB > 0 ? mem.totalMB : 0;
+  const rawAvail = mem.availableMB ?? mem.freeMB;
+  const availableMB = typeof rawAvail === "number" && Number.isFinite(rawAvail) ? rawAvail : null;
+  let swapUsedPct = null;
+  if (typeof mem.swapUsedPct === "number" && Number.isFinite(mem.swapUsedPct)) {
+    swapUsedPct = mem.swapUsedPct;
+  } else if (
+    typeof mem.swapTotalMB === "number" &&
+    Number.isFinite(mem.swapTotalMB) &&
+    mem.swapTotalMB > 0 &&
+    typeof mem.swapUsedMB === "number" &&
+    Number.isFinite(mem.swapUsedMB)
+  ) {
+    swapUsedPct = Math.round((mem.swapUsedMB / mem.swapTotalMB) * 100);
+  } else if (mem.swapUsedMB === 0) {
+    swapUsedPct = 0;
+  }
+  return { totalMB, availableMB, swapUsedPct };
+}
+
+function getRamThresholds(totalMB, policy = DEFAULT_POLICY) {
+  const lowRamLimit = totalMB > 0 ? Math.min(policy.lowRamShedMB, Math.round(totalMB * 0.22)) : policy.lowRamShedMB;
+  const rejoinRamLimit = totalMB > 0 ? Math.min(policy.rejoinRamMB, Math.round(totalMB * 0.28)) : policy.rejoinRamMB;
+  return { lowRamLimit, rejoinRamLimit };
+}
+
 function isAndroidWebPhone(entry) {
   if (!entry) return false;
+  if (isUserEndpoint(entry.inventory || entry.status || entry)) return false;
   const inv = entry.inventory || {};
   const st = entry.status || {};
   const platform = st.platform || inv.platform || ((entry.nodeId || "").startsWith("android-") ? "android" : "linux");
@@ -88,6 +124,8 @@ function isAndroidWebPhone(entry) {
 
 function classifyPhone(entry, prevNodeState, policy, hasRestedPeer) {
   const { pct, tempC, status } = getBatteryInfo(entry);
+  const { totalMB, availableMB, swapUsedPct } = getMemoryInfo(entry);
+  const { lowRamLimit, rejoinRamLimit } = getRamThresholds(totalMB, policy);
   const effectivePct = pct === null ? 80 : pct;
   const effectiveTemp = tempC === null ? 30 : tempC;
   const wasResting = Boolean(prevNodeState && prevNodeState.mode && prevNodeState.mode !== "active");
@@ -102,13 +140,38 @@ function classifyPhone(entry, prevNodeState, policy, hasRestedPeer) {
     };
   }
 
-  if (wasResting && (effectivePct < policy.rejoinPct || effectiveTemp >= policy.coolTempC)) {
+  const isLowRam = availableMB !== null && availableMB < lowRamLimit;
+  const isSwapPressured =
+    swapUsedPct !== null &&
+    swapUsedPct >= policy.highSwapShedPct &&
+    (availableMB === null || availableMB < Math.max(rejoinRamLimit, 1536));
+  if (isLowRam || isSwapPressured) {
+    const reasons = [];
+    if (isLowRam) reasons.push(`low RAM ${availableMB}MB (< ${lowRamLimit}MB)`);
+    if (isSwapPressured) reasons.push(`swap ${swapUsedPct}%`);
+    return {
+      eligibility: "low_ram_shed",
+      reason: reasons.join(", "),
+    };
+  }
+
+  const ramHysteresis = availableMB !== null && availableMB < rejoinRamLimit;
+  const swapHysteresis =
+    swapUsedPct !== null &&
+    swapUsedPct >= policy.rejoinSwapPct &&
+    (availableMB === null || availableMB < 1536);
+  if (
+    wasResting &&
+    (effectivePct < policy.rejoinPct || effectiveTemp >= policy.coolTempC || ramHysteresis || swapHysteresis)
+  ) {
+    const reasons = [];
+    if (effectiveTemp >= policy.coolTempC) reasons.push(`cooling ${effectiveTemp}C (rejoin < ${policy.coolTempC}C)`);
+    else if (effectivePct < policy.rejoinPct) reasons.push(`charging ${effectivePct}% (rejoin >= ${policy.rejoinPct}%)`);
+    if (ramHysteresis) reasons.push(`RAM recovering ${availableMB}MB (rejoin >= ${rejoinRamLimit}MB)`);
+    if (swapHysteresis) reasons.push(`swap recovering ${swapUsedPct}% (rejoin < ${policy.rejoinSwapPct}%)`);
     return {
       eligibility: "resting_hysteresis",
-      reason:
-        effectiveTemp >= policy.coolTempC
-          ? `cooling ${effectiveTemp}C (rejoin < ${policy.coolTempC}C)`
-          : `charging ${effectivePct}% (rejoin >= ${policy.rejoinPct}%)`,
+      reason: reasons.join(", "),
     };
   }
 
@@ -136,8 +199,10 @@ function scorePhoneForCarrier(nodeEntry, prevNodeState = {}, policy = DEFAULT_PO
   const { pct, tempC, status } = getBatteryInfo(nodeEntry);
   const battPct = pct === null ? 80 : pct;
   const temp = tempC === null ? 30 : tempC;
+  const { totalMB, availableMB, swapUsedPct } = getMemoryInfo(nodeEntry);
+  const { rejoinRamLimit } = getRamThresholds(totalMB, policy);
   const st = nodeEntry.status || {};
-  const availMB = (st.mem && (st.mem.availableMB ?? st.mem.freeMB)) || 0;
+  const availMB = availableMB ?? 0;
   const cpuPct =
     st.cpu && typeof st.cpu.workloadPct === "number"
       ? st.cpu.workloadPct
@@ -149,6 +214,8 @@ function scorePhoneForCarrier(nodeEntry, prevNodeState = {}, policy = DEFAULT_PO
   if (temp >= 40) score -= 60;
   else if (temp >= 36) score -= 15;
   score += Math.min(25, availMB / 250);
+  if (availableMB !== null && availableMB < rejoinRamLimit) score -= 40;
+  if (swapUsedPct !== null && swapUsedPct >= 70) score -= 25;
   score -= Math.min(30, cpuPct * 0.25);
   if (status === "DISCHARGING") score -= 20;
 
@@ -212,9 +279,16 @@ function planBatteryRotation(fleet, prevState = {}, policyOverrides = {}, nowMs 
   const hasRestedCandidate = onlinePhones.some((n) => {
     const prev = prevNodes[n.nodeId];
     const { pct, tempC } = getBatteryInfo(n);
+    const { totalMB, availableMB } = getMemoryInfo(n);
+    const { rejoinRamLimit } = getRamThresholds(totalMB, policy);
     const effectivePct = pct === null ? 80 : pct;
     const effectiveTemp = tempC === null ? 30 : tempC;
-    return (!prev || prev.mode !== "active") && effectivePct >= Math.max(policy.rejoinPct, 85) && effectiveTemp < policy.coolTempC;
+    return (
+      (!prev || prev.mode !== "active") &&
+      effectivePct >= Math.max(policy.rejoinPct, 85) &&
+      effectiveTemp < policy.coolTempC &&
+      (availableMB === null || availableMB >= rejoinRamLimit)
+    );
   });
 
   const evaluated = onlinePhones.map((entry) => {
@@ -237,7 +311,12 @@ function planBatteryRotation(fleet, prevState = {}, policyOverrides = {}, nowMs 
   const eligible = evaluated.filter((x) => x.eligibility === "eligible").sort((a, b) => b.score - a.score);
   const nonCriticalFallback = evaluated
     .filter((x) => x.eligibility !== "eligible" && x.eligibility !== "critical_shed")
-    .sort((a, b) => (b.batteryPct ?? 80) - (a.batteryPct ?? 80) || b.score - a.score);
+    .sort(
+      (a, b) =>
+        (a.eligibility === "low_ram_shed" ? 1 : 0) - (b.eligibility === "low_ram_shed" ? 1 : 0) ||
+        (b.batteryPct ?? 80) - (a.batteryPct ?? 80) ||
+        b.score - a.score
+    );
   const criticalFallback = evaluated
     .filter((x) => x.eligibility === "critical_shed")
     .sort((a, b) => (b.batteryPct ?? 0) - (a.batteryPct ?? 0) || b.score - a.score);
@@ -489,6 +568,7 @@ module.exports = {
   CORE_PROTECTED_SERVICES,
   SINGLETON_SERVICES,
   DEFAULT_POLICY,
+  isAndroidWebPhone,
   scorePhoneForCarrier,
   planBatteryRotation,
   runBatteryBalance,

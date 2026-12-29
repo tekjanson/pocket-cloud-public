@@ -76,6 +76,7 @@ const DASHBOARD_HTML = `<!doctype html>
     .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:0.75rem; font-weight:600; border:1px solid var(--border); }
     .pill-on { color:#86efac; border-color:rgba(34,197,94,0.4); background:rgba(34,197,94,0.12); }
     .pill-off { color:#fca5a5; border-color:rgba(239,68,68,0.4); background:rgba(239,68,68,0.12); }
+    .pill-sleep { color:#cbd5e1; border-color:rgba(148,163,184,0.35); background:rgba(100,116,139,0.16); }
     button, input, select { background:#0b1222; color:var(--text); border:1px solid var(--border); border-radius:8px; padding:7px 10px; font-size:0.84rem; }
     button { cursor:pointer; font-weight:600; }
     button:hover { border-color:var(--blue); }
@@ -129,7 +130,9 @@ const DASHBOARD_HTML = `<!doctype html>
     async function loadFleet() {
       const d = await api("/api/fleet");
       document.getElementById("clusterSub").textContent = "Tailscale + LAN mDNS + Bluetooth Mesh Control Plane";
-      document.getElementById("sumNodes").textContent = d.onlineNodes + " / " + d.totalNodes;
+      document.getElementById("sumNodes").textContent = d.endpointNodes > 0
+        ? (d.onlineWorkerNodes + " / " + d.workerNodes + " cloud · " + d.activeEndpoints + "/" + d.endpointNodes + " VIP")
+        : (d.onlineNodes + " / " + d.totalNodes);
       document.getElementById("sumCores").textContent = d.totalCores;
       document.getElementById("sumRam").textContent = d.availRamMB + " / " + d.totalRamMB + " MB";
       document.getElementById("sumBatt").textContent = d.lowestBatteryPct !== null ? d.lowestBatteryPct + "%" : "—";
@@ -159,10 +162,13 @@ const DASHBOARD_HTML = `<!doctype html>
             : b.canRequestPackageInstalls
               ? "1-TAP"
               : "LEGACY";
+        const isEp = Boolean(n.isEndpoint || n.nodeClass === "endpoint");
+        const pillCls = isEp ? (n.online ? "pill-on" : "pill-sleep") : (n.online ? "pill-on" : "pill-off");
+        const pillTxt = isEp ? (n.online ? ("ACTIVE via " + n.via) : "ASLEEP (endpoint)") : (n.online ? ("ONLINE via " + n.via) : "OFFLINE");
         return '<div class="card">' +
           '<div class="row" style="justify-content:space-between">' +
             '<strong>' + n.nodeId + '</strong>' +
-            '<span class="pill ' + (n.online ? "pill-on" : "pill-off") + '">' + (n.online ? ("ONLINE via " + n.via) : "OFFLINE") + '</span>' +
+            '<span class="pill ' + pillCls + '">' + pillTxt + '</span>' +
           '</div>' +
           '<div class="small">Model: ' + (n.inventory.model || "?") + ' • Roles: ' + (n.inventory.roles || []).join(",") + '</div>' +
           '<div class="small">Tailscale: ' + (s.tailscaleIp || n.inventory.tailscaleIp || "—") + ' • LAN: ' + (s.lanIp || n.inventory.lanIp || "—") + '</div>' +

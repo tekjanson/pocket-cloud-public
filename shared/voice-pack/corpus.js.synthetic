@@ -1,0 +1,17 @@
+{
+  "workflows": [
+    {
+      "id": "voice-pack-corpus",
+      "user_intent": "Mine all user communication sources into a deduplicated, 2-year-old-friendly natural-language corpus",
+      "trigger": "voice_pack.mine_all_sources",
+      "steps": [
+        "setup:resolve_default_and_extra_session_and_writing_sources",
+        "transform:unwrap_clean_and_strip_code_or_command_noise",
+        "guard:filter_out_profanity_rants_and_adult_content_for_toddlers",
+        "transform:classify_register_score_expressiveness_and_deduplicate",
+        "emit:return_ranked_kid_friendly_passages_and_mining_stats"
+      ],
+      "outcome": "Clean, expressive, 2-year-old-friendly passage corpus ready for voice analysis and exemplar selection"
+    }
+  ]
+}

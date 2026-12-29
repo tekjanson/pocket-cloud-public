@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "knowledge-graph-pluggable-collectors",
+      "user_intent": "Register and execute modular domain collectors (Riddle's Diary, Even Caster Mental Palace, Pocket Call, custom plugins) into the Knowledge Graph",
+      "trigger": "collectors:run_collectors",
+      "steps": [
+        "iterate:registered_domain_collectors",
+        "ingest:typed_nodes_and_edges_with_provenance_and_privacy",
+        "return:per_collector_status_summary"
+      ],
+      "outcome": "New apps and memory silos plug into the unified Knowledge Graph without editing core sync logic"
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "workflows": [
+    {
+      "id": "user-twin-miner",
+      "user_intent": "Extract clean human interaction pairs, domain tags, and pushback reaction labels across AGY transcripts, Pocket Cloud UI, Pocket Call, and Riddle's Diary",
+      "trigger": "twin.mine_all_sessions",
+      "steps": [
+        "setup:resolve_local_transcript_and_sqlite_source_paths",
+        "transform:unwrap_context_wrappers_and_skip_automated_worker_sessions",
+        "transform:classify_domain_pushback_signals_and_reaction_class",
+        "emit:return_chronological_deduplicated_interaction_pairs"
+      ],
+      "outcome": "Clean multi-surface interaction dataset ready for indexing, playbook synthesis, and evaluation"
+    }
+  ]
+}

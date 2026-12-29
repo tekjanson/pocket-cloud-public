@@ -246,6 +246,10 @@ ff02::2         ip6-allrouters
 127.0.1.1       $NEW_NODE_ID
 EOF
 
+    # Set Eastern timezone on cloned Pi rootfs
+    echo 'America/New_York' > /mnt/target/etc/timezone
+    ln -snf /usr/share/zoneinfo/America/New_York /mnt/target/etc/localtime
+
     # fstab with verified PARTUUIDs
     cat > /mnt/target/etc/fstab <<EOF
 proc            /proc           proc    defaults          0       0

@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "context-router-schema-validation",
+      "user_intent": "Normalize ContextEnvelope, ThreadRecord, HandoffRequest, and MQTT topic constants across surfaces",
+      "trigger": "router.normalize_envelope",
+      "steps": [
+        "validate:coerce_surface_tier_and_session_policy",
+        "transform:apply_default_envelope_and_privacy_bounds",
+        "emit:return_canonical_context_objects"
+      ],
+      "outcome": "Cross-surface AI payloads conform to a single zero-dependency contract"
+    }
+  ]
+}

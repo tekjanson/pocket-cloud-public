@@ -1,0 +1,22 @@
+{
+  "name": "Pocket Cloud",
+  "short_name": "Pocket Cloud",
+  "description": "Pocket Cloud AGY, Voice Copilot, and Android Cluster Studio",
+  "id": "/",
+  "start_url": "/#agy",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#050811",
+  "theme_color": "#050811",
+  "launch_handler": {
+    "client_mode": ["focus-existing", "auto"]
+  },
+  "icons": [
+    {
+      "src": "/agent-ui/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

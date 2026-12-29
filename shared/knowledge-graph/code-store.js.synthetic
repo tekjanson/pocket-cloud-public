@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "knowledge-graph-code-store",
+      "user_intent": "Persist indexed code artifacts, embeddings, contract audits, and cross-owner bridges in SQLite with federated KG joins",
+      "trigger": "code_store:query_or_sync",
+      "steps": [
+        "open:initialize_sqlite_code_graph_database",
+        "persist:upsert_code_nodes_bridges_embeddings_and_audits",
+        "query:execute_search_impact_trace_and_federated_joins"
+      ],
+      "outcome": "Fast local SQLite storage and sync bundles for code intelligence and impact tracing"
+    }
+  ]
+}

@@ -279,6 +279,7 @@ echo "[5/7] Applying Android persistence, Doze, Bluetooth, and anti-kill setting
 "${ADB[@]}" shell "settings put global settings_enable_monitor_phantom_procs false" 2>/dev/null || true
 
 for pkg in com.termux com.termux.boot com.termux.api com.tailscale.ipn com.cluster.bridge; do
+  "${ADB[@]}" shell "pm enable --user 0 $pkg" >/dev/null 2>&1 || true
   "${ADB[@]}" shell "dumpsys deviceidle whitelist +$pkg" >/dev/null 2>&1 || true
   "${ADB[@]}" shell "am set-standby-bucket $pkg active" >/dev/null 2>&1 || true
   "${ADB[@]}" shell "cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow" >/dev/null 2>&1 || true

@@ -4,9 +4,25 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
-const { spawn, execFile } = require("child_process");
+const { spawn, execFileSync } = require("child_process");
+const { loadShared } = require("./shared-loader");
+const { createWebPushManager } = require("./web-push");
+
+const agentHarness = loadShared("agent-harness");
+const {
+  agyDriver,
+  defaultRegistry: defaultHarnessRegistry,
+  parseUsageOutput: parseAgyUsageOutput,
+  recoverAgyTranscript: readCompletedReplyFromTranscript,
+  getModelTiers,
+  isHeavyGeminiModel,
+  isFastGeminiModel,
+  createUsageBreakdownTracker,
+} = agentHarness;
 
 const MAX_SESSIONS = 50;
+const MAX_HIDDEN_SESSIONS = 100;
+const MAX_BACKGROUND_SESSIONS = 15;
 const MAX_RUNS = 30;
 const MAX_QUEUE_ITEMS = 80;
 const USAGE_CACHE_TTL_MS = 120000;
@@ -16,17 +32,14 @@ const AUTO_RESUME_MAX_ATTEMPTS = 2;
 const AUTO_RESUME_WINDOW_MS = 15 * 60 * 1000;
 const AUTO_RESUME_MAX_AGE_MS = 30 * 60 * 1000;
 const DEFAULT_RUN_TIMEOUT_MS = Math.max(0, parseInt(process.env.AGY_RUN_TIMEOUT_MS || "0", 10) || 0);
-const DEFAULT_MODEL = process.env.AGY_MODEL || "gemini-pro-orchestrator-neon";
+const DEFAULT_STALL_TIMEOUT_MS = Math.max(0, parseInt(process.env.AGY_STALL_TIMEOUT_MS || "240000", 10) || 240000);
+const DEFAULT_TOOL_STALL_TIMEOUT_MS = Math.max(0, parseInt(process.env.AGY_TOOL_STALL_TIMEOUT_MS || "600000", 10) || 600000);
+const DEFAULT_STALL_CHECK_INTERVAL_MS = 15000;
+const DEFAULT_RESULT_EXIT_GRACE_MS = 8000;
+const DEFAULT_AUTO_RECOVER_DELAY_MS = 3000;
+const DEFAULT_MODEL = process.env.AGY_MODEL || getModelTiers().chat;
 const DEFAULT_NTFY_SERVER_URL = "https://ntfy.sh";
 const DEFAULT_PUSH_CLICK_BASE_URL = "http://pocket-cloud.local:8080";
-const DEFAULT_MODELS = [
-  { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)" },
-  { id: "gemini-3.8-flash-high", label: "Gemini 3.8 Flash (High)" },
-  { id: "gemini-3.8-flash-medium", label: "Gemini 3.8 Flash (Medium)" },
-  { id: "gemini-3.8-flash-low", label: "Gemini 3.8 Flash (Low)" },
-  { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
-  { id: "claude-sonnet-5-5-medium", label: "Claude Sonnet 5.5 (Medium)" },
-];
 
 function readJsonSafe(filePath, fallback) {
   try {
@@ -61,12 +74,205 @@ function truncateSnippet(str, maxLen) {
   return clean.length > maxLen ? clean.slice(0, maxLen - 3) + "..." : clean;
 }
 
+function buildSearchSnippet(text, queryLower, maxLen = 140) {
+  const clean = stripMarkdownForSnippet(text).replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  if (clean.length <= maxLen) return clean;
+  const q = String(queryLower || "").trim().toLowerCase();
+  if (!q) return truncateSnippet(clean, maxLen);
+  const idx = clean.toLowerCase().indexOf(q);
+  if (idx < 0) return truncateSnippet(clean, maxLen);
+  const half = Math.max(20, Math.floor((maxLen - q.length) / 2));
+  let start = Math.max(0, idx - half);
+  let end = Math.min(clean.length, start + maxLen);
+  if (end - start < maxLen) {
+    start = Math.max(0, end - maxLen);
+  }
+  const prefix = start > 0 ? "..." : "";
+  const suffix = end < clean.length ? "..." : "";
+  return `${prefix}${clean.slice(start, end).trim()}${suffix}`;
+}
+
+function matchSessionQuery(session, rawQuery) {
+  const trimmed = String(rawQuery || "").trim().toLowerCase();
+  if (!trimmed) return null;
+  const terms = trimmed.split(/\s+/).filter(Boolean);
+  if (!terms.length) return null;
+
+  const title = String(session.title || "");
+  const titleLower = title.toLowerCase();
+  if (terms.every((t) => titleLower.includes(t))) {
+    return { rank: 0, matchSource: "title", matchSnippet: "" };
+  }
+
+  const metaParts = [
+    title,
+    session.workspaceName || "",
+    session.workspace || "",
+    session.model || "",
+    session.harness || "",
+    session.source || "",
+    session.id || "",
+    session.conversationId || "",
+  ];
+  const metaLower = metaParts.join(" ").toLowerCase();
+  if (terms.every((t) => metaLower.includes(t))) {
+    return { rank: 1, matchSource: "meta", matchSnippet: "" };
+  }
+
+  const msgs = Array.isArray(session.messages) ? session.messages : [];
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const m = msgs[i];
+    if (!m) continue;
+    const body = `${m.text || ""}${m.error ? `\n${m.error}` : ""}`;
+    if (!body) continue;
+    const bodyLower = body.toLowerCase();
+    if (terms.every((t) => bodyLower.includes(t))) {
+      const anchor = bodyLower.includes(trimmed) ? trimmed : terms[0];
+      return {
+        rank: 2,
+        matchSource: "message",
+        matchSnippet: buildSearchSnippet(body, anchor, 140),
+      };
+    }
+  }
+
+  const allMsgTexts = [];
+  for (let i = 0; i < msgs.length; i += 1) {
+    const m = msgs[i];
+    if (!m) continue;
+    const body = `${m.text || ""}${m.error ? `\n${m.error}` : ""}`;
+    if (body) allMsgTexts.push(body);
+  }
+  const combinedLower = `${metaLower}\n${allMsgTexts.join("\n").toLowerCase()}`;
+  if (terms.every((t) => combinedLower.includes(t))) {
+    const nonMetaTerms = terms.filter((t) => !metaLower.includes(t));
+    let snippet = "";
+    for (let i = msgs.length - 1; i >= 0; i -= 1) {
+      const m = msgs[i];
+      if (!m) continue;
+      const body = `${m.text || ""}${m.error ? `\n${m.error}` : ""}`;
+      if (!body) continue;
+      const bodyLower = body.toLowerCase();
+      const hit = nonMetaTerms.find((t) => bodyLower.includes(t)) || terms.find((t) => bodyLower.includes(t));
+      if (hit) {
+        snippet = buildSearchSnippet(body, hit, 140);
+        break;
+      }
+    }
+    return { rank: 3, matchSource: "message", matchSnippet: snippet };
+  }
+
+  return null;
+}
+
+const BACKGROUND_SESSION_SOURCES = new Set([
+  "pocket-call",
+  "pocket-call-worker",
+  "riddles-diary",
+  "riddles-diary-workload",
+  "even-caster",
+  "even-ai",
+  "even-ai:bg",
+  "even-g2-comms",
+  "glasses-mic",
+  "esp-voice",
+  "paper-caster",
+  "cad-studio",
+  "eval",
+  "ai-eval",
+  "guardian",
+  "auto-resume",
+  "video-token-burner",
+]);
+
+function isBackgroundSessionSource(source) {
+  const s = String(source || "").trim().toLowerCase();
+  if (!s) return false;
+  if (BACKGROUND_SESSION_SOURCES.has(s)) return true;
+  return s.endsWith("-worker") || s.endsWith("-workload") || s.endsWith("-burner");
+}
+
+function isBackgroundSession(session) {
+  if (!session || typeof session !== "object") return false;
+  if (session.isBackground === true || session.hidden === true) return true;
+  if (isBackgroundSessionSource(session.source)) return true;
+  const title = String(session.title || "").trim();
+  return /^(\[Cross-Surface Continuity Capsule\]|\[Surface handoff:|You are an asynchronous Pocket Call|You are executing an approved background workload|You are the Pocket Cloud Video Studio Quality Perfection Director|Burner #\d+|You are Polly\b|You are Pocket Cloud (?:AGY|AI))/i.test(
+    title
+  );
+}
+
+function deriveCleanSessionTitle(cleanPrompt, source = "", hasImages = false) {
+  const text = String(cleanPrompt || "").trim();
+  const burnerSpinMatch = text.match(/Token Burner Spin #(\d+)/i);
+  if (burnerSpinMatch || String(source || "").trim().toLowerCase() === "video-token-burner") {
+    const projectMatch = text.match(/^Project:\s*([^\s(]+)/im);
+    const spinNum = burnerSpinMatch ? burnerSpinMatch[1] : null;
+    const projectId = projectMatch && projectMatch[1] ? projectMatch[1].trim() : null;
+    if (spinNum && projectId) return `Burner #${spinNum} · ${projectId}`.slice(0, 72);
+    if (spinNum) return `Burner #${spinNum}`.slice(0, 72);
+    if (projectId) return `Burner · ${projectId}`.slice(0, 72);
+    return "Token Burner Spin";
+  }
+  const taskMatch = text.match(/^Task Title:\s*(.+)$/im);
+  if (taskMatch && taskMatch[1]) {
+    const cleanTask = taskMatch[1].trim();
+    if (cleanTask) return cleanTask.slice(0, 72);
+  }
+  if (/^(\[Surface handoff:|\[Cross-Surface Continuity Capsule\])/i.test(text)) {
+    const briefMatch = text.match(/Brief:\s*title=([^\n|]+)/i);
+    if (briefMatch && briefMatch[1]) {
+      const briefTitle = briefMatch[1].trim();
+      if (briefTitle && !/^you are\b/i.test(briefTitle)) {
+        return briefTitle.slice(0, 72);
+      }
+    }
+    const userMatches = [...text.matchAll(/^User:\s*(.+)$/gim)];
+    for (let i = userMatches.length - 1; i >= 0; i -= 1) {
+      const candidate = String(userMatches[i][1] || "").trim();
+      if (candidate && !/^you are\b/i.test(candidate)) {
+        return candidate.slice(0, 72);
+      }
+    }
+    if (String(source || "").includes("pocket-call")) {
+      return String(source || "").includes("worker") ? "Pocket Call · Worker" : "Pocket Call · Voice Session";
+    }
+    return "Background Worker";
+  }
+  if (/^(You are an asynchronous Pocket Call|You are executing an approved background workload)/i.test(text)) {
+    return String(source || "").includes("riddles-diary") ? "Diary Workload" : "Pocket Call · Worker";
+  }
+  return text.split(/\r?\n/)[0].slice(0, 72) || (hasImages ? "Image Analysis" : "AGY Chat");
+}
+
 function extractAttentionSnippet(text, error, tools) {
   if (error) {
     const firstLine = String(error).split(/\r?\n/).find((l) => l.trim()) || String(error);
     return truncateSnippet(firstLine, 120);
   }
-  const rawText = String(text || "");
+  let rawText = String(text || "");
+  const trimmedRaw = rawText.trim();
+  if (trimmedRaw.startsWith("{")) {
+    let parsedObj = null;
+    try {
+      parsedObj = JSON.parse(trimmedRaw);
+    } catch {
+      const jsonLine = trimmedRaw.split(/\r?\n/).find((l) => l.trim().startsWith("{"));
+      if (jsonLine) {
+        try {
+          parsedObj = JSON.parse(jsonLine);
+        } catch {}
+      }
+    }
+    if (parsedObj && typeof parsedObj === "object") {
+      const extracted =
+        (typeof parsedObj.spokenSummary === "string" && parsedObj.spokenSummary.trim()) ||
+        (typeof parsedObj.summary === "string" && parsedObj.summary.trim()) ||
+        "";
+      if (extracted) rawText = extracted;
+    }
+  }
   const tailText = rawText.length > 2500 ? rawText.slice(-2500) : rawText;
   const cleaned = stripMarkdownForSnippet(tailText);
   const lines = cleaned
@@ -191,9 +397,33 @@ function classifySessionAttention(session, activeRun = null, nowMs = Date.now())
     }
   }
 
+  if (s.userHidden === true) {
+    const toolCount = (lastAssistant && Array.isArray(lastAssistant.tools)) ? lastAssistant.tools.length : 0;
+    return {
+      runStatus: lastAssistant ? (lastAssistant.status || "idle") : "idle",
+      activeRunId: null,
+      runStartedAt: null,
+      activeTool: null,
+      toolCount,
+      needsAttention: false,
+      unread: false,
+      flagged: false,
+      attentionKind: "idle",
+      attentionLabel: "Hidden",
+      attentionSnippet: extractAttentionSnippet(
+        lastAssistant && lastAssistant.text,
+        lastAssistant && lastAssistant.error,
+        lastAssistant && lastAssistant.tools
+      ),
+      lastSeenAt: s.lastSeenAt || null,
+      lastCompletedAt: lastCompletedAt || null,
+    };
+  }
+
   const flagged = Boolean(s.flagged);
+  const background = isBackgroundSession(s);
   const isCancelled = Boolean(lastAssistant && lastAssistant.status === "cancelled");
-  const needsAttention = flagged || (unread && Boolean(lastAssistant) && !isCancelled);
+  const needsAttention = background ? flagged : flagged || (unread && Boolean(lastAssistant) && !isCancelled);
 
   let attentionKind = "idle";
   let attentionLabel = lastAssistant && lastAssistant.status === "error" ? "Error (seen)" : "Caught up";
@@ -241,18 +471,8 @@ function classifySessionAttention(session, activeRun = null, nowMs = Date.now())
   };
 }
 
-function summarizeParams(params) {
-  if (!params || typeof params !== "object") return "";
-  try {
-    const str = JSON.stringify(params);
-    return str.length > 160 ? str.slice(0, 157) + "..." : str;
-  } catch {
-    return "";
-  }
-}
-
 const CLUSTER_TOPIC_RE =
-  /\b(pocket[\s-]?cloud|clusterctl|cluster[\s-]?(agent|bridge|guardian|status|nodes|health|mesh|power|energy|fleet|overview)|guardian|zrp-?12|node-red|zigbee2mqtt|mosquitto|tailscale|runit|waymark\.local|pocket-cloud\.local)\b/i;
+  /\b(pocket[\s-]?cloud|clusterctl|cluster[\s-]?(agent|bridge|guardian|status|nodes|health|mesh|power|energy|fleet|overview)|guardian|zrp-?12|node-red|zigbee2mqtt|mosquitto|tailscale|runit|waymark(\.local)?|pocket-cloud\.local|knowledge[\s-]?graph|roadmap|linker|blog|cad[\s-]?studio|home[\s-]?hub|paper[\s-]?caster|even[\s-]?caster|disc[\s-]?caster|game[\s-]?caster|sound[\s-]?caster|media[\s-]?caster|vision[\s-]?lab|esp[\s-]?flasher|mqtt[\s-]?profiler)\b/i;
 
 function shouldInjectClusterContext(prompt) {
   return CLUSTER_TOPIC_RE.test(String(prompt || ""));
@@ -264,28 +484,47 @@ function isWaymarkWorkspace(workspacePath) {
   return /^waymark$/i.test(path.basename(raw));
 }
 
-function buildEffectivePrompt({ cleanPrompt, session = null, getClusterContext = null, nowMs = Date.now(), images = [] } = {}) {
+function parseLeadingSlashCommand(prompt) {
+  const s = String(prompt || "").trim();
+  const m = s.match(/^\/([a-z][a-z0-9_-]*)(?:\s+([\s\S]*))?$/i);
+  if (!m) return null;
+  return { command: m[1].toLowerCase(), rest: String(m[2] || "").trim() };
+}
+
+function buildEffectivePrompt({
+  cleanPrompt,
+  session = null,
+  getClusterContext = null,
+  nowMs = Date.now(),
+  images = [],
+  driver = null,
+} = {}) {
   let promptStr = String(cleanPrompt || "").trim();
   if (!promptStr && Array.isArray(images) && images.length) {
     promptStr = images.length === 1 ? "Please inspect the attached image and describe what you see." : "Please inspect the attached images and describe what you see.";
   }
+  const slashInfo = parseLeadingSlashCommand(promptStr);
+  const blocks = [];
   if (Array.isArray(images) && images.length) {
-    const refs = images.map((img) => `- [${img.name || "image"}](file://${img.path})`).join("\n");
-    const imgBlock = [
-      `Attached image${images.length > 1 ? "s" : ""}:`,
-      refs,
-      `(Please use your read_file tool to inspect the image file${images.length > 1 ? "s" : ""} to understand and answer the user's request.)`,
-    ].join("\n");
-    promptStr = `${imgBlock}\n\n${promptStr}`;
+    const activeDriver = driver || agyDriver;
+    const imgBlock = typeof activeDriver.formatImagesPromptHint === "function"
+      ? activeDriver.formatImagesPromptHint(images, { style: "chat" })
+      : agyDriver.formatImagesPromptHint(images, { style: "chat" });
+    if (imgBlock) {
+      if (slashInfo) {
+        blocks.push(imgBlock);
+      } else {
+        promptStr = `${imgBlock}\n\n${promptStr}`;
+      }
+    }
   }
 
-  const blocks = [];
   let injected = false;
   let waymarkHintInjected = false;
 
   if (shouldInjectClusterContext(promptStr) && typeof getClusterContext === "function") {
     const lastInjectMs = session && session.clusterContextInjectedAt ? Date.parse(session.clusterContextInjectedAt) : 0;
-    if (!(lastInjectMs > 0 && nowMs - lastInjectMs < 300000)) {
+    if (!(lastInjectMs > 0 && nowMs - lastInjectMs < 3600000)) {
       let ctx = "";
       try {
         ctx = String(getClusterContext() || "").trim();
@@ -294,7 +533,7 @@ function buildEffectivePrompt({ cleanPrompt, session = null, getClusterContext =
       }
       if (ctx) {
         blocks.push(
-          "[Background context — Pocket Cloud cluster reference. You are a general-purpose AGY coding assistant; use this cluster context ONLY because the user mentioned the cluster/infrastructure in this message. Keep your focus strictly on what the user asked.]",
+          "[Background context — Pocket Cloud cluster reference. You are Polly (Polly Pocket Cloud), a general-purpose AGY coding assistant and copilot; use this cluster context ONLY because the user mentioned the cluster/infrastructure in this message. Keep your focus strictly on what the user asked.]",
           ctx,
           "[End background context]"
         );
@@ -317,157 +556,116 @@ function buildEffectivePrompt({ cleanPrompt, session = null, getClusterContext =
   }
 
   if (blocks.length === 0) {
-    return { effectivePrompt: promptStr, injected: false, waymarkHintInjected: false };
+    return {
+      effectivePrompt: promptStr,
+      injected: false,
+      waymarkHintInjected: false,
+      slashCommand: slashInfo ? slashInfo.command : null,
+    };
   }
-  const effectivePrompt = [...blocks, "", promptStr].join("\n");
-  return { effectivePrompt, injected, waymarkHintInjected };
-}
-
-function extractGroupModels(description) {
-  const raw = String(description || "").trim();
-  if (!raw) return [];
-  const stripped = raw.replace(/^Models within this group:\s*/i, "");
-  return stripped
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
-function inferUsageWindow(name, id) {
-  const hay = `${id || ""} ${name || ""}`;
-  if (/5\s*h|five\s*hour/i.test(hay)) return "5h";
-  if (/week/i.test(hay)) return "weekly";
-  return "";
-}
-
-function parseAgyUsageOutput(rawStdout) {
-  const text = String(rawStdout || "").trim();
-  if (!text) {
-    throw new Error("Empty output from agy /usage");
-  }
-  let parsed = null;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    const lines = text.split(/\r?\n/).reverse();
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) continue;
-      try {
-        parsed = JSON.parse(trimmed);
-        break;
-      } catch {}
-    }
-  }
-  if (!parsed || typeof parsed !== "object") {
-    throw new Error("Invalid JSON output from agy /usage");
-  }
-  if (parsed.status && parsed.status !== "SUCCESS") {
-    throw new Error(parsed.error || `agy /usage returned ${parsed.status}`);
-  }
-
-  const cmdData = parsed.command && parsed.command.data && typeof parsed.command.data === "object"
-    ? parsed.command.data
-    : null;
-  const description = cmdData && typeof cmdData.description === "string" ? cmdData.description : "";
-  const rawText = typeof parsed.response === "string" ? parsed.response : "";
-  let groups = [];
-
-  if (cmdData && Array.isArray(cmdData.groups)) {
-    groups = cmdData.groups.map((g) => {
-      const gName = String((g && g.name) || "Quota Group").trim();
-      const gDesc = String((g && g.description) || "").trim();
-      const rawBuckets = Array.isArray(g && g.buckets) ? g.buckets : [];
-      const buckets = rawBuckets.map((b) => {
-        const bId = String((b && b.id) || "").trim();
-        const bName = String((b && b.name) || "Remaining").trim();
-        const rawFrac = Number(b && b.remaining_fraction);
-        const remainingFraction = Number.isFinite(rawFrac)
-          ? Math.max(0, Math.min(1, rawFrac))
-          : 0;
-        const remainingPct = Math.round(remainingFraction * 100);
-        const usedPct = Math.max(0, 100 - remainingPct);
-        const win = String((b && b.window) || "").trim() || inferUsageWindow(bName, bId);
-        return {
-          id: bId || `${gName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${win || "quota"}`,
-          name: bName,
-          window: win,
-          description: String((b && b.description) || "").trim(),
-          remainingFraction,
-          remainingPct,
-          usedPct,
-          resetTime: b && b.reset_time ? String(b.reset_time) : null,
-        };
-      });
-      return {
-        name: gName,
-        description: gDesc,
-        models: extractGroupModels(gDesc),
-        buckets,
-      };
-    });
-  } else if (rawText) {
-    const groupMap = new Map();
-    for (const rawLine of rawText.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      const parts = line.split("\t");
-      if (parts.length < 3) continue;
-      const gName = parts[0].trim();
-      const bName = parts[1].trim();
-      const pctMatch = parts[2].trim().match(/(\d+(?:\.\d+)?)\s*%/);
-      const pct = pctMatch ? Math.max(0, Math.min(100, Math.round(Number(pctMatch[1])))) : 0;
-      const resetTime = parts[3] ? parts[3].trim() || null : null;
-      const win = inferUsageWindow(bName, "");
-      if (!groupMap.has(gName)) {
-        groupMap.set(gName, { name: gName, description: "", models: [], buckets: [] });
-      }
-      groupMap.get(gName).buckets.push({
-        id: `${gName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${win || groupMap.get(gName).buckets.length}`,
-        name: bName,
-        window: win,
-        description: "",
-        remainingFraction: pct / 100,
-        remainingPct: pct,
-        usedPct: Math.max(0, 100 - pct),
-        resetTime,
-      });
-    }
-    groups = Array.from(groupMap.values());
-  }
-
-  let bucketsCount = 0;
-  let lowestBucket = null;
-  for (const g of groups) {
-    for (const b of g.buckets) {
-      bucketsCount += 1;
-      if (!lowestBucket || b.remainingPct < lowestBucket.remainingPct) {
-        lowestBucket = {
-          groupName: g.name,
-          bucketId: b.id,
-          bucketName: b.name,
-          window: b.window,
-          remainingPct: b.remainingPct,
-          resetTime: b.resetTime,
-        };
-      }
-    }
-  }
-
+  const effectivePrompt = slashInfo
+    ? [promptStr, "", ...blocks].join("\n")
+    : [...blocks, "", promptStr].join("\n");
   return {
-    description,
-    groups,
-    summary: {
-      groupsCount: groups.length,
-      bucketsCount,
-      lowestRemainingPct: lowestBucket ? lowestBucket.remainingPct : null,
-      lowestBucket,
-    },
-    rawText,
+    effectivePrompt,
+    injected,
+    waymarkHintInjected,
+    slashCommand: slashInfo ? slashInfo.command : null,
   };
 }
 
-function normalizePushConfig(raw = {}) {
+function readCloudflareDomainFromDir(clusterDir) {
+  if (!clusterDir) return "";
+  try {
+    const cfPath = path.join(clusterDir, "cloudflare.env");
+    if (!fs.existsSync(cfPath)) return "";
+    const raw = fs.readFileSync(cfPath, "utf8");
+    for (const line of raw.split(/\r?\n/)) {
+      const m = line.trim().match(/^CLOUDFLARE_DOMAIN\s*=\s*(.+)$/);
+      if (m) return m[1].replace(/^['"]|['"]$/g, "").trim();
+    }
+  } catch {}
+  return "";
+}
+
+function resolveDefaultPushClickBaseUrl(clusterDir) {
+  if (!clusterDir) return DEFAULT_PUSH_CLICK_BASE_URL;
+  const remoteCfg = readJsonSafe(path.join(clusterDir, "remote-config.json"), null);
+  if (remoteCfg && typeof remoteCfg === "object") {
+    const rawUrl = String(remoteCfg.url || "").trim().replace(/\/+$/, "");
+    if (/^https?:\/\//i.test(rawUrl)) {
+      return rawUrl;
+    }
+    const handle = String(remoteCfg.handle || "").trim();
+    if (handle) {
+      const domain = String(remoteCfg.domain || readCloudflareDomainFromDir(clusterDir) || "pocket-cloud.dev").trim();
+      if (domain) {
+        return `https://${handle}.${domain}`;
+      }
+    }
+  }
+  return DEFAULT_PUSH_CLICK_BASE_URL;
+}
+
+function isValidNtfyViewUrl(url) {
+  return /^(?:https?|pocketcloud):\/\//i.test(String(url || "").trim());
+}
+
+function buildPocketCloudAppDeepLink({ clickBaseUrl = "", tab = "agy", url = "", sessionId = "", path = "" } = {}) {
+  const params = new URLSearchParams();
+  const cleanTab = String(tab || "agy").trim().toLowerCase();
+  if (cleanTab) params.set("tab", cleanTab);
+  const cleanBase = String(clickBaseUrl || "").trim().replace(/\/+$/, "");
+  if (cleanBase && /^https?:\/\//i.test(cleanBase)) {
+    params.set("base", cleanBase);
+  }
+  const cleanSession = String(sessionId || "").trim();
+  if (cleanSession) params.set("session", cleanSession);
+  const cleanPath = String(path || "").trim();
+  if (cleanPath) params.set("path", cleanPath);
+  const cleanUrl = String(url || "").trim();
+  if (cleanUrl && /^https?:\/\//i.test(cleanUrl)) {
+    params.set("url", cleanUrl);
+  }
+  return `pocketcloud://open?${params.toString()}`;
+}
+
+function wrapUrlForPocketCloudApp(rawUrl, { clickBaseUrl = "", tab = "", sessionId = "" } = {}) {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) return "";
+  if (/^pocketcloud:\/\//i.test(trimmed)) return trimmed;
+  if (!/^https?:\/\//i.test(trimmed)) return "";
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return trimmed;
+  }
+  const origin = parsed.origin || String(clickBaseUrl || "").trim().replace(/\/+$/, "");
+  const pathname = parsed.pathname || "/";
+  const hash = parsed.hash || "";
+  let inferredTab = String(tab || "").trim().toLowerCase();
+  if (!inferredTab) {
+    if (pathname.startsWith("/pocket-call")) inferredTab = "call";
+    else if (hash.startsWith("#agy")) inferredTab = "agy";
+    else inferredTab = "apps";
+  }
+  let resolvedSession = String(sessionId || "").trim();
+  if (!resolvedSession && hash.includes("?")) {
+    try {
+      const hashParams = new URLSearchParams(hash.slice(hash.indexOf("?") + 1));
+      resolvedSession = String(hashParams.get("session") || "").trim();
+    } catch {}
+  }
+  return buildPocketCloudAppDeepLink({
+    clickBaseUrl: origin || clickBaseUrl,
+    tab: inferredTab,
+    url: trimmed,
+    sessionId: resolvedSession,
+  });
+}
+
+function normalizePushConfig(raw = {}, fallbackClickBaseUrl = DEFAULT_PUSH_CLICK_BASE_URL) {
   const src = raw && typeof raw === "object" ? raw : {};
   let serverUrl = String(src.serverUrl || DEFAULT_NTFY_SERVER_URL).trim().replace(/\/+$/, "");
   if (!/^https?:\/\//i.test(serverUrl)) {
@@ -479,13 +677,17 @@ function normalizePushConfig(raw = {}) {
     .slice(0, 64);
   const token = typeof src.token === "string" ? src.token.trim() : "";
   const mode = src.mode === "attention" ? "attention" : "all";
+  const cleanFallback = String(fallbackClickBaseUrl || DEFAULT_PUSH_CLICK_BASE_URL).trim().replace(/\/+$/, "");
+  const fallbackClick = /^https?:\/\//i.test(cleanFallback) ? cleanFallback : DEFAULT_PUSH_CLICK_BASE_URL;
   let clickBaseUrl =
     src.clickBaseUrl === ""
       ? ""
-      : String(src.clickBaseUrl || DEFAULT_PUSH_CLICK_BASE_URL).trim().replace(/\/+$/, "");
+      : String(src.clickBaseUrl || fallbackClick).trim().replace(/\/+$/, "");
   if (clickBaseUrl && !/^https?:\/\//i.test(clickBaseUrl)) {
-    clickBaseUrl = DEFAULT_PUSH_CLICK_BASE_URL;
+    clickBaseUrl = fallbackClick;
   }
+  const openUrlOnTap = src.openUrlOnTap === true;
+  const openTarget = src.openTarget === "browser" ? "browser" : "ios_app";
   return {
     enabled: Boolean(src.enabled),
     provider: "ntfy",
@@ -494,7 +696,52 @@ function normalizePushConfig(raw = {}) {
     token,
     mode,
     clickBaseUrl,
+    openUrlOnTap,
+    openTarget,
   };
+}
+
+function sanitizeNtfyActions(actions) {
+  if (!Array.isArray(actions)) return [];
+  const FORBIDDEN_HEADERS = new Set(["authorization", "x-cluster-token", "cookie"]);
+  const out = [];
+  for (const item of actions) {
+    if (out.length >= 3) break;
+    if (!item || typeof item !== "object") continue;
+    const actionType = String(item.action || "").trim().toLowerCase();
+    const label = truncateSnippet(item.label || "", 48);
+    const url = String(item.url || "").trim();
+    if (!label) continue;
+    if (actionType === "view") {
+      if (!isValidNtfyViewUrl(url)) continue;
+      const entry = { action: "view", label, url };
+      if (item.clear === true) entry.clear = true;
+      out.push(entry);
+      continue;
+    }
+    if (actionType === "http") {
+      if (!/^https?:\/\//i.test(url)) continue;
+      const rawMethod = String(item.method || "POST").trim().toUpperCase();
+      const method = ["GET", "POST", "PUT"].includes(rawMethod) ? rawMethod : "POST";
+      const entry = { action: "http", label, url, method };
+      if (item.headers && typeof item.headers === "object" && !Array.isArray(item.headers)) {
+        const cleanHeaders = {};
+        for (const [k, v] of Object.entries(item.headers)) {
+          const cleanKey = String(k || "").trim();
+          if (!cleanKey || FORBIDDEN_HEADERS.has(cleanKey.toLowerCase())) continue;
+          if (v === undefined || v === null) continue;
+          cleanHeaders[cleanKey] = String(v).slice(0, 512);
+        }
+        if (Object.keys(cleanHeaders).length) entry.headers = cleanHeaders;
+      }
+      if (typeof item.body === "string" && item.body.length) {
+        entry.body = item.body.slice(0, 1024);
+      }
+      if (item.clear === true) entry.clear = true;
+      out.push(entry);
+    }
+  }
+  return out;
 }
 
 async function sendNtfyNotification({
@@ -506,6 +753,7 @@ async function sendNtfyNotification({
   priority = 3,
   tags = ["robot"],
   clickUrl = "",
+  actions = null,
   fetchImpl = global.fetch,
   timeoutMs = 5000,
 } = {}) {
@@ -531,8 +779,12 @@ async function sendNtfyNotification({
     priority: Number(priority) || 3,
     tags: Array.isArray(tags) ? tags.map((t) => String(t)).filter(Boolean) : [],
   };
-  if (clickUrl && /^https?:\/\//i.test(String(clickUrl))) {
+  if (clickUrl && isValidNtfyViewUrl(String(clickUrl))) {
     body.click = String(clickUrl);
+  }
+  const cleanActions = sanitizeNtfyActions(actions);
+  if (cleanActions.length) {
+    body.actions = cleanActions;
   }
 
   const headers = { "Content-Type": "application/json" };
@@ -565,12 +817,16 @@ async function sendNtfyNotification({
   }
 }
 
-function shouldSendPushForAttention(pushCfg, attentionKind) {
-  if (!pushCfg || !pushCfg.enabled || !pushCfg.topic) return false;
-  if (pushCfg.mode === "attention") {
+function matchesPushAttentionMode(mode, attentionKind) {
+  if (mode === "attention") {
     return ["error", "permission", "question", "plan"].includes(attentionKind);
   }
   return ["error", "permission", "question", "plan", "completed"].includes(attentionKind);
+}
+
+function shouldSendPushForAttention(pushCfg, attentionKind) {
+  if (!pushCfg || !pushCfg.enabled || !pushCfg.topic) return false;
+  return matchesPushAttentionMode(pushCfg.mode, attentionKind);
 }
 
 function buildPushPayloadForSession(session, attention, pushCfg) {
@@ -587,47 +843,300 @@ function buildPushPayloadForSession(session, attention, pushCfg) {
   const wsPrefix = session && session.workspaceName ? `[${session.workspaceName}] ` : "";
   const snippet = (attention && attention.attentionSnippet) || "Turn finished.";
   const clickBase = pushCfg && pushCfg.clickBaseUrl ? String(pushCfg.clickBaseUrl).replace(/\/+$/, "") : "";
+  const sessionId = (session && session.id) || "";
+  const sessionSuffix = sessionId ? `?session=${encodeURIComponent(sessionId)}` : "";
+  const browserUrl = clickBase ? `${clickBase}/#agy${sessionSuffix}` : "";
+  const openTarget = pushCfg && pushCfg.openTarget === "browser" ? "browser" : "ios_app";
+  const ntfyTargetUrl =
+    openTarget === "browser"
+      ? browserUrl
+      : buildPocketCloudAppDeepLink({ clickBaseUrl: clickBase, tab: "agy", sessionId });
+  const actionLabel = openTarget === "browser" ? "Open AGY" : "Open in Pocket Cloud";
+  const openUrlOnTap = Boolean(pushCfg && pushCfg.openUrlOnTap === true);
   return {
     priority: isUrgent ? 4 : 3,
     tags,
     title: `AGY ${label}: ${sessTitle}`,
     message: `${wsPrefix}${snippet}`,
-    clickUrl: clickBase ? `${clickBase}/#agy` : "",
+    clickUrl: openUrlOnTap ? ntfyTargetUrl : "",
+    actions: !openUrlOnTap && ntfyTargetUrl ? [{ action: "view", label: actionLabel, url: ntfyTargetUrl, clear: true }] : null,
+    targetUrl: `/#agy${sessionSuffix}`,
+    sessionId,
   };
 }
 
-function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterContext = null, log = console.log, fetchImpl = null } = {}) {
+function isRecoverableRunError(errorText) {
+  const text = String(errorText || "").trim();
+  if (!text) return true;
+  return !/Action required higher permission|Unauthorized|Forbidden|\b401\b|\b403\b|quota|rate limit|not found|invalid argument|unknown flag|cancelled/i.test(
+    text
+  );
+}
+
+const DEFAULT_ECONOMY_CONFIG = Object.freeze({
+  mode: "auto", // "auto" | "on" | "off"
+  geminiLowPct: 20,
+  geminiCriticalPct: 10,
+  claudeMinPct: 25,
+  crossPoolFallback: true,
+});
+
+function normalizeEconomyConfig(raw = {}) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const rawMode = String(src.mode || DEFAULT_ECONOMY_CONFIG.mode).trim().toLowerCase();
+  const mode = ["auto", "on", "off"].includes(rawMode) ? rawMode : DEFAULT_ECONOMY_CONFIG.mode;
+  const clampPct = (v, fb) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return fb;
+    return Math.max(0, Math.min(100, Math.round(n)));
+  };
+  return {
+    mode,
+    geminiLowPct: clampPct(src.geminiLowPct, DEFAULT_ECONOMY_CONFIG.geminiLowPct),
+    geminiCriticalPct: clampPct(src.geminiCriticalPct, DEFAULT_ECONOMY_CONFIG.geminiCriticalPct),
+    claudeMinPct: clampPct(src.claudeMinPct, DEFAULT_ECONOMY_CONFIG.claudeMinPct),
+    crossPoolFallback: src.crossPoolFallback !== undefined ? Boolean(src.crossPoolFallback) : DEFAULT_ECONOMY_CONFIG.crossPoolFallback,
+  };
+}
+
+function createAgyCore({
+  clusterDir,
+  homeDir,
+  nodeId,
+  getClusterContext = null,
+  log = console.log,
+  fetchImpl = null,
+  appDataDir = null,
+  stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS,
+  toolStallTimeoutMs = DEFAULT_TOOL_STALL_TIMEOUT_MS,
+  stallCheckIntervalMs = DEFAULT_STALL_CHECK_INTERVAL_MS,
+  resultExitGraceMs = DEFAULT_RESULT_EXIT_GRACE_MS,
+  autoRecoverDelayMs = DEFAULT_AUTO_RECOVER_DELAY_MS,
+  listProcessesImpl = null,
+  killPidImpl = null,
+  enableOrphanReap = true,
+  harness = null,
+  harnessRegistry = null,
+} = {}) {
   const resolvedHome = homeDir || os.homedir() || "/tmp";
   const resolvedClusterDir = clusterDir || path.join(resolvedHome, ".cluster");
   const sessionsFile = path.join(resolvedClusterDir, "agy-sessions.json");
   const queueFile = path.join(resolvedClusterDir, "agy-queue.json");
   const usageFile = path.join(resolvedClusterDir, "agy-usage.json");
   const prefsFile = path.join(resolvedClusterDir, "agy-prefs.json");
+  const activeRunsFile = path.join(resolvedClusterDir, "agy-active-runs.json");
+  const registry = harnessRegistry || defaultHarnessRegistry;
+  const webPush = createWebPushManager({
+    clusterDir: resolvedClusterDir,
+    fetchImpl: fetchImpl || global.fetch,
+    log,
+  });
 
-  let cachedBinary = null;
-  let cachedVersion = null;
-  let versionChecked = false;
-  let cachedModels = null;
-  let lastModelsMs = 0;
+  const cachedVersionByDriver = new Map();
+  const cachedModelsByDriver = new Map();
+  let cachedWorkspaces = null;
+  let lastWorkspacesMs = 0;
   let cachedUsage = loadUsageCache();
   let usageInvalidated = false;
   let usageInFlight = null;
+  const usageBreakdownTracker = createUsageBreakdownTracker({
+    homeDir: resolvedHome,
+    clusterDir: resolvedClusterDir,
+  });
 
   let pendingAutoResumeIds = [];
   let autoResumeTimer = null;
+  let isShuttingDown = false;
+  const runs = new Map();
+  const recoverTimers = new Map();
+  const runEventListeners = new Set();
+  const harnessChangeListeners = new Set();
+  const recentCustomPushes = new Map();
+  let queuePumpActive = false;
+
   let sessions = loadSessions();
   let queue = loadQueue();
   let prefs = loadPrefs();
-  const runs = new Map();
-  let queuePumpActive = false;
+
+  function onRunEvent(fn) {
+    if (typeof fn !== "function") return () => {};
+    runEventListeners.add(fn);
+    return () => {
+      runEventListeners.delete(fn);
+    };
+  }
+
+  function onHarnessChange(fn) {
+    if (typeof fn !== "function") return () => {};
+    harnessChangeListeners.add(fn);
+    return () => {
+      harnessChangeListeners.delete(fn);
+    };
+  }
 
   function loadPrefs() {
     const raw = readJsonSafe(prefsFile, {});
     return {
       defaultWorkSessionId: raw && typeof raw.defaultWorkSessionId === "string" ? raw.defaultWorkSessionId : null,
-      push: normalizePushConfig(raw && raw.push),
+      harness: raw && typeof raw.harness === "string" && raw.harness.trim() ? raw.harness.trim().toLowerCase() : null,
+      push: normalizePushConfig(raw && raw.push, resolveDefaultPushClickBaseUrl(resolvedClusterDir)),
+      economy: normalizeEconomyConfig(raw && raw.economy),
       updatedAt: raw && raw.updatedAt ? raw.updatedAt : null,
     };
+  }
+
+  function getActiveHarnessId() {
+    return prefs.harness || harness || process.env.POCKET_CLOUD_HARNESS || "agy";
+  }
+
+  function getActiveDriver() {
+    return registry.resolveDriver(getActiveHarnessId(), { homeDir: resolvedHome });
+  }
+
+  function getDriverForSession(session = null, requestedHarness = null) {
+    if (requestedHarness && String(requestedHarness).trim()) {
+      return registry.resolveDriver(String(requestedHarness).trim(), { homeDir: resolvedHome });
+    }
+    if (session && session.conversationId && session.harness) {
+      return registry.resolveDriver(session.harness, { homeDir: resolvedHome });
+    }
+    if (session && session.conversationId && !session.harness) {
+      return registry.resolveDriver("agy", { homeDir: resolvedHome });
+    }
+    return getActiveDriver();
+  }
+
+  function getEconomyConfig() {
+    return normalizeEconomyConfig(prefs.economy);
+  }
+
+  function updateEconomyConfig(patch = {}) {
+    const prev = getEconomyConfig();
+    const input = patch && typeof patch === "object" ? patch : {};
+    prefs.economy = normalizeEconomyConfig({ ...prev, ...input });
+    savePrefs();
+    return getEconomyStatus();
+  }
+
+  function extractPoolQuotaPcts(usageObj) {
+    const groups = usageObj && Array.isArray(usageObj.groups) ? usageObj.groups : [];
+    let geminiWeeklyPct = null;
+    let gemini5hPct = null;
+    let claudeWeeklyPct = null;
+    let claude5hPct = null;
+
+    for (const g of groups) {
+      const name = String((g && g.name) || "");
+      const modelsJoined = Array.isArray(g && g.models) ? g.models.join(" ") : "";
+      const hay = `${name} ${modelsJoined}`;
+      const isGemini = /gemini/i.test(hay);
+      const isClaude = /claude|opus|sonnet/i.test(hay);
+      for (const b of (g && Array.isArray(g.buckets) ? g.buckets : [])) {
+        const pct = Number(b && b.remainingPct);
+        if (!Number.isFinite(pct)) continue;
+        const win = String((b && b.window) || "").toLowerCase();
+        const bid = String((b && b.id) || "").toLowerCase();
+        const isWeekly = win === "weekly" || bid.includes("weekly");
+        const is5h = win === "5h" || bid.includes("5h");
+        if (isGemini && isWeekly) geminiWeeklyPct = pct;
+        else if (isGemini && is5h) gemini5hPct = pct;
+        else if (isClaude && isWeekly) claudeWeeklyPct = pct;
+        else if (isClaude && is5h) claude5hPct = pct;
+      }
+    }
+    return { geminiWeeklyPct, gemini5hPct, claudeWeeklyPct, claude5hPct };
+  }
+
+  function getEconomyStatus() {
+    const cfg = getEconomyConfig();
+    const { geminiWeeklyPct, gemini5hPct, claudeWeeklyPct, claude5hPct } = extractPoolQuotaPcts(cachedUsage);
+    const active = Boolean(
+      cfg.mode === "on" ||
+        (cfg.mode === "auto" && geminiWeeklyPct !== null && geminiWeeklyPct <= cfg.geminiLowPct)
+    );
+    const critical = Boolean(geminiWeeklyPct !== null && geminiWeeklyPct <= cfg.geminiCriticalPct);
+    const claudeHealthy = Boolean(
+      cfg.crossPoolFallback && claudeWeeklyPct !== null && claudeWeeklyPct >= cfg.claudeMinPct
+    );
+    const defModel = getAgyDefaultModel();
+
+    const tiers = getModelTiers();
+    let recommendedChatModel = defModel;
+    let recommendedFastModel = tiers.economyFast;
+    let reason = "normal_quota";
+
+    if (active) {
+      if (claudeHealthy) {
+        recommendedChatModel = tiers.economyClaudeChat;
+        recommendedFastModel = tiers.economyClaudeFast;
+        reason = cfg.mode === "on" ? "manual_economy_cross_pool" : "gemini_low_cross_pool_claude";
+      } else {
+        recommendedChatModel = tiers.economyChat;
+        recommendedFastModel = tiers.economyFast;
+        reason = cfg.mode === "on" ? "manual_economy_downshift" : "gemini_low_downshift";
+      }
+    }
+
+    return {
+      mode: cfg.mode,
+      active,
+      critical,
+      claudeHealthy,
+      geminiLowPct: cfg.geminiLowPct,
+      geminiCriticalPct: cfg.geminiCriticalPct,
+      claudeMinPct: cfg.claudeMinPct,
+      crossPoolFallback: cfg.crossPoolFallback,
+      geminiWeeklyPct,
+      gemini5hPct,
+      claudeWeeklyPct,
+      claude5hPct,
+      recommendedChatModel,
+      recommendedFastModel,
+      reason,
+      usageFetchedAt: cachedUsage ? cachedUsage.fetchedAt : null,
+    };
+  }
+
+  function resolveModelForQuota({ requestedModel, taskTier = "chat", forceModel = false, driver = getActiveDriver() } = {}) {
+    const defModel = getAgyDefaultModel(driver);
+    const rawModel = String(requestedModel || defModel).trim() || defModel;
+    if (forceModel || !driver || driver.id !== "agy") {
+      return { model: rawModel, downshifted: false, originalModel: rawModel, reason: "passthrough" };
+    }
+    const economy = getEconomyStatus();
+    if (!economy.active) {
+      return { model: rawModel, downshifted: false, originalModel: rawModel, reason: "economy_inactive" };
+    }
+
+    const isHeavyGemini = isHeavyGeminiModel(rawModel);
+    const isFastGemini = isFastGeminiModel(rawModel);
+    const tier = taskTier === "fast" || taskTier === "background" ? "fast" : "chat";
+
+    if (isHeavyGemini) {
+      const target = tier === "fast" ? economy.recommendedFastModel : economy.recommendedChatModel;
+      return {
+        model: target,
+        downshifted: target !== rawModel,
+        originalModel: rawModel,
+        reason: economy.reason,
+      };
+    }
+
+    if (isFastGemini && (economy.critical || economy.mode === "on") && economy.claudeHealthy) {
+      const target = economy.recommendedFastModel;
+      return {
+        model: target,
+        downshifted: target !== rawModel,
+        originalModel: rawModel,
+        reason: `${economy.reason}_preserve_gemini`,
+      };
+    }
+
+    return { model: rawModel, downshifted: false, originalModel: rawModel, reason: "no_rule_match" };
+  }
+
+  function getAgyDefaultModel(driver = getActiveDriver()) {
+    return (driver && driver.defaultModel) || DEFAULT_MODEL;
   }
 
   function savePrefs() {
@@ -640,7 +1149,9 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
   }
 
   function getPushConfig() {
-    const p = normalizePushConfig(prefs.push);
+    const defaultClickBaseUrl = resolveDefaultPushClickBaseUrl(resolvedClusterDir);
+    const p = normalizePushConfig(prefs.push, defaultClickBaseUrl);
+    const webStatus = webPush.getStatus();
     return {
       enabled: p.enabled,
       provider: p.provider,
@@ -649,12 +1160,20 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
       hasToken: Boolean(p.token),
       mode: p.mode,
       clickBaseUrl: p.clickBaseUrl,
+      defaultClickBaseUrl,
+      openUrlOnTap: Boolean(p.openUrlOnTap),
+      openTarget: p.openTarget,
       subscribeUrl: p.topic ? `${p.serverUrl}/${p.topic}` : "",
+      webPush: {
+        publicKey: webStatus.publicKey,
+        subscriptionCount: webStatus.subscriptionCount,
+      },
     };
   }
 
   function updatePushConfig(patch = {}) {
-    const prev = normalizePushConfig(prefs.push);
+    const defaultClickBaseUrl = resolveDefaultPushClickBaseUrl(resolvedClusterDir);
+    const prev = normalizePushConfig(prefs.push, defaultClickBaseUrl);
     const input = patch && typeof patch === "object" ? { ...patch } : {};
     if (input.clearToken === true) {
       input.token = "";
@@ -664,13 +1183,14 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
     if (input.generateTopic === true) {
       input.topic = `pocket-cloud-agy-${crypto.randomBytes(6).toString("hex")}`;
     }
-    prefs.push = normalizePushConfig({ ...prev, ...input });
+    prefs.push = normalizePushConfig({ ...prev, ...input }, defaultClickBaseUrl);
     savePrefs();
     return { ok: true, push: getPushConfig() };
   }
 
   async function sendTestPush(overrides = {}) {
-    const prev = normalizePushConfig(prefs.push);
+    const defaultClickBaseUrl = resolveDefaultPushClickBaseUrl(resolvedClusterDir);
+    const prev = normalizePushConfig(prefs.push, defaultClickBaseUrl);
     const ov = overrides && typeof overrides === "object" ? overrides : {};
     const merged = normalizePushConfig({
       ...prev,
@@ -678,28 +1198,215 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
       ...(typeof ov.topic === "string" && ov.topic.trim() ? { topic: ov.topic } : {}),
       ...(typeof ov.token === "string" && ov.token.trim() ? { token: ov.token } : {}),
       ...(typeof ov.clickBaseUrl === "string" ? { clickBaseUrl: ov.clickBaseUrl } : {}),
+      ...(ov.openUrlOnTap !== undefined ? { openUrlOnTap: Boolean(ov.openUrlOnTap) } : {}),
+      ...(ov.openTarget === "browser" || ov.openTarget === "ios_app" ? { openTarget: ov.openTarget } : {}),
       enabled: true,
-    });
+    }, defaultClickBaseUrl);
+
+    const hasWebPushSubs = webPush.getStatus().subscriptionCount > 0;
+    const webPushPromise = hasWebPushSubs
+      ? webPush.sendToAll({
+          title: "Pocket Cloud AGY — Test Alert",
+          body: "Single-tab push notifications are connected!",
+          url: "/#agy",
+          tag: "agy-test",
+          app: "agy",
+          data: { url: "/#agy", app: "agy" },
+        })
+      : null;
+
     if (!merged.topic) {
+      if (webPushPromise) {
+        const webPushRes = await webPushPromise;
+        return { ok: webPushRes.sent > 0, webPush: webPushRes, ...(webPushRes.sent > 0 ? {} : { error: "Web Push failed and no ntfy topic configured" }) };
+      }
       return { ok: false, error: "No ntfy topic configured" };
     }
-    const clickUrl = merged.clickBaseUrl ? `${merged.clickBaseUrl}/#agy` : "";
-    return await sendNtfyNotification({
-      serverUrl: merged.serverUrl,
-      topic: merged.topic,
-      token: merged.token,
-      title: "Pocket Cloud AGY — Test Alert",
-      message: "iPhone push notifications are connected!",
-      priority: 3,
-      tags: ["white_check_mark", "iphone"],
-      clickUrl,
-      fetchImpl: fetchImpl || global.fetch,
-    });
+    const browserUrl = merged.clickBaseUrl ? `${merged.clickBaseUrl}/#agy` : "";
+    const targetUrl =
+      merged.openTarget === "browser"
+        ? browserUrl
+        : buildPocketCloudAppDeepLink({ clickBaseUrl: merged.clickBaseUrl, tab: "agy" });
+    const actionLabel = merged.openTarget === "browser" ? "Open AGY" : "Open in Pocket Cloud";
+    const clickUrl = merged.openUrlOnTap ? targetUrl : "";
+    const actions = !merged.openUrlOnTap && targetUrl ? [{ action: "view", label: actionLabel, url: targetUrl, clear: true }] : null;
+    const [ntfyRes, webPushRes] = await Promise.all([
+      sendNtfyNotification({
+        serverUrl: merged.serverUrl,
+        topic: merged.topic,
+        token: merged.token,
+        title: "Pocket Cloud AGY — Test Alert",
+        message: "iPhone push notifications are connected!",
+        priority: 3,
+        tags: ["white_check_mark", "iphone"],
+        clickUrl,
+        actions,
+        fetchImpl: fetchImpl || global.fetch,
+      }),
+      webPushPromise || Promise.resolve(null),
+    ]);
+    if (webPushRes && !ntfyRes.ok && webPushRes.sent > 0) {
+      return { ok: true, status: ntfyRes.status, webPush: webPushRes, ntfyError: ntfyRes.error };
+    }
+    return webPushRes ? { ...ntfyRes, webPush: webPushRes } : ntfyRes;
+  }
+
+  async function sendCustomPush({
+    title = "Pocket Cloud",
+    message = "",
+    priority = 3,
+    tags = [],
+    clickUrl = "",
+    targetUrl = "",
+    app = "pocket-call",
+    data = null,
+    actions = null,
+    topicOverride = "",
+    serverUrlOverride = "",
+    tokenOverride = "",
+    force = false,
+  } = {}) {
+    const defaultClickBaseUrl = resolveDefaultPushClickBaseUrl(resolvedClusterDir);
+    const merged = normalizePushConfig(prefs.push, defaultClickBaseUrl);
+    const hasWebPushSubs = webPush.getStatus().subscriptionCount > 0;
+    if (!merged.enabled && !force && !hasWebPushSubs) {
+      return {
+        ok: false,
+        skipped: true,
+        error: "Push notifications are disabled",
+        clickBaseUrl: merged.clickBaseUrl,
+        openUrlOnTap: merged.openUrlOnTap,
+      };
+    }
+    const topic = String(topicOverride || merged.topic || "").trim();
+    const serverUrl = String(serverUrlOverride || merged.serverUrl || "").trim();
+    const token = String(tokenOverride || merged.token || "").trim();
+    if (!topic && !hasWebPushSubs) {
+      return {
+        ok: false,
+        error: "No ntfy topic configured",
+        clickBaseUrl: merged.clickBaseUrl,
+        openUrlOnTap: merged.openUrlOnTap,
+      };
+    }
+    const cleanTitle = title || "Pocket Cloud";
+    const cleanMessage = message || "";
+    const dedupeKey = `${topic || "webpush"}|${cleanTitle}|${cleanMessage}`;
+    const nowMs = Date.now();
+    if (!force) {
+      const prevMs = recentCustomPushes.get(dedupeKey) || 0;
+      if (nowMs - prevMs < 30000) {
+        return {
+          ok: true,
+          deduplicated: true,
+          topic,
+          clickBaseUrl: merged.clickBaseUrl,
+          openUrlOnTap: merged.openUrlOnTap,
+        };
+      }
+    }
+    recentCustomPushes.set(dedupeKey, nowMs);
+    if (recentCustomPushes.size > 100) {
+      for (const [k, ts] of recentCustomPushes.entries()) {
+        if (nowMs - ts >= 30000) recentCustomPushes.delete(k);
+      }
+    }
+
+    const resolvedWebTarget = String(targetUrl || clickUrl || "/#agy");
+    const webPushPromise = hasWebPushSubs
+      ? webPush.sendToAll({
+          title: cleanTitle,
+          body: cleanMessage,
+          url: resolvedWebTarget,
+          tag: `${app || "pocket-cloud"}-${cleanTitle.slice(0, 24)}`,
+          app: app || "pocket-call",
+          urgency: Number(priority) >= 4 ? "high" : "normal",
+          data: { ...(data && typeof data === "object" ? data : {}), url: resolvedWebTarget, app: app || "pocket-call" },
+        })
+      : Promise.resolve(null);
+
+    if (!merged.enabled && !force) {
+      const webPushRes = await webPushPromise;
+      return {
+        ok: Boolean(webPushRes && webPushRes.sent > 0),
+        topic: "",
+        clickBaseUrl: merged.clickBaseUrl,
+        openUrlOnTap: merged.openUrlOnTap,
+        webPush: webPushRes,
+      };
+    }
+
+    let effectiveClickUrl = clickUrl;
+    let effectiveActions = actions;
+    if (merged.openTarget === "ios_app") {
+      let baseOrigin = "";
+      try {
+        if (merged.clickBaseUrl) baseOrigin = new URL(merged.clickBaseUrl).origin;
+      } catch {}
+      const matchesClusterBase = (raw) => {
+        if (!raw || !/^https?:\/\//i.test(String(raw))) return false;
+        if (!baseOrigin) return false;
+        try {
+          return new URL(String(raw)).origin === baseOrigin;
+        } catch {
+          return false;
+        }
+      };
+      const defaultTab = app === "pocket-call" ? "call" : "";
+      if (matchesClusterBase(effectiveClickUrl)) {
+        effectiveClickUrl = wrapUrlForPocketCloudApp(effectiveClickUrl, {
+          clickBaseUrl: merged.clickBaseUrl,
+          tab: defaultTab,
+        });
+      }
+      if (Array.isArray(effectiveActions)) {
+        effectiveActions = effectiveActions.map((act) => {
+          if (act && act.action === "view" && matchesClusterBase(act.url)) {
+            return {
+              ...act,
+              url: wrapUrlForPocketCloudApp(act.url, {
+                clickBaseUrl: merged.clickBaseUrl,
+                tab: defaultTab,
+              }),
+            };
+          }
+          return act;
+        });
+      }
+    }
+
+    const [res, webPushRes] = await Promise.all([
+      topic
+        ? sendNtfyNotification({
+            serverUrl,
+            topic,
+            token,
+            title: cleanTitle,
+            message: cleanMessage,
+            priority,
+            tags,
+            clickUrl: effectiveClickUrl,
+            actions: effectiveActions,
+            fetchImpl: fetchImpl || global.fetch,
+          })
+        : Promise.resolve({ ok: false, error: "No ntfy topic configured" }),
+      webPushPromise,
+    ]);
+    const combinedOk = Boolean((res && res.ok) || (webPushRes && webPushRes.sent > 0));
+    return {
+      ...res,
+      ok: combinedOk,
+      topic,
+      clickBaseUrl: merged.clickBaseUrl,
+      openUrlOnTap: merged.openUrlOnTap,
+      openTarget: merged.openTarget,
+      ...(webPushRes ? { webPush: webPushRes } : {}),
+    };
   }
 
   function getDefaultSessionId() {
     if (!prefs.defaultWorkSessionId) return null;
-    const found = sessions.find((s) => s && s.id === prefs.defaultWorkSessionId);
+    const found = sessions.find((s) => s && s.id === prefs.defaultWorkSessionId && !s.userHidden);
     return found ? found.id : null;
   }
 
@@ -719,6 +1426,11 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
     const found = sessions.find((s) => s && s.id === String(id).trim());
     if (!found) {
       return { ok: false, notFound: true };
+    }
+    if (found.userHidden) {
+      delete found.userHidden;
+      delete found.hiddenAt;
+      saveSessions();
     }
     prefs.defaultWorkSessionId = found.id;
     savePrefs();
@@ -918,6 +1630,16 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
 
   function invalidateUsageCache() {
     usageInvalidated = true;
+    usageBreakdownTracker.invalidate();
+  }
+
+  function getUsageBreakdown(force = false) {
+    try {
+      return usageBreakdownTracker.getBreakdown({ force, sessions, queue });
+    } catch (err) {
+      log(`[agy-core] failed computing usage breakdown: ${err && err.message ? err.message : err}`);
+      return null;
+    }
   }
 
   function loadSessions() {
@@ -927,20 +1649,61 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     for (const s of raw) {
-      if (!s || !Array.isArray(s.messages)) continue;
+      if (!s) continue;
+      if (s.workspace && isDeployedAppsDir(path.resolve(s.workspace))) {
+        try {
+          const normalized = resolveWorkspace(s.workspace);
+          if (normalized && normalized !== s.workspace) {
+            s.workspace = normalized;
+            s.workspaceName = path.basename(normalized);
+            dirty = true;
+          }
+        } catch {}
+      } else if (s.workspaceName === "pocket-call") {
+        try {
+          const normalized = resolveWorkspace("pocket-call");
+          if (normalized && normalized !== s.workspace) {
+            s.workspace = normalized;
+            s.workspaceName = path.basename(normalized);
+            dirty = true;
+          }
+        } catch {}
+      }
+      if (!Array.isArray(s.messages)) continue;
       let sessionTouched = false;
       let latestInterruptedMs = NaN;
       for (const m of s.messages) {
         if (m && m.role === "assistant" && m.status === "streaming") {
-          const mMs = Date.parse(m.createdAt || s.updatedAt || "");
-          if (Number.isFinite(mMs)) {
-            latestInterruptedMs = Number.isFinite(latestInterruptedMs) ? Math.max(latestInterruptedMs, mMs) : mMs;
+          const sessDriver = registry.resolveDriver(s.harness || "agy", { homeDir: resolvedHome });
+          const recovered = s.conversationId && typeof sessDriver.recoverTranscript === "function"
+            ? sessDriver.recoverTranscript({
+                homeDir: resolvedHome,
+                appDataDir,
+                conversationId: s.conversationId,
+                sinceIso: m.createdAt || s.updatedAt || null,
+              })
+            : { recovered: false };
+          if (recovered.recovered) {
+            const doneAt = recovered.createdAt || nowIso;
+            m.text = recovered.text;
+            m.status = "done";
+            m.error = null;
+            m.finishedAt = doneAt;
+            m.recoveredFromTranscript = true;
+            s.lastCompletedAt = doneAt;
+            s.updatedAt = doneAt;
+            dirty = true;
+          } else {
+            const mMs = Date.parse(m.createdAt || s.updatedAt || "");
+            if (Number.isFinite(mMs)) {
+              latestInterruptedMs = Number.isFinite(latestInterruptedMs) ? Math.max(latestInterruptedMs, mMs) : mMs;
+            }
+            m.status = "error";
+            m.error = "Agent restarted while turn was running";
+            m.finishedAt = m.finishedAt || nowIso;
+            m.interruptedByRestart = true;
+            sessionTouched = true;
           }
-          m.status = "error";
-          m.error = "Agent restarted while turn was running";
-          m.finishedAt = m.finishedAt || nowIso;
-          m.interruptedByRestart = true;
-          sessionTouched = true;
         }
       }
       const lastAssistantWithModel = [...s.messages].reverse().find((m) => m && m.role === "assistant" && m.model);
@@ -977,12 +1740,25 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
 
   function saveSessions() {
     sessions.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
-    if (sessions.length > MAX_SESSIONS) {
-      const evicted = sessions.slice(MAX_SESSIONS);
-      sessions = sessions.slice(0, MAX_SESSIONS);
-      for (const s of evicted) {
-        if (s && s.id) cleanupUploadsForKey(s.id);
-      }
+    const activeInteractive = [];
+    const hiddenSessions = [];
+    const background = [];
+    for (const s of sessions) {
+      if (!s) continue;
+      if (s.userHidden) hiddenSessions.push(s);
+      else if (isBackgroundSession(s)) background.push(s);
+      else activeInteractive.push(s);
+    }
+    const keptInteractive = activeInteractive.slice(0, MAX_SESSIONS);
+    const keptHidden = hiddenSessions.slice(0, MAX_HIDDEN_SESSIONS);
+    const keptBackground = background.slice(0, MAX_BACKGROUND_SESSIONS);
+    const keptSet = new Set([...keptInteractive, ...keptHidden, ...keptBackground]);
+    const evicted = sessions.filter((s) => s && !keptSet.has(s));
+    sessions = [...keptInteractive, ...keptHidden, ...keptBackground].sort((a, b) =>
+      String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""))
+    );
+    for (const s of evicted) {
+      if (s && s.id) cleanupUploadsForKey(s.id);
     }
     try {
       writeJsonAtomic(sessionsFile, sessions, true);
@@ -1029,132 +1805,100 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
     }
   }
 
-  function buildChildEnv() {
-    const env = { ...process.env };
-    delete env.NODE_CHANNEL_FD;
-    delete env.ELECTRON_RUN_AS_NODE;
-    delete env.PORT;
-    env.HOME = resolvedHome;
-    env.POCKET_CLOUD_AGY = "1";
-    const defaultClusterRepo =
-      [
-        path.resolve(__dirname, ".."),
-        path.join(resolvedHome, "Documents", "Code", "pocket-cloud"),
-        path.join(resolvedHome, "Documents", "Code", "pocket-cloud-public"),
-      ].find((p) => fs.existsSync(path.join(p, "scripts", "clusterctl"))) ||
-      path.join(resolvedHome, "Documents", "Code", "pocket-cloud");
-    const clusterRepo = process.env.CLUSTER_REPO_ROOT
-      || (fs.existsSync(path.join(defaultClusterRepo, "scripts", "clusterctl")) ? defaultClusterRepo : "");
-    if (clusterRepo) {
-      env.POCKET_CLOUD_CLUSTER_REPO = clusterRepo;
-    }
-    if (process.platform === "win32") {
-      env.USERPROFILE = resolvedHome;
-      return env;
-    }
-    const localBin = path.join(resolvedHome, ".local", "bin");
-    const parts = String(env.PATH || "/usr/local/bin:/usr/bin:/bin")
-      .split(path.delimiter)
-      .filter(Boolean);
-    for (const p of ["/usr/local/bin", localBin]) {
-      if (!parts.includes(p)) parts.unshift(p);
-    }
-    env.PATH = parts.join(path.delimiter);
-    return env;
-  }
-
-  function resolveAgyBinary() {
-    if (cachedBinary && fs.existsSync(cachedBinary.bin)) return cachedBinary;
-    if (process.env.AGY_BIN && fs.existsSync(process.env.AGY_BIN)) {
-      cachedBinary = {
-        bin: process.env.AGY_BIN,
-        useShell: process.platform === "win32" && /\.(cmd|bat)$/i.test(process.env.AGY_BIN),
-      };
-      return cachedBinary;
-    }
-    const pathDirs = String(process.env.PATH || process.env.Path || "")
-      .split(path.delimiter)
-      .filter(Boolean);
-    if (process.platform === "win32") {
-      const winDirs = [
-        ...pathDirs,
-        path.win32.join(resolvedHome, ".local", "bin"),
-        process.env.LOCALAPPDATA ? path.win32.join(process.env.LOCALAPPDATA, "Programs", "antigravity") : "",
-        process.env.LOCALAPPDATA ? path.win32.join(process.env.LOCALAPPDATA, "antigravity", "bin") : "",
-      ].filter(Boolean);
-      for (const dir of winDirs) {
-        const exe = path.win32.join(dir, "agy.exe");
-        if (fs.existsSync(exe)) return (cachedBinary = { bin: exe, useShell: false });
-      }
-      for (const dir of winDirs) {
-        for (const ext of ["agy.cmd", "agy.bat"]) {
-          const cmd = path.win32.join(dir, ext);
-          if (fs.existsSync(cmd)) return (cachedBinary = { bin: cmd, useShell: true });
-        }
-      }
-      return null;
-    }
-
-    const isRemoteAgyShim = (filePath) => {
-      try {
-        const fd = fs.openSync(filePath, "r");
-        try {
-          const buf = Buffer.alloc(256);
-          const n = fs.readSync(fd, buf, 0, buf.length, 0);
-          return buf.slice(0, n).toString("utf8").includes("POCKET_CLOUD_AGY_REMOTE_SHIM");
-        } finally {
-          fs.closeSync(fd);
-        }
-      } catch {
-        return false;
-      }
-    };
-
-    const candidates = [
-      path.join(resolvedHome, ".local", "bin"),
-      "/usr/local/bin",
-      "/opt/homebrew/bin",
-      ...pathDirs,
-    ];
-    for (const dir of candidates) {
-      const full = path.join(dir, "agy");
-      try {
-        fs.accessSync(full, fs.constants.X_OK);
-        if (isRemoteAgyShim(full)) continue;
-        cachedBinary = { bin: full, useShell: false };
-        return cachedBinary;
-      } catch {}
-    }
-    return null;
-  }
-
-  function getAgyVersion() {
-    if (versionChecked) return cachedVersion;
-    versionChecked = true;
-    const resolved = resolveAgyBinary();
-    if (!resolved) return null;
-    try {
-      const { execFileSync } = require("child_process");
-      const out = execFileSync(resolved.bin, ["--version"], {
-        timeout: 2500,
-        encoding: "utf8",
-        env: buildChildEnv(),
-        stdio: ["ignore", "pipe", "ignore"],
+  function buildChildEnv(driver = getActiveDriver()) {
+    const target = driver || agyDriver;
+    if (typeof target.buildChildEnv === "function") {
+      return target.buildChildEnv({
+        homeDir: resolvedHome,
+        clusterRepoRoot: path.resolve(__dirname, ".."),
       });
-      const m = String(out || "").match(/(\d+\.\d+\.\d+(?:[-+][\w.]+)?)/);
-      cachedVersion = m ? m[1] : String(out || "").trim() || null;
-    } catch {
-      cachedVersion = null;
     }
-    return cachedVersion;
+    return agentHarness.buildHarnessChildEnv({
+      homeDir: resolvedHome,
+      harnessId: target.id,
+      clusterRepoRoot: path.resolve(__dirname, ".."),
+    });
   }
 
-  function isAvailable() {
-    return Boolean(resolveAgyBinary());
+  function resolveAgyBinary(driver = getActiveDriver()) {
+    const target = driver || agyDriver;
+    return target.resolveBinary({ homeDir: resolvedHome });
   }
 
-  let cachedWorkspaces = null;
-  let lastWorkspacesMs = 0;
+  function getAgyVersion(driver = getActiveDriver()) {
+    const target = driver || agyDriver;
+    const resolved = resolveAgyBinary(target);
+    if (!resolved) return null;
+    const cacheKey = `${target.id}::${resolved.bin}`;
+    if (cachedVersionByDriver.has(cacheKey)) {
+      return cachedVersionByDriver.get(cacheKey);
+    }
+    let version = null;
+    try {
+      version = typeof target.getVersion === "function"
+        ? target.getVersion({ homeDir: resolvedHome, resolved })
+        : agentHarness.probeBinaryVersion(resolved, { env: buildChildEnv(target) });
+    } catch {
+      version = null;
+    }
+    cachedVersionByDriver.set(cacheKey, version);
+    return version;
+  }
+
+  function isAvailable(driver = getActiveDriver()) {
+    return Boolean(resolveAgyBinary(driver));
+  }
+
+  function getHarnessSummary(driver = getActiveDriver()) {
+    const resolved = resolveAgyBinary(driver);
+    return {
+      id: driver.id,
+      label: driver.label,
+      installed: Boolean(resolved),
+      binary: resolved ? resolved.bin : null,
+      version: getAgyVersion(driver),
+      defaultModel: getAgyDefaultModel(driver),
+      capabilities: { ...(driver.capabilities || {}) },
+    };
+  }
+
+  function listHarnesses() {
+    const driver = getActiveDriver();
+    return {
+      ok: true,
+      hostNodeId: nodeId,
+      activeHarness: getActiveHarnessId(),
+      resolvedHarness: driver.id,
+      harnesses: registry.detectHarnesses({ homeDir: resolvedHome, activeId: driver.id }),
+    };
+  }
+
+  function setActiveHarness(id) {
+    const raw = id == null ? "" : String(id).trim().toLowerCase();
+    if (!raw || raw === "default") {
+      prefs.harness = null;
+    } else if (raw === "auto" || registry.get(raw)) {
+      prefs.harness = raw;
+    } else {
+      return { ok: false, error: `Unknown harness '${id}'` };
+    }
+    savePrefs();
+    cachedModelsByDriver.clear();
+    cachedUsage = null;
+    usageInvalidated = true;
+    const driver = getActiveDriver();
+    for (const fn of harnessChangeListeners) {
+      try { fn(driver.id, driver); } catch {}
+    }
+    return {
+      ok: true,
+      activeHarness: getActiveHarnessId(),
+      resolvedHarness: driver.id,
+      harness: getHarnessSummary(driver),
+      harnesses: registry.detectHarnesses({ homeDir: resolvedHome, activeId: driver.id }),
+      defaultModel: getAgyDefaultModel(driver),
+    };
+  }
 
   function listWorkspaces(force = false) {
     const now = Date.now();
@@ -1210,6 +1954,27 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
     return list;
   }
 
+  function findRepoWorkspaceForDeployedApp(appName) {
+    if (!appName) return null;
+    const workspaces = listWorkspaces();
+    const byAppSubdir = workspaces.find(
+      (w) => w.path && fs.existsSync(path.join(w.path, "apps", appName))
+    );
+    if (byAppSubdir) return byAppSubdir.path;
+    const clusterRepo = workspaces.find(
+      (w) =>
+        w.name === "android-server-cluster-setup" ||
+        w.name === "pocket-cloud" ||
+        (w.path && fs.existsSync(path.join(w.path, "scripts", "clusterctl")))
+    );
+    return clusterRepo ? clusterRepo.path : null;
+  }
+
+  function isDeployedAppsDir(absPath) {
+    const deployedRoot = path.resolve(resolvedHome, "apps");
+    return absPath === deployedRoot || absPath.startsWith(deployedRoot + path.sep);
+  }
+
   function resolveWorkspace(requested) {
     const workspaces = listWorkspaces();
     const fallback = workspaces[0].path;
@@ -1221,10 +1986,20 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
     const byName = workspaces.find((w) => w.name === trimmed || w.path === trimmed);
     if (byName) return byName.path;
 
+    const deployedCandidate = path.resolve(resolvedHome, "apps", trimmed);
+    if (!path.isAbsolute(trimmed) && fs.existsSync(deployedCandidate)) {
+      const mapped = findRepoWorkspaceForDeployedApp(trimmed);
+      if (mapped) return mapped;
+    }
+
     const homeRoot = path.resolve(resolvedHome);
     const abs = path.resolve(trimmed);
     if (abs !== homeRoot && !abs.startsWith(homeRoot + path.sep)) {
       throw new Error(`Workspace path must stay inside '${homeRoot}'`);
+    }
+    if (isDeployedAppsDir(abs)) {
+      const mapped = findRepoWorkspaceForDeployedApp(path.basename(abs));
+      if (mapped) return mapped;
     }
     if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
       throw new Error(`Workspace '${trimmed}' does not exist`);
@@ -1232,48 +2007,47 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
     return abs;
   }
 
-  function listModels(force = false) {
+  async function listModels(force = false, harnessId = null) {
+    const driver = harnessId ? registry.resolveDriver(harnessId, { homeDir: resolvedHome }) : getActiveDriver();
+    const defModel = getAgyDefaultModel(driver);
     const now = Date.now();
-    if (!force && cachedModels && now - lastModelsMs < 600000) {
-      return Promise.resolve({ ok: true, defaultModel: DEFAULT_MODEL, models: cachedModels });
+    const cached = cachedModelsByDriver.get(driver.id);
+    const cacheTtlMs = cached && cached.fallback ? 300000 : 600000;
+    if (!force && cached && now - cached.fetchedAtMs < cacheTtlMs) {
+      return {
+        ok: true,
+        harness: driver.id,
+        defaultModel: defModel,
+        models: cached.models,
+        ...(cached.fallback ? { fallback: true } : {}),
+      };
     }
-    const resolved = resolveAgyBinary();
-    if (!resolved) {
-      return Promise.resolve({ ok: true, defaultModel: DEFAULT_MODEL, models: DEFAULT_MODELS, fallback: true });
+    const resolved = resolveAgyBinary(driver);
+    if (!resolved || typeof driver.listModels !== "function") {
+      return {
+        ok: true,
+        harness: driver.id,
+        defaultModel: defModel,
+        models: driver.defaultModels || agyDriver.defaultModels,
+        fallback: true,
+      };
     }
-    return new Promise((resolve) => {
-      execFile(
-        resolved.bin,
-        ["models"],
-        { timeout: 8000, env: buildChildEnv(), shell: resolved.useShell, windowsHide: true },
-        (err, stdout) => {
-          if (!err && stdout) {
-            const parsed = [];
-            for (const rawLine of String(stdout).split(/\r?\n/)) {
-              const line = rawLine.trim();
-              if (!line || line.startsWith("Fetching ")) continue;
-              const tabIdx = line.search(/\t/);
-              if (tabIdx > 0) {
-                const id = line.slice(0, tabIdx).trim();
-                const label = line.slice(tabIdx).trim();
-                if (id) parsed.push({ id, label: label || id });
-              }
-            }
-            if (parsed.length) {
-              cachedModels = parsed;
-              lastModelsMs = Date.now();
-              return resolve({ ok: true, defaultModel: DEFAULT_MODEL, models: cachedModels });
-            }
-          }
-          resolve({
-            ok: true,
-            defaultModel: DEFAULT_MODEL,
-            models: cachedModels || DEFAULT_MODELS,
-            fallback: !cachedModels,
-          });
-        }
-      );
+    const res = await driver.listModels({ homeDir: resolvedHome, resolved });
+    const models = Array.isArray(res && res.models) && res.models.length
+      ? res.models
+      : (driver.defaultModels || agyDriver.defaultModels);
+    cachedModelsByDriver.set(driver.id, {
+      models,
+      fetchedAtMs: Date.now(),
+      fallback: Boolean(res && res.fallback),
     });
+    return {
+      ok: true,
+      harness: driver.id,
+      defaultModel: (res && res.defaultModel) || defModel,
+      models,
+      ...(res && res.fallback ? { fallback: true } : {}),
+    };
   }
 
   function getActiveRunForSession(sessionId) {
@@ -1302,10 +2076,15 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
       s.workspace || "",
       s.model || "",
       s.mode || "",
+      s.harness || "agy",
+      s.source || "",
       s.updatedAt || "",
+      s.threadId || "",
       s.lastSeenAt || "",
       s.lastCompletedAt || "",
       s.flagged ? "1" : "0",
+      s.userHidden ? "1" : "0",
+      s.hiddenAt || "",
       isDefault ? "1" : "0",
       msgs.length,
       last ? `${last.status || ""}:${last.text ? last.text.length : 0}:${last.tools ? last.tools.length : 0}:${last.error || ""}` : "",
@@ -1329,8 +2108,12 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
       workspaceName: s.workspaceName || path.basename(s.workspace || ""),
       model: s.model,
       mode: s.mode,
+      harness: s.harness || "agy",
       source: s.source || "pocket-cloud",
-      ideaId: s.ideaId || null,
+      isBackground: isBackgroundSession(s),
+      userHidden: Boolean(s.userHidden),
+      hiddenAt: s.hiddenAt || null,
+      threadId: s.threadId || null,
       messageCount: msgs.length,
       lastMessagePreview: rawPreview.length > 140 ? rawPreview.slice(0, 137) + "..." : rawPreview,
       createdAt: s.createdAt,
@@ -1342,8 +2125,28 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
     return value;
   }
 
-  function listSessions() {
-    return sessions.map(summarizeSession);
+  function listSessions({ includeHidden = false, query = "" } = {}) {
+    const q = String(query || "").trim();
+    const base = sessions.filter((s) => s && !s.ephemeral && (includeHidden || !s.userHidden));
+    if (!q) return base.map(summarizeSession);
+    const hits = [];
+    for (const s of base) {
+      const m = matchSessionQuery(s, q);
+      if (m) hits.push({ s, ...m });
+    }
+    hits.sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      return String(b.s.updatedAt || "").localeCompare(String(a.s.updatedAt || ""));
+    });
+    return hits.map(({ s, matchSource, matchSnippet }) => ({
+      ...summarizeSession(s),
+      matchSource,
+      ...(matchSnippet ? { matchSnippet } : {}),
+    }));
+  }
+
+  function getHiddenSessionsCount() {
+    return sessions.filter((s) => s && !s.ephemeral && s.userHidden).length;
   }
 
   function getSession(id) {
@@ -1390,39 +2193,219 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
     return { ok: true, count };
   }
 
-  function createSession({ title, workspace, model, mode = "auto", source = "pocket-cloud", ideaId = null } = {}) {
+  function createSession({ title, workspace, model, mode = "auto", harness: requestedHarness = null, source = "pocket-cloud", threadId = null, ephemeral = false, hidden = false, isBackground = false } = {}) {
     const wsPath = resolveWorkspace(workspace);
+    const driver = requestedHarness
+      ? registry.resolveDriver(requestedHarness, { homeDir: resolvedHome })
+      : getActiveDriver();
+    const defModel = getAgyDefaultModel(driver);
     const now = new Date().toISOString();
+    const bgFlag = Boolean(hidden || isBackground) || isBackgroundSessionSource(source);
     const session = {
       id: `agy-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
       title: String(title || "New AGY Chat").trim().slice(0, 120) || "New AGY Chat",
       conversationId: null,
+      harness: driver.id,
       workspace: wsPath,
       workspaceName: path.basename(wsPath),
-      model: String(model || DEFAULT_MODEL).trim() || DEFAULT_MODEL,
+      model: String(model || defModel).trim() || defModel,
       mode: ["auto", "plan", "safe"].includes(mode) ? mode : "auto",
       source: source || "pocket-cloud",
-      ideaId: ideaId || null,
+      ...(bgFlag ? { isBackground: true } : {}),
+      ...(hidden ? { hidden: true } : {}),
+      threadId: threadId ? String(threadId).trim() : null,
+      ephemeral: Boolean(ephemeral),
       createdAt: now,
       updatedAt: now,
       messages: [],
     };
     sessions.unshift(session);
-    saveSessions();
+    if (!session.ephemeral) saveSessions();
     return session;
   }
 
-  function deleteSession(id) {
-    const before = sessions.length;
-    sessions = sessions.filter((s) => s.id !== id);
-    if (sessions.length === before) return false;
+  function deleteSession(id, { hard = false } = {}) {
+    const session = sessions.find((s) => s && s.id === id) || null;
+    if (!session) return false;
+    if (recoverTimers.has(id)) {
+      clearTimeout(recoverTimers.get(id));
+      recoverTimers.delete(id);
+    }
+    if (hard === true || session.ephemeral === true) {
+      sessions = sessions.filter((s) => s && s.id !== id);
+      if (prefs.defaultWorkSessionId === id) {
+        prefs.defaultWorkSessionId = null;
+        savePrefs();
+      }
+      cleanupUploadsForKey(id);
+      saveSessions();
+      return true;
+    }
+    const nowIso = new Date().toISOString();
+    session.userHidden = true;
+    session.hiddenAt = nowIso;
+    session.flagged = false;
+    session.lastSeenAt = nowIso;
     if (prefs.defaultWorkSessionId === id) {
       prefs.defaultWorkSessionId = null;
       savePrefs();
     }
-    cleanupUploadsForKey(id);
     saveSessions();
     return true;
+  }
+
+  function restoreSession(id) {
+    const session = sessions.find((s) => s && s.id === id) || null;
+    if (!session) return { ok: false, notFound: true };
+    delete session.userHidden;
+    delete session.hiddenAt;
+    saveSessions();
+    return { ok: true, session: summarizeSession(session) };
+  }
+
+  function syncActiveRunsFile() {
+    const active = {};
+    for (const r of runs.values()) {
+      if (r && r.status === "running" && r.pid) {
+        active[r.runId] = {
+          runId: r.runId,
+          sessionId: r.sessionId,
+          conversationId: r.conversationId || null,
+          pid: r.pid,
+          pgid: r.pgid || r.pid,
+          startedAt: r.startedAt,
+        };
+      }
+    }
+    try {
+      writeJsonAtomic(activeRunsFile, active);
+    } catch {}
+  }
+
+  function listHeadlessAgyProcesses() {
+    if (typeof listProcessesImpl === "function") {
+      try {
+        const list = listProcessesImpl();
+        return Array.isArray(list) ? list : [];
+      } catch {
+        return [];
+      }
+    }
+    if (process.platform === "win32") return [];
+    try {
+      const out = execFileSync("ps", ["-eo", "pid=,pgid=,args="], { encoding: "utf8", timeout: 3000 });
+      const results = [];
+      for (const rawLine of String(out || "").split(/\r?\n/)) {
+        const m = rawLine.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
+        if (!m) continue;
+        results.push({
+          pid: Number(m[1]),
+          pgid: Number(m[2]),
+          args: m[3],
+        });
+      }
+      return results;
+    } catch {
+      return [];
+    }
+  }
+
+  function reapOrphanRuns({ conversationId = null } = {}) {
+    if (!enableOrphanReap || (process.platform === "win32" && typeof listProcessesImpl !== "function")) {
+      return { reaped: [] };
+    }
+    const livePids = new Set([process.pid]);
+    for (const r of runs.values()) {
+      if (r && r.status === "running" && r.pid) livePids.add(Number(r.pid));
+    }
+    const saved = readJsonSafe(activeRunsFile, {});
+    const savedPids = new Set();
+    if (saved && typeof saved === "object") {
+      for (const entry of Object.values(saved)) {
+        if (entry && Number.isFinite(Number(entry.pid))) {
+          savedPids.add(Number(entry.pid));
+        }
+      }
+    }
+
+    const targetConv = conversationId ? String(conversationId).trim() : "";
+    const procs = listHeadlessAgyProcesses();
+    const reaped = [];
+
+    for (const p of procs) {
+      if (!p || !Number.isFinite(Number(p.pid))) continue;
+      const pid = Number(p.pid);
+      const pgid = Number.isFinite(Number(p.pgid)) ? Number(p.pgid) : pid;
+      const args = String(p.args || "");
+      if (livePids.has(pid)) continue;
+      // Only touch headless worker runs across registered harnesses, never interactive terminal sessions
+      let isHeadlessWorker = false;
+      let matchesConv = false;
+      for (const drv of registry.listDrivers()) {
+        if (typeof drv.matchOrphanProcess !== "function") continue;
+        const m = drv.matchOrphanProcess(args, { conversationId: targetConv });
+        if (m && m.isHeadlessWorker) {
+          isHeadlessWorker = true;
+          if (m.matchesConversation) matchesConv = true;
+        }
+      }
+      if (!isHeadlessWorker) continue;
+
+      const matchesSaved = savedPids.has(pid);
+      if (!matchesSaved && !matchesConv) continue;
+
+      try {
+        if (typeof killPidImpl === "function") {
+          killPidImpl({ pid, pgid, signal: "SIGTERM", args });
+        } else {
+          try {
+            process.kill(-pgid, "SIGTERM");
+          } catch {
+            process.kill(pid, "SIGTERM");
+          }
+          const escTimer = setTimeout(() => {
+            try {
+              process.kill(-pgid, "SIGKILL");
+            } catch {
+              try {
+                process.kill(pid, "SIGKILL");
+              } catch {}
+            }
+          }, 500);
+          if (escTimer.unref) escTimer.unref();
+        }
+        reaped.push({ pid, pgid, matchesSaved, matchesConv });
+        log(`[agy-core] Reaped orphaned agy process pid=${pid} pgid=${pgid}${targetConv ? ` conv=${targetConv}` : ""}`);
+      } catch {}
+    }
+
+    const cleaned = {};
+    if (saved && typeof saved === "object") {
+      const aliveSet = new Set(procs.map((p) => Number(p.pid)));
+      const reapedSet = new Set(reaped.map((r) => r.pid));
+      for (const [k, v] of Object.entries(saved)) {
+        const entryPid = v && Number(v.pid);
+        if (entryPid && !reapedSet.has(entryPid) && (livePids.has(entryPid) || aliveSet.has(entryPid))) {
+          cleaned[k] = v;
+        }
+      }
+    }
+    for (const r of runs.values()) {
+      if (r && r.status === "running" && r.pid) {
+        cleaned[r.runId] = {
+          runId: r.runId,
+          sessionId: r.sessionId,
+          conversationId: r.conversationId || null,
+          pid: r.pid,
+          pgid: r.pgid || r.pid,
+          startedAt: r.startedAt,
+        };
+      }
+    }
+    try {
+      writeJsonAtomic(activeRunsFile, cleaned);
+    } catch {}
+    return { reaped };
   }
 
   function pruneOldRuns() {
@@ -1449,6 +2432,11 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
     for (const listener of run.listeners) {
       try {
         listener.write(eventObj);
+      } catch {}
+    }
+    for (const fn of runEventListeners) {
+      try {
+        fn(run, eventObj);
       } catch {}
     }
   }
@@ -1478,7 +2466,20 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
   }
 
   function killRunProcess(run) {
-    if (run && run.child) killChildTree(run.child);
+    if (!run) return;
+    clearRunTimers(run);
+    if (run.child) killChildTree(run.child);
+  }
+
+  function clearRunTimers(run) {
+    if (!run || !Array.isArray(run.timers)) return;
+    for (const t of run.timers) {
+      try {
+        clearTimeout(t);
+        clearInterval(t);
+      } catch {}
+    }
+    run.timers.length = 0;
   }
 
   function runOneShotPrompt({
@@ -1486,39 +2487,58 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
     workspace = null,
     model = null,
     mode = "safe",
+    harness: requestedHarness = null,
     disableSlashCommands = false,
+    forceModel = false,
     timeoutMs = 120000,
   } = {}) {
-    const resolved = resolveAgyBinary();
+    const driver = requestedHarness
+      ? registry.resolveDriver(requestedHarness, { homeDir: resolvedHome })
+      : getActiveDriver();
+    const defModel = getAgyDefaultModel(driver);
+    const resolved = resolveAgyBinary(driver);
     if (!resolved) {
       return Promise.resolve({
         ok: false,
         text: "",
         durationSec: 0,
-        model: model || DEFAULT_MODEL,
+        model: model || defModel,
+        harness: driver.id,
         usage: null,
-        error: `'agy' CLI binary not found on node '${nodeId}'`,
+        error: `'${driver.id}' CLI binary not found on node '${nodeId}'`,
       });
     }
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt) {
-      return Promise.resolve({ ok: false, text: "", durationSec: 0, model: model || DEFAULT_MODEL, usage: null, error: "Missing prompt" });
+      return Promise.resolve({ ok: false, text: "", durationSec: 0, model: model || defModel, harness: driver.id, usage: null, error: "Missing prompt" });
     }
 
-    const effectiveModel = String(model || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
+    const quotaRes = resolveModelForQuota({
+      requestedModel: model || defModel,
+      taskTier: "fast",
+      forceModel: Boolean(forceModel),
+      driver,
+    });
+    const effectiveModel = quotaRes.model;
+    if (quotaRes.downshifted) {
+      log(`[agy-core] Economy Mode routed one-shot ${quotaRes.originalModel} -> ${effectiveModel} (${quotaRes.reason})`);
+    }
     const effectiveMode = ["auto", "plan", "safe"].includes(mode) ? mode : "safe";
     const wsPath = workspace ? resolveWorkspace(workspace) : resolvedHome;
 
-    const args = ["--output-format", "stream-json", "--model", effectiveModel];
-    if (disableSlashCommands) {
-      args.push("--disable-slash-commands");
-    }
-    if (effectiveMode === "plan") {
-      args.push("--mode", "plan", "--dangerously-skip-permissions");
-    } else if (effectiveMode === "auto") {
-      args.push("--dangerously-skip-permissions");
-    }
-    args.push(`-p=${cleanPrompt}`);
+    const args = typeof driver.buildOneShotArgs === "function"
+      ? driver.buildOneShotArgs({
+          prompt: cleanPrompt,
+          model: effectiveModel,
+          mode: effectiveMode,
+          disableSlashCommands,
+        })
+      : driver.buildChatArgs({
+          prompt: cleanPrompt,
+          model: effectiveModel,
+          mode: effectiveMode,
+          disableSlashCommands,
+        });
 
     return new Promise((resolve) => {
       const startMs = Date.now();
@@ -1530,10 +2550,11 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
       let durationSec = null;
       let usage = null;
       let errText = null;
+      const parser = driver.createStreamParser();
 
       const child = spawn(resolved.bin, args, {
         cwd: wsPath,
-        env: buildChildEnv(),
+        env: buildChildEnv(driver),
         shell: resolved.useShell,
         detached: process.platform !== "win32",
         windowsHide: true,
@@ -1550,23 +2571,18 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
       if (timer && timer.unref) timer.unref();
 
       const parseLine = (rawLine) => {
-        const line = rawLine.trim();
-        if (!line) return;
-        let ev;
-        try {
-          ev = JSON.parse(line);
-        } catch {
-          return;
-        }
-        if (ev.event === "step_update" && ev.step_update && ev.step_update.text_delta) {
-          text += ev.step_update.text_delta;
-        } else if (ev.event === "result" && ev.result) {
-          const r = ev.result;
-          if (typeof r.response === "string" && r.response && (!text || r.response.length >= text.length)) {
-            text = r.response;
+        const events = parser.parseLine(rawLine);
+        for (const ev of events) {
+          if (ev.type === "delta" && ev.text) {
+            text += ev.text;
+          } else if (ev.type === "result") {
+            if (typeof ev.response === "string" && ev.response && (!text || ev.response.length >= text.length)) {
+              text = ev.response;
+            }
+            if (typeof ev.durationSec === "number") durationSec = ev.durationSec;
+            if (ev.usage) usage = ev.usage;
+            if ((ev.isError || ev.error) && !errText) errText = ev.error || `${driver.id} error`;
           }
-          if (typeof r.duration_seconds === "number") durationSec = Number(r.duration_seconds.toFixed(2));
-          if (r.usage) usage = r.usage;
         }
       };
 
@@ -1577,13 +2593,13 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
         if (lineBuf.trim()) parseLine(lineBuf);
         if (durationSec == null) durationSec = Number(((Date.now() - startMs) / 1000).toFixed(2));
         if (timedOut) {
-          return resolve({ ok: false, text, durationSec, model: effectiveModel, usage, error: `Timed out after ${Math.round(effectiveTimeoutMs / 1000)}s` });
+          return resolve({ ok: false, text, durationSec, model: effectiveModel, harness: driver.id, usage, error: `Timed out after ${Math.round(effectiveTimeoutMs / 1000)}s` });
         }
         if (code !== 0) {
-          return resolve({ ok: false, text, durationSec, model: effectiveModel, usage, error: stderrBuf.trim() || errText || `agy exited with code ${code}` });
+          return resolve({ ok: false, text, durationSec, model: effectiveModel, harness: driver.id, usage, error: stderrBuf.trim() || errText || `${driver.id} exited with code ${code}` });
         }
         invalidateUsageCache();
-        return resolve({ ok: Boolean(text.trim()), text: text.trim(), durationSec, model: effectiveModel, usage, error: text.trim() ? null : "Empty response from AGY" });
+        return resolve({ ok: Boolean(text.trim()), text: text.trim(), durationSec, model: effectiveModel, harness: driver.id, usage, error: text.trim() ? null : `Empty response from ${driver.id}` });
       };
 
       child.stdout.on("data", (chunk) => {
@@ -1610,20 +2626,33 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
     sessionId = null,
     useDefaultSession = false,
     prompt,
+    compiledPrompt = false,
     images = null,
     workspace = null,
     model = null,
+    forceModel = false,
     mode = "auto",
+    harness: requestedHarness = null,
     source = "pocket-cloud",
     via = null,
-    ideaId = null,
+    threadId = null,
+    ephemeral = false,
+    suppressPush = false,
+    title = null,
+    hidden = false,
+    browser = false,
+    slashCommand = null,
     timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
   } = {}) {
-    const resolved = resolveAgyBinary();
-    if (!resolved) {
-      throw new Error(`'agy' CLI binary not found on node '${nodeId}'`);
+    let cleanPrompt = String(prompt || "").trim();
+    const normSlash = slashCommand ? String(slashCommand).trim().replace(/^\/+/, "").toLowerCase() : "";
+    if (browser === true || normSlash === "browser") {
+      if (!/^\/browser(?:\s|$)/i.test(cleanPrompt)) {
+        cleanPrompt = cleanPrompt ? `/browser ${cleanPrompt}` : "/browser";
+      }
+    } else if (normSlash && /^[a-z][a-z0-9_-]*$/i.test(normSlash) && !/^\/[a-z]/i.test(cleanPrompt)) {
+      cleanPrompt = cleanPrompt ? `/${normSlash} ${cleanPrompt}` : `/${normSlash}`;
     }
-    const cleanPrompt = String(prompt || "").trim();
     const hasImages = Array.isArray(images) && images.length > 0;
     if (!cleanPrompt && !hasImages) {
       throw new Error("Missing prompt or image attachments");
@@ -1635,6 +2664,25 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
       targetSessionId = getDefaultSessionId();
     }
     let session = targetSessionId ? sessions.find((s) => s.id === targetSessionId) || null : null;
+    const driver = getDriverForSession(session, requestedHarness);
+    const defModel = getAgyDefaultModel(driver);
+    const resolved = resolveAgyBinary(driver);
+    if (!resolved) {
+      throw new Error(`'${driver.id}' CLI binary not found on node '${nodeId}'`);
+    }
+
+    const taskTier = isBackgroundSessionSource(source) || ephemeral ? "fast" : "chat";
+    const quotaChoice = resolveModelForQuota({
+      requestedModel: model || (session && session.model) || defModel,
+      taskTier,
+      forceModel: Boolean(forceModel),
+      driver,
+    });
+    const resolvedChatModel = quotaChoice.model;
+    if (quotaChoice.downshifted) {
+      log(`[agy-core] Economy Mode routed ${source || "chat"} ${quotaChoice.originalModel} -> ${resolvedChatModel} (${quotaChoice.reason})`);
+    }
+
     if (!session) {
       if (useDefaultSession) {
         const wsList = listWorkspaces();
@@ -1648,33 +2696,62 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
           ) || {}).name ||
           null;
         session = createSession({
-          title: "Whisper Flow · Work Session",
+          title: via === "even-ai" || source === "even-ai" ? "Even AI · Work Session" : "Whisper Flow · Work Session",
           workspace: preferredWs,
-          model: model || DEFAULT_MODEL,
+          model: resolvedChatModel,
           mode: effectiveMode,
+          harness: driver.id,
           source,
-          ideaId,
+          threadId,
         });
         prefs.defaultWorkSessionId = session.id;
         savePrefs();
       } else {
-        const autoTitle = cleanPrompt.split(/\r?\n/)[0].slice(0, 72) || (hasImages ? "Image Analysis" : "AGY Chat");
+        const autoTitle = String(title || "").trim().slice(0, 120) || deriveCleanSessionTitle(cleanPrompt, source, hasImages);
         session = createSession({
           title: autoTitle,
           workspace,
-          model: model || DEFAULT_MODEL,
+          model: resolvedChatModel,
           mode: effectiveMode,
+          harness: driver.id,
           source,
-          ideaId,
+          threadId,
+          ephemeral: Boolean(ephemeral),
+          hidden: Boolean(hidden),
         });
       }
     } else {
-      if (workspace) {
-        session.workspace = resolveWorkspace(workspace);
+      if (!session.harness) session.harness = driver.id;
+      if (session.userHidden) {
+        delete session.userHidden;
+        delete session.hiddenAt;
+      }
+      const curWs = session.workspace ? path.resolve(session.workspace) : "";
+      if (!curWs || !fs.existsSync(curWs) || isDeployedAppsDir(curWs)) {
+        try {
+          session.workspace = resolveWorkspace(session.workspace || session.workspaceName);
+        } catch {
+          session.workspace = resolveWorkspace(null);
+        }
         session.workspaceName = path.basename(session.workspace);
       }
-      if (model) session.model = String(model).trim();
+      if (workspace) {
+        const trimmedWs = String(workspace).trim();
+        const sameAsExisting =
+          trimmedWs === session.workspace ||
+          trimmedWs === session.workspaceName ||
+          trimmedWs === path.basename(session.workspace || "");
+        if (!sameAsExisting) {
+          session.workspace = resolveWorkspace(trimmedWs);
+          session.workspaceName = path.basename(session.workspace);
+        } else if (isDeployedAppsDir(path.resolve(session.workspace))) {
+          session.workspace = resolveWorkspace(session.workspace);
+          session.workspaceName = path.basename(session.workspace);
+        }
+      }
+      if (model || quotaChoice.downshifted) session.model = resolvedChatModel;
       if (mode) session.mode = effectiveMode;
+      if (threadId && !session.threadId) session.threadId = String(threadId).trim();
     }
 
     const savedImages = hasImages ? saveUploadedImages(session.id, images) : [];
@@ -1682,12 +2759,28 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
       throw new Error("Missing prompt or valid image attachments");
     }
     const nowIso = new Date().toISOString();
-    const { effectivePrompt, injected, waymarkHintInjected } = buildEffectivePrompt({
-      cleanPrompt,
-      session,
-      getClusterContext,
-      images: savedImages,
-    });
+    let effectivePrompt = cleanPrompt;
+    let injected = false;
+    let waymarkHintInjected = false;
+    if (compiledPrompt) {
+      if (savedImages.length) {
+        const hint = typeof driver.formatImagesPromptHint === "function"
+          ? driver.formatImagesPromptHint(savedImages, { style: "compiled" })
+          : agyDriver.formatImagesPromptHint(savedImages, { style: "compiled" });
+        effectivePrompt = cleanPrompt ? `${cleanPrompt}\n\n${hint}` : hint;
+      }
+    } else {
+      const built = buildEffectivePrompt({
+        cleanPrompt,
+        session,
+        getClusterContext,
+        images: savedImages,
+        driver,
+      });
+      effectivePrompt = built.effectivePrompt;
+      injected = built.injected;
+      waymarkHintInjected = built.waymarkHintInjected;
+    }
     if (injected) {
       session.clusterContextInjectedAt = nowIso;
     }
@@ -1712,6 +2805,7 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
       status: "streaming",
       model: session.model,
       mode: session.mode,
+      harness: driver.id,
       durationSec: null,
       usage: null,
       error: null,
@@ -1721,17 +2815,9 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
     session.lastSeenAt = nowIso;
     session.flagged = false;
     session.updatedAt = nowIso;
-    saveSessions();
+    if (!session.ephemeral) saveSessions();
 
-    const args = ["--output-format", "stream-json", "--model", session.model];
-    if (session.conversationId) {
-      args.push("--conversation", session.conversationId);
-    }
-    if (session.mode === "plan") {
-      args.push("--mode", "plan", "--dangerously-skip-permissions");
-    } else if (session.mode === "auto") {
-      args.push("--dangerously-skip-permissions");
-    }
+    const addDirs = [];
     const sessionHasImages =
       savedImages.length > 0 ||
       (Array.isArray(session.messages) && session.messages.some((m) => Array.isArray(m.images) && m.images.length > 0));
@@ -1740,23 +2826,66 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
       if (safeSessionId) {
         const sessUploadsDir = path.join(uploadsDir, safeSessionId);
         if (fs.existsSync(sessUploadsDir)) {
-          args.push("--add-dir", sessUploadsDir);
+          addDirs.push(sessUploadsDir);
         }
       }
     }
-    // Always attach prompt directly with '=' so flags or leading dashes never break parsing
-    args.push(`-p=${effectivePrompt}`);
+    if (recoverTimers.has(session.id)) {
+      clearTimeout(recoverTimers.get(session.id));
+      recoverTimers.delete(session.id);
+    }
+    for (const existingRun of runs.values()) {
+      if (
+        existingRun &&
+        existingRun.status === "running" &&
+        (existingRun.sessionId === session.id || (session.conversationId && existingRun.conversationId === session.conversationId))
+      ) {
+        existingRun.superseded = true;
+        existingRun.cancelled = true;
+        killRunProcess(existingRun);
+      }
+    }
+    if (session.conversationId) {
+      reapOrphanRuns({ conversationId: session.conversationId });
+    }
 
+    const args = driver.buildChatArgs({
+      prompt: effectivePrompt,
+      model: session.model,
+      mode: session.mode,
+      conversationId: session.conversationId || null,
+      addDirs,
+      images: savedImages,
+    });
+
+    const isRecoveryTurn = source === "auto-resume" || source === "auto-recover";
+    const shouldSuppressPush =
+      Boolean(suppressPush) ||
+      Boolean(hidden) ||
+      (isRecoveryTurn ? isBackgroundSession(session) : isBackgroundSessionSource(source));
     const runId = `run-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
     const run = {
       runId,
       sessionId: session.id,
+      conversationId: session.conversationId || null,
+      harness: driver.id,
+      threadId: session.threadId || null,
       status: "running",
       cancelled: false,
+      superseded: false,
       timedOut: false,
+      stalled: false,
+      stallReason: null,
+      resultReceived: false,
+      hasActiveTool: false,
+      lastActivityMs: Date.now(),
+      pid: null,
+      pgid: null,
+      suppressPush: shouldSuppressPush,
       currentTool: null,
       events: [],
       listeners: new Set(),
+      timers: [],
       child: null,
       startedAt: nowIso,
       finishedAt: null,
@@ -1766,17 +2895,22 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
 
     let lineBuf = "";
     let stderrBuf = "";
+    let lastSaveMs = Date.now();
     const toolMap = new Map();
+    const parser = driver.createStreamParser();
 
     const child = spawn(resolved.bin, args, {
       cwd: session.workspace,
-      env: buildChildEnv(),
+      env: buildChildEnv(driver),
       shell: resolved.useShell,
       detached: process.platform !== "win32",
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
     run.child = child;
+    run.pid = child.pid || null;
+    run.pgid = child.pid || null;
+    syncActiveRunsFile();
 
     const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs)) ? Math.max(0, Number(timeoutMs)) : 0;
     const timer = effectiveTimeoutMs > 0
@@ -1785,61 +2919,80 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
           killRunProcess(run);
         }, effectiveTimeoutMs)
       : null;
-    if (timer && timer.unref) timer.unref();
+    if (timer) {
+      if (timer.unref) timer.unref();
+      run.timers.push(timer);
+    }
+
+    let resultGraceTimer = null;
+    let stallTimer = null;
+    let finalized = false;
+
+    const maybeSaveStreamingSession = () => {
+      if (session.ephemeral || isShuttingDown) return;
+      const now = Date.now();
+      if (now - lastSaveMs >= 10000) {
+        lastSaveMs = now;
+        session.updatedAt = new Date(now).toISOString();
+        saveSessions();
+      }
+    };
 
     function handleStdoutLine(rawLine) {
-      const line = rawLine.trim();
-      if (!line) return;
-      let ev;
-      try {
-        ev = JSON.parse(line);
-      } catch {
-        emitRunEvent(run, { type: "notice", text: line });
-        return;
-      }
-
-      if (ev.event === "init") {
-        if (ev.conversation_id && ev.conversation_id !== session.conversationId) {
-          session.conversationId = ev.conversation_id;
-          saveSessions();
+      const events = parser.parseLine(rawLine);
+      for (const ev of events) {
+        if (ev.type === "notice") {
+          emitRunEvent(run, { type: "notice", text: ev.text });
+          continue;
         }
-        emitRunEvent(run, {
-          type: "init",
-          runId,
-          sessionId: session.id,
-          conversationId: session.conversationId,
-          model: (ev.init && ev.init.model) || session.model,
-          cwd: (ev.init && ev.init.cwd) || session.workspace,
-        });
-        return;
-      }
-
-      if (ev.event === "step_update") {
-        const su = ev.step_update || {};
-        const convFromStep = ev.conversation_id || su.conversation_id || null;
-        if (convFromStep && !session.conversationId) {
-          session.conversationId = convFromStep;
-          saveSessions();
+        if (ev.type === "init") {
+          if (ev.conversationId && ev.conversationId !== session.conversationId) {
+            session.conversationId = ev.conversationId;
+            run.conversationId = ev.conversationId;
+            if (!session.ephemeral && !isShuttingDown) saveSessions();
+            syncActiveRunsFile();
+          }
+          emitRunEvent(run, {
+            type: "init",
+            runId,
+            sessionId: session.id,
+            conversationId: session.conversationId,
+            harness: driver.id,
+            model: ev.model || session.model,
+            cwd: ev.cwd || session.workspace,
+          });
+          continue;
         }
-        if (su.text_delta) {
-          assistantMsg.text += su.text_delta;
-          emitRunEvent(run, { type: "delta", text: su.text_delta });
+        if (ev.type === "meta") {
+          if (ev.conversationId && !session.conversationId) {
+            session.conversationId = ev.conversationId;
+            run.conversationId = ev.conversationId;
+            if (!session.ephemeral && !isShuttingDown) saveSessions();
+            syncActiveRunsFile();
+          }
+          continue;
         }
-        if (su.thinking_delta) {
-          assistantMsg.thinking += su.thinking_delta;
-          emitRunEvent(run, { type: "thinking", text: su.thinking_delta });
+        if (ev.type === "delta" && ev.text) {
+          run.hasActiveTool = false;
+          assistantMsg.text += ev.text;
+          emitRunEvent(run, { type: "delta", text: ev.text });
+          maybeSaveStreamingSession();
+          continue;
         }
-        if (su.step_type === "tool" && su.tool_name) {
-          const stepKey = su.step_index != null ? String(su.step_index) : `${su.tool_name}-${toolMap.size}`;
+        if (ev.type === "thinking" && ev.text) {
+          assistantMsg.thinking += ev.text;
+          emitRunEvent(run, { type: "thinking", text: ev.text });
+          continue;
+        }
+        if (ev.type === "tool" && ev.name) {
+          const stepKey = ev.stepIndex != null ? String(ev.stepIndex) : `${ev.name}-${toolMap.size}`;
           const prev = toolMap.get(stepKey) || {};
-          const ti = su.tool_info || {};
-          const errMsg = ti.error && ti.error.message ? String(ti.error.message) : null;
           const entry = {
-            stepIndex: su.step_index ?? null,
-            name: su.tool_name,
-            state: su.state || prev.state || "ACTIVE",
-            params: summarizeParams(ti.parameters) || prev.params || "",
-            error: errMsg || prev.error || null,
+            stepIndex: ev.stepIndex ?? null,
+            name: ev.name,
+            state: ev.state || prev.state || "ACTIVE",
+            params: ev.params || prev.params || "",
+            error: ev.error || prev.error || null,
           };
           if (!toolMap.has(stepKey)) {
             assistantMsg.tools.push(entry);
@@ -1848,26 +3001,60 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
           }
           toolMap.set(stepKey, assistantMsg.tools[assistantMsg.tools.length - 1] || entry);
           run.currentTool = entry.name;
+          run.hasActiveTool = entry.state === "ACTIVE" || entry.state === "RUNNING";
           emitRunEvent(run, { type: "tool", tool: entry });
+          maybeSaveStreamingSession();
+          continue;
         }
-        return;
-      }
-
-      if (ev.event === "result") {
-        const r = ev.result || {};
-        if (r.conversation_id) session.conversationId = r.conversation_id;
-        if (typeof r.response === "string" && r.response && (!assistantMsg.text || r.response.length > assistantMsg.text.length)) {
-          assistantMsg.text = r.response;
+        if (ev.type === "progress") {
+          const prog = {
+            completedSteps: Math.max(0, Number(ev.completedSteps) || 0),
+            totalSteps: Math.max(0, Number(ev.totalSteps) || 0),
+            currentStep: typeof ev.currentStep === "string" ? ev.currentStep.trim().slice(0, 240) : "",
+            steps: Array.isArray(ev.steps) ? ev.steps.slice(0, 20) : [],
+            updatedAt: new Date().toISOString(),
+          };
+          assistantMsg.progress = prog;
+          run.progress = prog;
+          emitRunEvent(run, { type: "progress", ...prog });
+          maybeSaveStreamingSession();
+          continue;
         }
-        if (typeof r.duration_seconds === "number") assistantMsg.durationSec = Number(r.duration_seconds.toFixed(2));
-        if (r.usage) assistantMsg.usage = r.usage;
-        if (Array.isArray(r.denied_actions) && r.denied_actions.length && !assistantMsg.error) {
-          assistantMsg.error = `Action required higher permission (${r.denied_actions.map((d) => d.action || d.display_name).join(", ")})`;
+        if (ev.type === "result") {
+          if (ev.conversationId) {
+            session.conversationId = ev.conversationId;
+            run.conversationId = ev.conversationId;
+          }
+          if (typeof ev.response === "string" && ev.response && (!assistantMsg.text || ev.response.length > assistantMsg.text.length)) {
+            assistantMsg.text = ev.response;
+          }
+          if (typeof ev.durationSec === "number") assistantMsg.durationSec = ev.durationSec;
+          if (ev.usage) assistantMsg.usage = ev.usage;
+          if (ev.deniedError && !assistantMsg.error) {
+            assistantMsg.error = ev.deniedError;
+          } else if ((ev.isError || ev.error) && !assistantMsg.error) {
+            assistantMsg.error = ev.error || `${driver.id} error`;
+          }
+          run.resultReceived = true;
+          run.hasActiveTool = false;
+          const graceMs = Number.isFinite(Number(resultExitGraceMs)) ? Math.max(0, Number(resultExitGraceMs)) : 0;
+          if (graceMs > 0 && !resultGraceTimer) {
+            resultGraceTimer = setTimeout(() => {
+              if (!finalized && !isShuttingDown) {
+                log(`[agy-core] Post-result exit grace (${graceMs}ms) expired for run ${runId}; reaping child`);
+                killRunProcess(run);
+                finalize(0);
+              }
+            }, graceMs);
+            if (resultGraceTimer.unref) resultGraceTimer.unref();
+            run.timers.push(resultGraceTimer);
+          }
         }
       }
     }
 
     child.stdout.on("data", (chunk) => {
+      run.lastActivityMs = Date.now();
       lineBuf += chunk.toString("utf8");
       let nl;
       while ((nl = lineBuf.indexOf("\n")) >= 0) {
@@ -1878,23 +3065,112 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
     });
 
     child.stderr.on("data", (chunk) => {
+      run.lastActivityMs = Date.now();
       if (stderrBuf.length < 16384) stderrBuf += chunk.toString("utf8");
     });
 
+    const effectiveStallMs = Number.isFinite(Number(stallTimeoutMs)) ? Math.max(0, Number(stallTimeoutMs)) : 0;
+    const effectiveToolStallMs = Number.isFinite(Number(toolStallTimeoutMs))
+      ? Math.max(effectiveStallMs, Number(toolStallTimeoutMs))
+      : effectiveStallMs;
+    const effectiveStallCheckMs = Number.isFinite(Number(stallCheckIntervalMs)) ? Math.max(0, Number(stallCheckIntervalMs)) : 0;
+
+    let finalize = null;
+    if (effectiveStallMs > 0 && effectiveStallCheckMs > 0) {
+      stallTimer = setInterval(() => {
+        if (finalized || isShuttingDown) return;
+        const thresholdMs = run.hasActiveTool ? effectiveToolStallMs : effectiveStallMs;
+        const idleMs = Date.now() - run.lastActivityMs;
+        if (idleMs <= thresholdMs) return;
+
+        if (session.conversationId && typeof driver.recoverTranscript === "function") {
+          const tr = driver.recoverTranscript({
+            homeDir: resolvedHome,
+            appDataDir,
+            conversationId: session.conversationId,
+            sinceIso: run.startedAt,
+          });
+          if (tr.recovered) {
+            assistantMsg.text = tr.text;
+            assistantMsg.recoveredFromTranscript = true;
+            assistantMsg.error = null;
+            run.resultReceived = true;
+            log(`[agy-core] Recovered completed reply from transcript for stalled run ${runId}`);
+            killRunProcess(run);
+            if (finalize) finalize(0);
+            return;
+          }
+          if (tr.lastActivityMs > run.lastActivityMs) {
+            run.lastActivityMs = tr.lastActivityMs;
+            return;
+          }
+        }
+        run.stalled = true;
+        run.stallReason = `Turn stalled with no output for ${Math.round(idleMs / 1000)}s`;
+        log(`[agy-core] ${run.stallReason} (run=${runId}, session=${session.id})`);
+        killRunProcess(run);
+        if (finalize) finalize(1);
+      }, effectiveStallCheckMs);
+      if (stallTimer.unref) stallTimer.unref();
+      run.timers.push(stallTimer);
+    }
+
     const waitPromise = new Promise((resolveDone) => {
-      let finalized = false;
-      const finalize = (code) => {
+      finalize = (code) => {
         if (finalized) return;
         finalized = true;
+        clearRunTimers(run);
         if (timer) clearTimeout(timer);
+        if (resultGraceTimer) clearTimeout(resultGraceTimer);
+        if (stallTimer) clearInterval(stallTimer);
+
+        if (isShuttingDown) {
+          run.status = "interrupted";
+          syncActiveRunsFile();
+          closeRunListeners(run);
+          resolveDone({
+            type: "shutdown",
+            runId,
+            sessionId: session.id,
+            conversationId: session.conversationId,
+          });
+          return;
+        }
+
         if (lineBuf.trim()) handleStdoutLine(lineBuf);
+
+        if (!run.cancelled && !run.resultReceived && (run.stalled || code !== 0) && session.conversationId && typeof driver.recoverTranscript === "function") {
+          const tr = driver.recoverTranscript({
+            homeDir: resolvedHome,
+            appDataDir,
+            conversationId: session.conversationId,
+            sinceIso: run.startedAt,
+          });
+          if (tr.recovered) {
+            assistantMsg.text = tr.text;
+            assistantMsg.recoveredFromTranscript = true;
+            assistantMsg.error = null;
+            run.resultReceived = true;
+            run.stalled = false;
+          }
+        }
 
         let finalType = "done";
         if (run.cancelled) {
           run.status = "cancelled";
           assistantMsg.status = "cancelled";
-          assistantMsg.error = "Cancelled by user";
+          assistantMsg.error = run.superseded ? "Superseded by newer turn" : "Cancelled by user";
           finalType = "cancelled";
+        } else if (run.resultReceived && assistantMsg.text && !assistantMsg.error) {
+          run.status = "done";
+          assistantMsg.status = "done";
+          assistantMsg.error = null;
+          invalidateUsageCache();
+        } else if (run.stalled) {
+          run.status = "error";
+          assistantMsg.status = "error";
+          assistantMsg.error = run.stallReason || "Turn stalled with no output";
+          finalType = "error";
         } else if (run.timedOut) {
           run.status = "error";
           assistantMsg.status = "error";
@@ -1903,7 +3179,7 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
         } else if (code !== 0) {
           run.status = "error";
           assistantMsg.status = "error";
-          assistantMsg.error = stderrBuf.trim() || assistantMsg.error || `agy exited with code ${code}`;
+          assistantMsg.error = stderrBuf.trim() || assistantMsg.error || `${driver.id} exited with code ${code}`;
           finalType = "error";
         } else if (!assistantMsg.text && assistantMsg.error) {
           run.status = "error";
@@ -1917,10 +3193,11 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
 
         const doneAt = new Date().toISOString();
         run.finishedAt = doneAt;
+        syncActiveRunsFile();
         assistantMsg.finishedAt = doneAt;
         session.lastCompletedAt = doneAt;
         session.updatedAt = doneAt;
-        saveSessions();
+        if (!session.ephemeral) saveSessions();
 
         const payload = {
           type: finalType,
@@ -1932,25 +3209,62 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
           error: assistantMsg.error || null,
         };
         emitRunEvent(run, payload);
-        if (finalType !== "cancelled" && shouldSendPushForAttention(prefs.push, payload.session && payload.session.attentionKind)) {
+        if (
+          finalType === "error" &&
+          !run.cancelled &&
+          !session.ephemeral &&
+          AUTO_RESUME_ENABLED &&
+          (run.stalled || isRecoverableRunError(assistantMsg.error))
+        ) {
+          scheduleAutoRecover(session, assistantMsg.error);
+        }
+        const attKind = payload.session && payload.session.attentionKind;
+        if (
+          !session.ephemeral &&
+          !run.suppressPush &&
+          !isBackgroundSession(session) &&
+          finalType !== "cancelled" &&
+          matchesPushAttentionMode(prefs.push && prefs.push.mode, attKind)
+        ) {
           const pushPayload = buildPushPayloadForSession(session, payload.session, prefs.push);
-          sendNtfyNotification({
-            serverUrl: prefs.push.serverUrl,
-            topic: prefs.push.topic,
-            token: prefs.push.token,
-            ...pushPayload,
-            fetchImpl: fetchImpl || global.fetch,
-          })
-            .then((res) => {
-              if (res && !res.ok) {
-                log(`[agy-core] ntfy push failed: ${res.error || res.status}`);
-              }
+          if (shouldSendPushForAttention(prefs.push, attKind)) {
+            sendNtfyNotification({
+              serverUrl: prefs.push.serverUrl,
+              topic: prefs.push.topic,
+              token: prefs.push.token,
+              ...pushPayload,
+              fetchImpl: fetchImpl || global.fetch,
             })
-            .catch((err) => {
-              log(`[agy-core] ntfy push error: ${err && err.message ? err.message : String(err)}`);
-            });
+              .then((res) => {
+                if (res && !res.ok) {
+                  log(`[agy-core] ntfy push failed: ${res.error || res.status}`);
+                }
+              })
+              .catch((err) => {
+                log(`[agy-core] ntfy push error: ${err && err.message ? err.message : String(err)}`);
+              });
+          }
+          if (webPush.getStatus().subscriptionCount > 0) {
+            webPush
+              .sendToAll({
+                title: pushPayload.title,
+                body: pushPayload.message,
+                url: pushPayload.targetUrl || "/#agy",
+                tag: `agy-${session.id}`,
+                app: "agy",
+                urgency: pushPayload.priority >= 4 ? "high" : "normal",
+                data: { sessionId: session.id, url: pushPayload.targetUrl || "/#agy", app: "agy" },
+              })
+              .catch((err) => {
+                log(`[agy-core] web push error: ${err && err.message ? err.message : String(err)}`);
+              });
+          }
         }
         closeRunListeners(run);
+        if (session.ephemeral) {
+          sessions = sessions.filter((s) => s.id !== session.id);
+          cleanupUploadsForKey(session.id);
+        }
         resolveDone(payload);
       };
 
@@ -2051,13 +3365,17 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
     let started;
     try {
       started = launchChatRun({
+        title: next.title || null,
         prompt: next.prompt,
         images: next.images || null,
         workspace: next.workspace,
         model: next.model,
+        forceModel: Boolean(next.forceModel),
         mode: next.mode,
+        harness: next.harness || null,
         source: next.source || "headless-queue",
-        ideaId: next.ideaId || null,
+        suppressPush: Boolean(next.suppressPush) || Boolean(next.isBackground) || isBackgroundSessionSource(next.source),
+        hidden: Boolean(next.isBackground) || Boolean(next.hidden),
       });
     } catch (err) {
       next.status = "error";
@@ -2083,17 +3401,6 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
         const fullText = String(msg.text || "").trim();
         next.resultPreview = fullText.length > 600 ? fullText.slice(0, 597) + "..." : fullText;
 
-        if (next.ideaId && next.autoCommentIdea && typeof onIdeaComment === "function" && (finalStatus === "done" || finalStatus === "error")) {
-          const header = `[AGY ${next.mode}/${next.model}${next.durationSec != null ? ` • ${next.durationSec}s` : ""}${next.sessionId ? ` • session:${next.sessionId}` : ""}]`;
-          const body = finalStatus === "done"
-            ? (fullText || "(completed with empty output)")
-            : `Task ${finalStatus}: ${next.error || "failed"}${fullText ? "\n" + fullText : ""}`;
-          const commentText = `${header}\n${body}`;
-          await Promise.resolve(
-            onIdeaComment(next.ideaId, commentText.length > 1850 ? commentText.slice(0, 1847) + "..." : commentText)
-          );
-        }
-
         next.status = finalStatus;
         next.finishedAt = new Date().toISOString();
         saveQueue();
@@ -2111,7 +3418,13 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
   }
 
   function listQueue() {
-    return queue.slice().reverse();
+    return queue
+      .slice()
+      .reverse()
+      .map((j) => ({
+        ...j,
+        isBackground: Boolean(j.isBackground) || Boolean(j.hidden) || isBackgroundSessionSource(j.source),
+      }));
   }
 
   function enqueueJob({
@@ -2121,12 +3434,18 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
     workspace,
     model,
     mode = "plan",
-    ideaId = null,
-    autoCommentIdea = true,
+    harness: requestedHarness = null,
     source = "pocket-cloud",
+    forceModel = false,
+    suppressPush = false,
+    hidden = false,
   } = {}) {
-    if (!isAvailable()) {
-      throw new Error(`'agy' CLI binary not found on node '${nodeId}'`);
+    const driver = requestedHarness
+      ? registry.resolveDriver(requestedHarness, { homeDir: resolvedHome })
+      : getActiveDriver();
+    const defModel = getAgyDefaultModel(driver);
+    if (!isAvailable(driver)) {
+      throw new Error(`'${driver.id}' CLI binary not found on node '${nodeId}'`);
     }
     const cleanPrompt = String(prompt || "").trim();
     const hasImages = Array.isArray(images) && images.length > 0;
@@ -2137,6 +3456,7 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
       throw new Error("Missing queue prompt or valid image attachments");
     }
     const wsPath = resolveWorkspace(workspace);
+    const isBackground = Boolean(hidden) || isBackgroundSessionSource(source);
     const job = {
       id: jobId,
       title: String(title || cleanPrompt.split(/\r?\n/)[0] || (savedImages.length ? "Image Task" : "AGY Task")).trim().slice(0, 120),
@@ -2144,11 +3464,14 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
       images: savedImages.length ? savedImages : null,
       workspace: wsPath,
       workspaceName: path.basename(wsPath),
-      model: String(model || DEFAULT_MODEL).trim() || DEFAULT_MODEL,
+      harness: driver.id,
+      model: String(model || defModel).trim() || defModel,
+      forceModel: Boolean(forceModel),
       mode: ["auto", "plan", "safe"].includes(mode) ? mode : "plan",
-      ideaId: ideaId || null,
-      autoCommentIdea: autoCommentIdea !== false,
       source: source || "pocket-cloud",
+      isBackground,
+      suppressPush: Boolean(suppressPush) || isBackground,
+      ...(hidden ? { hidden: true } : {}),
       status: "queued",
       runId: null,
       sessionId: null,
@@ -2183,11 +3506,14 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
   }
 
   function getUsage(force = false) {
-    const resolved = resolveAgyBinary();
+    const driver = getActiveDriver();
+    const resolved = resolveAgyBinary(driver);
     if (!resolved) {
       return Promise.resolve({
         ok: false,
         available: false,
+        supported: Boolean(driver.capabilities && driver.capabilities.quotaUsage),
+        harness: driver.id,
         hostNodeId: nodeId,
         cached: false,
         stale: false,
@@ -2196,13 +3522,34 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
         groups: [],
         summary: null,
         rawText: "",
-        error: `'agy' CLI binary not found on node '${nodeId}'`,
+        breakdown: getUsageBreakdown(force),
+        error: `'${driver.id}' CLI binary not found on node '${nodeId}'`,
+      });
+    }
+
+    if (!(driver.capabilities && driver.capabilities.quotaUsage) || typeof driver.fetchUsage !== "function") {
+      return Promise.resolve({
+        ok: true,
+        available: true,
+        supported: false,
+        harness: driver.id,
+        hostNodeId: nodeId,
+        cached: false,
+        stale: false,
+        fetchedAt: null,
+        description: `${driver.label} does not report quota usage.`,
+        groups: [],
+        summary: null,
+        rawText: "",
+        breakdown: getUsageBreakdown(force),
       });
     }
 
     const buildCacheResponse = (stale = false, error = null) => ({
       ok: true,
       available: true,
+      supported: true,
+      harness: driver.id,
       hostNodeId: nodeId,
       cached: true,
       stale,
@@ -2212,6 +3559,8 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
       groups: cachedUsage.groups,
       summary: cachedUsage.summary,
       rawText: cachedUsage.rawText,
+      economy: getEconomyStatus(),
+      breakdown: getUsageBreakdown(force),
     });
 
     const now = Date.now();
@@ -2226,99 +3575,91 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
 
     if (usageInFlight) return usageInFlight;
 
-    const args = ["--output-format", "json"];
-    if (!resolved.useShell) {
-      args.push("--settings", JSON.stringify({ disableSlashCommands: false }));
-    }
-    args.push("--print-timeout", "20s", "-p=/usage");
-
-    usageInFlight = new Promise((resolve) => {
-      execFile(
-        resolved.bin,
-        args,
-        {
-          cwd: resolvedHome,
-          timeout: 22000,
-          maxBuffer: 2 * 1024 * 1024,
-          env: buildChildEnv(),
-          shell: resolved.useShell,
-          windowsHide: true,
-        },
-        (err, stdout, stderr) => {
-          usageInFlight = null;
-          try {
-            if (err && !String(stdout || "").trim()) {
-              throw new Error(String(stderr || err.message || "Failed running agy /usage").trim());
-            }
-            const parsed = parseAgyUsageOutput(stdout);
-            const fetchedAtMs = Date.now();
-            const fetchedAt = new Date(fetchedAtMs).toISOString();
-            cachedUsage = {
-              description: parsed.description,
-              groups: parsed.groups,
-              summary: parsed.summary,
-              rawText: parsed.rawText,
-              fetchedAt,
-              fetchedAtMs,
-            };
-            usageInvalidated = false;
-            try {
-              writeJsonAtomic(usageFile, {
-                description: parsed.description,
-                groups: parsed.groups,
-                summary: parsed.summary,
-                rawText: parsed.rawText,
-                fetchedAt,
-              });
-            } catch (writeErr) {
-              log(`[agy-core] failed saving usage cache: ${writeErr.message}`);
-            }
-            return resolve({
-              ok: true,
-              available: true,
-              hostNodeId: nodeId,
-              cached: false,
-              stale: false,
-              fetchedAt,
-              description: parsed.description,
-              groups: parsed.groups,
-              summary: parsed.summary,
-              rawText: parsed.rawText,
-            });
-          } catch (parseErr) {
-            const errDetail = String(stderr || "").trim();
-            const errMsg = errDetail && errDetail !== parseErr.message
-              ? `${parseErr.message} (${errDetail.split(/\r?\n/)[0]})`
-              : parseErr.message || "Failed to fetch agy /usage";
-            if (cachedUsage) {
-              return resolve(buildCacheResponse(true, errMsg));
-            }
-            return resolve({
-              ok: false,
-              available: true,
-              hostNodeId: nodeId,
-              cached: false,
-              stale: false,
-              fetchedAt: null,
-              description: "",
-              groups: [],
-              summary: null,
-              rawText: "",
-              error: errMsg,
-            });
-          }
+    usageInFlight = driver.fetchUsage({ homeDir: resolvedHome, resolved }).then((parsed) => {
+      usageInFlight = null;
+      if (parsed && parsed.ok) {
+        const fetchedAtMs = Date.now();
+        const fetchedAt = new Date(fetchedAtMs).toISOString();
+        cachedUsage = {
+          description: parsed.description || "",
+          groups: parsed.groups || [],
+          summary: parsed.summary || null,
+          rawText: parsed.rawText || "",
+          fetchedAt,
+          fetchedAtMs,
+        };
+        usageInvalidated = false;
+        try {
+          writeJsonAtomic(usageFile, {
+            description: cachedUsage.description,
+            groups: cachedUsage.groups,
+            summary: cachedUsage.summary,
+            rawText: cachedUsage.rawText,
+            fetchedAt,
+          });
+        } catch (writeErr) {
+          log(`[agy-core] failed saving usage cache: ${writeErr.message}`);
         }
-      );
+        return {
+          ok: true,
+          available: true,
+          supported: true,
+          harness: driver.id,
+          hostNodeId: nodeId,
+          cached: false,
+          stale: false,
+          fetchedAt,
+          description: cachedUsage.description,
+          groups: cachedUsage.groups,
+          summary: cachedUsage.summary,
+          rawText: cachedUsage.rawText,
+          economy: getEconomyStatus(),
+          breakdown: getUsageBreakdown(force),
+        };
+      }
+      const errMsg = (parsed && parsed.error) || `Failed to fetch ${driver.id} usage`;
+      if (cachedUsage) {
+        return buildCacheResponse(true, errMsg);
+      }
+      return {
+        ok: false,
+        available: true,
+        supported: true,
+        harness: driver.id,
+        hostNodeId: nodeId,
+        cached: false,
+        stale: false,
+        fetchedAt: null,
+        description: "",
+        groups: [],
+        summary: null,
+        rawText: "",
+        breakdown: getUsageBreakdown(force),
+        error: errMsg,
+      };
     });
 
     return usageInFlight;
   }
 
   function getInfo() {
-    const resolved = resolveAgyBinary();
-    const pending = queue.filter((j) => j.status === "queued" || j.status === "running").length;
-    const summaries = sessions.map(summarizeSession);
-    const activeRunsCount = summaries.filter((s) => s.runStatus === "running").length;
+    const driver = getActiveDriver();
+    const resolved = resolveAgyBinary(driver);
+    const pending = queue.filter(
+      (j) =>
+        (j.status === "queued" || j.status === "running") &&
+        !j.isBackground &&
+        !j.hidden &&
+        !isBackgroundSessionSource(j.source)
+    ).length;
+    const backgroundQueuePendingCount = queue.filter(
+      (j) =>
+        (j.status === "queued" || j.status === "running") &&
+        (j.isBackground || j.hidden || isBackgroundSessionSource(j.source))
+    ).length;
+    const summaries = sessions.filter((s) => s && !s.userHidden).map(summarizeSession);
+    const activeRunsCount = summaries.filter((s) => s.runStatus === "running" && !s.isBackground).length;
+    const backgroundRunsCount = summaries.filter((s) => s.runStatus === "running" && s.isBackground).length;
     const attentionRank = (kind) => {
       if (kind === "error" || kind === "permission") return 0;
       if (kind === "question" || kind === "plan") return 1;
@@ -2343,27 +3684,116 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
       updatedAt: s.updatedAt,
     }));
     const defSession = getDefaultSession();
+    const version = getAgyVersion(driver);
     return {
       binary: resolved ? resolved.bin : null,
-      agyVersion: getAgyVersion(),
-      defaultModel: DEFAULT_MODEL,
+      agyVersion: version,
+      activeHarness: getActiveHarnessId(),
+      harness: {
+        id: driver.id,
+        label: driver.label,
+        version,
+        binary: resolved ? resolved.bin : null,
+        capabilities: { ...(driver.capabilities || {}) },
+      },
+      availableHarnesses: registry.detectHarnesses({ homeDir: resolvedHome, activeId: driver.id }),
+      defaultModel: getAgyDefaultModel(driver),
       defaultSessionId: defSession ? defSession.id : null,
       defaultSessionTitle: defSession ? defSession.title : null,
       workspaceRoot: process.env.AGY_WORKSPACES_ROOT || path.join(resolvedHome, "Documents", "Code"),
-      sessionsCount: sessions.length,
+      sessionsCount: summaries.length,
+      hiddenSessionsCount: getHiddenSessionsCount(),
       activeRunsCount,
+      backgroundRunsCount,
       attentionCount: attentionAll.length,
       attentionSessions,
       queuePendingCount: pending,
+      backgroundQueuePendingCount,
       queueTotalCount: queue.length,
       runTimeoutMs: DEFAULT_RUN_TIMEOUT_MS,
       push: getPushConfig(),
+      economy: getEconomyStatus(),
     };
+  }
+
+  function scheduleAutoRecover(session, errorReason = "") {
+    if (!AUTO_RESUME_ENABLED || isShuttingDown || !session || session.ephemeral || !isAvailable()) return;
+    if (recoverTimers.has(session.id)) return;
+    const nowMs = Date.now();
+    const prevAttempts = Array.isArray(session.autoResumeAttempts)
+      ? session.autoResumeAttempts.filter((ts) => {
+          const t = Date.parse(ts);
+          return Number.isFinite(t) && nowMs - t < AUTO_RESUME_WINDOW_MS;
+        })
+      : [];
+    if (prevAttempts.length >= AUTO_RESUME_MAX_ATTEMPTS) {
+      session.autoResumeAttempts = prevAttempts;
+      log(`[agy-core] Skipping auto-recover for '${session.id}': crash_loop_limit (${prevAttempts.length}/${AUTO_RESUME_MAX_ATTEMPTS})`);
+      return;
+    }
+    const delayMs = Math.max(0, Number(autoRecoverDelayMs) || 0);
+    const recoverTimer = setTimeout(() => {
+      recoverTimers.delete(session.id);
+      if (isShuttingDown || !isAvailable()) return;
+      if (getActiveRunForSession(session.id)) return;
+      if (!sessions.includes(session)) return;
+      const attemptIso = new Date().toISOString();
+      const recent = (Array.isArray(session.autoResumeAttempts) ? session.autoResumeAttempts : []).filter((ts) => {
+        const t = Date.parse(ts);
+        return Number.isFinite(t) && Date.now() - t < AUTO_RESUME_WINDOW_MS;
+      });
+      if (recent.length >= AUTO_RESUME_MAX_ATTEMPTS) return;
+      session.autoResumeAttempts = [...recent, attemptIso];
+      saveSessions();
+
+      let prompt = "";
+      let recoverImages = null;
+      if (session.conversationId) {
+        prompt = `[Auto-recovered after AGY crash/stall] The previous turn failed or stalled (${truncateSnippet(errorReason, 120) || "unexpected exit"}). Please check what has already been completed and finish responding to the user.`;
+      } else {
+        const msgs = Array.isArray(session.messages) ? session.messages : [];
+        let lastUser = null;
+        for (let i = msgs.length - 1; i >= 0; i -= 1) {
+          if (msgs[i] && msgs[i].role === "user") {
+            lastUser = msgs[i];
+            break;
+          }
+        }
+        const rawUserText = lastUser && lastUser.text ? String(lastUser.text).trim() : "";
+        prompt = `[Auto-recovered after AGY crash/stall] ${rawUserText || "Please continue the previous request."}`;
+        if (lastUser && Array.isArray(lastUser.images) && lastUser.images.length) {
+          recoverImages = lastUser.images;
+        }
+      }
+
+      if (session.conversationId) {
+        reapOrphanRuns({ conversationId: session.conversationId });
+      }
+      log(`[agy-core] Auto-recovering session '${session.id}' (conv=${session.conversationId || "new"}, attempt=${session.autoResumeAttempts.length}/${AUTO_RESUME_MAX_ATTEMPTS})`);
+      try {
+        launchChatRun({
+          sessionId: session.id,
+          prompt,
+          images: recoverImages,
+          workspace: session.workspace,
+          model: session.model,
+          mode: session.mode,
+          source: "auto-recover",
+        });
+      } catch (err) {
+        log(`[agy-core] Failed auto-recovering session '${session.id}': ${err.message}`);
+      }
+    }, delayMs);
+    if (recoverTimer.unref) recoverTimer.unref();
+    recoverTimers.set(session.id, recoverTimer);
   }
 
   function resumeInterruptedSessions({ launcher = null, pump = !launcher } = {}) {
     if (!AUTO_RESUME_ENABLED || (!launcher && !isAvailable())) {
       return { ok: true, resumed: [], skipped: [], queuedPumped: false };
+    }
+    if (!launcher) {
+      reapOrphanRuns();
     }
     const ids = pendingAutoResumeIds.splice(0);
     const queuedSessionIds = new Set(
@@ -2468,27 +3898,68 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
     if (autoResumeTimer.unref) autoResumeTimer.unref();
   }
 
+  function shutdown() {
+    isShuttingDown = true;
+    if (autoResumeTimer) {
+      clearTimeout(autoResumeTimer);
+      autoResumeTimer = null;
+    }
+    for (const t of recoverTimers.values()) {
+      clearTimeout(t);
+    }
+    recoverTimers.clear();
+    saveSessions();
+    for (const r of runs.values()) {
+      if (r && r.status === "running") {
+        clearRunTimers(r);
+        killRunProcess(r);
+      }
+    }
+    try {
+      writeJsonAtomic(activeRunsFile, {});
+    } catch {}
+  }
+
   return {
     isAvailable,
+    getActiveHarnessId,
+    getActiveDriver,
+    listHarnesses,
+    setActiveHarness,
+    onHarnessChange,
     getInfo,
     listModels,
     getUsage,
+    getUsageBreakdown,
     listWorkspaces,
+    resolveWorkspace,
     listSessions,
+    getHiddenSessionsCount,
     getSession,
     getDefaultSessionId,
     getDefaultSession,
     setDefaultSession,
     getPushConfig,
     updatePushConfig,
+    getEconomyConfig,
+    updateEconomyConfig,
+    getEconomyStatus,
+    resolveModelForQuota,
     sendTestPush,
+    sendCustomPush,
+    getWebPushStatus: () => webPush.getStatus(),
+    subscribeWebPush: (body) => webPush.subscribe(body),
+    unsubscribeWebPush: (endpoint) => webPush.unsubscribe(endpoint),
+    deliverWebPush: (payload) => webPush.sendToAll(payload),
     ackSession,
     ackAllSessions,
     createSession,
     deleteSession,
+    restoreSession,
     startChatTurn,
     runOneShotPrompt,
     attachSseStream,
+    onRunEvent,
     cancelRun,
     listQueue,
     enqueueJob,
@@ -2497,6 +3968,8 @@ function createAgyCore({ clusterDir, homeDir, nodeId, onIdeaComment, getClusterC
     saveUploadedImages,
     resumeInterruptedSessions,
     scheduleAutoResume,
+    reapOrphanRuns,
+    shutdown,
   };
 }
 
@@ -2569,16 +4042,27 @@ function cleanWhisperTranscript(rawText, { rms } = {}) {
 
 module.exports = {
   createAgyCore,
+  isBackgroundSessionSource,
+  isBackgroundSession,
+  deriveCleanSessionTitle,
   shouldInjectClusterContext,
   isWaymarkWorkspace,
+  parseLeadingSlashCommand,
   buildEffectivePrompt,
   parseAgyUsageOutput,
   classifySessionAttention,
   extractAttentionSnippet,
+  resolveDefaultPushClickBaseUrl,
+  isValidNtfyViewUrl,
+  buildPocketCloudAppDeepLink,
+  wrapUrlForPocketCloudApp,
   normalizePushConfig,
+  sanitizeNtfyActions,
   sendNtfyNotification,
   shouldSendPushForAttention,
   buildPushPayloadForSession,
+  isRecoverableRunError,
+  readCompletedReplyFromTranscript,
   pcm16ToWavBuffer,
   computePcm16Stats,
   cleanWhisperTranscript,

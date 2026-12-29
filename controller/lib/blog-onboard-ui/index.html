@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Pocket Cloud · Blog Tier 1 Onboarding</title>
+  <link rel="stylesheet" href="./shared-ui/tokens.css" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="ob-header">
+    <div class="ob-header-inner">
+      <div>
+        <h1>Blog Tier 1 Onboarding</h1>
+        <p class="ob-sub">Complete signup/CAPTCHA in the open tabs, copy your Vault-backed credentials, and paste each API key below to enable automatic canonical cross-posting.</p>
+        <div class="ob-waymark-links">
+          <span id="checklistProgressPill" class="ob-pill">Setup: 0/10 done</span>
+          <a id="checklistSheetLink" class="ob-btn hidden" href="#" target="_blank" rel="noopener">Waymark Setup Checklist &nearr;</a>
+          <a id="workbenchSheetLink" class="ob-btn hidden" href="#" target="_blank" rel="noopener">Content Workbench &nearr;</a>
+          <a id="vaultSheetLink" class="ob-btn" href="#" target="_blank" rel="noopener">Password Vault &nearr;</a>
+        </div>
+      </div>
+      <div class="ob-email-box">
+        <span class="ob-email-label">Signup Email:</span>
+        <code id="signupEmailCode">blog@example.com</code>
+        <button type="button" id="copyEmailBtn" class="ob-btn">Copy Email</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="ob-main">
+    <section class="ob-grid" aria-label="Tier 1 platforms">
+      <article class="ob-card" id="card-bluesky">
+        <div class="ob-card-head">
+          <div>
+            <h2>1. Bluesky</h2>
+            <p class="ob-muted">ATProto rich link cards + cover thumbnail</p>
+          </div>
+          <span id="status-bluesky" class="ob-pill">Checking&hellip;</span>
+        </div>
+        <div class="ob-actions-row">
+          <button type="button" class="ob-btn" data-copy-pass="bluesky">Copy Generated Password</button>
+          <a class="ob-btn" href="https://bsky.app" target="_blank" rel="noopener">Open Bluesky &nearr;</a>
+          <a class="ob-btn" href="https://bsky.app/settings/app-passwords" target="_blank" rel="noopener">App Passwords &nearr;</a>
+        </div>
+        <form id="form-bluesky" class="ob-form">
+          <div class="ob-field">
+            <label for="bluesky-handle">Bluesky Handle</label>
+            <input id="bluesky-handle" type="text" class="ob-input" placeholder="e.g. swiftirons.bsky.social" autocomplete="off" required />
+          </div>
+          <div class="ob-field">
+            <label for="bluesky-token">Bluesky App Password</label>
+            <input id="bluesky-token" type="password" class="ob-input" placeholder="xxxx-xxxx-xxxx-xxxx" autocomplete="off" required />
+          </div>
+          <button type="submit" class="ob-btn ob-btn-primary">Save to Vault &amp; Verify</button>
+        </form>
+      </article>
+
+      <article class="ob-card" id="card-devto">
+        <div class="ob-card-head">
+          <div>
+            <h2>2. Dev.to</h2>
+            <p class="ob-muted">Full Markdown cross-post with canonical_url</p>
+          </div>
+          <span id="status-devto" class="ob-pill">Checking&hellip;</span>
+        </div>
+        <div class="ob-actions-row">
+          <button type="button" class="ob-btn" data-copy-pass="devto">Copy Generated Password</button>
+          <a class="ob-btn" href="https://dev.to/enter?state=new-user" target="_blank" rel="noopener">Open Signup &nearr;</a>
+          <a class="ob-btn" href="https://dev.to/settings/extensions" target="_blank" rel="noopener">API Keys &nearr;</a>
+        </div>
+        <form id="form-devto" class="ob-form">
+          <div class="ob-field">
+            <label for="devto-token">Dev.to (Forem) API Key</label>
+            <input id="devto-token" type="password" class="ob-input" placeholder="Paste generated Forem API key" autocomplete="off" required />
+          </div>
+          <button type="submit" class="ob-btn ob-btn-primary">Save to Vault &amp; Verify</button>
+        </form>
+      </article>
+
+      <article class="ob-card" id="card-hashnode">
+        <div class="ob-card-head">
+          <div>
+            <h2>3. Hashnode</h2>
+            <p class="ob-muted">GraphQL cross-post with originalArticleURL</p>
+          </div>
+          <span id="status-hashnode" class="ob-pill">Checking&hellip;</span>
+        </div>
+        <div class="ob-actions-row">
+          <button type="button" class="ob-btn" data-copy-pass="hashnode">Copy Generated Password</button>
+          <a class="ob-btn" href="https://hashnode.com/onboard" target="_blank" rel="noopener">Open Signup &nearr;</a>
+          <a class="ob-btn" href="https://hashnode.com/settings/developer" target="_blank" rel="noopener">Developer Token &nearr;</a>
+        </div>
+        <form id="form-hashnode" class="ob-form">
+          <div class="ob-field">
+            <label for="hashnode-token">Hashnode Personal Access Token</label>
+            <input id="hashnode-token" type="password" class="ob-input" placeholder="Paste PAT from hashnode.com/settings/developer" autocomplete="off" required />
+          </div>
+          <div class="ob-field">
+            <label for="hashnode-pubid">Publication ID (optional — auto-detected)</label>
+            <input id="hashnode-pubid" type="text" class="ob-input" placeholder="Auto-detected from your Hashnode blog" autocomplete="off" />
+          </div>
+          <button type="submit" class="ob-btn ob-btn-primary">Save to Vault &amp; Verify</button>
+        </form>
+      </article>
+    </section>
+
+    <section class="ob-card ob-launch-bar" aria-label="IndexNow verification">
+      <div class="ob-launch-head">
+        <div>
+          <h2>4. IndexNow Search Verification</h2>
+          <p class="ob-muted">Generate or verify your <code>INDEXNOW_KEY</code> file on <code>your domain</code> for instant Bing, DuckDuckGo, and Yandex indexing.</p>
+        </div>
+        <div class="ob-actions-row">
+          <span id="status-indexnow" class="ob-pill">Checking&hellip;</span>
+          <button type="button" id="setupIndexNowBtn" class="ob-btn">Setup / Verify IndexNow Key</button>
+        </div>
+      </div>
+      <div id="indexNowStatusMsg" class="ob-muted"></div>
+    </section>
+
+    <section class="ob-card ob-launch-bar" aria-label="Cross-post trigger">
+      <div class="ob-launch-head">
+        <div>
+          <h2>Ready to Syndicate</h2>
+          <p class="ob-muted">Once 1 or more platforms are connected, cross-post your two newest Waymark blog articles immediately.</p>
+        </div>
+        <button type="button" id="crossPostLatestBtn" class="ob-btn ob-btn-primary">Cross-Post Latest 2 Articles Now</button>
+      </div>
+      <div id="crossPostResults" class="ob-results"></div>
+    </section>
+  </main>
+
+  <script src="./shared-ui/dom.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

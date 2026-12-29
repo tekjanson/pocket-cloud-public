@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "command-bus-policy",
+      "user_intent": "Enforce surface privacy ceilings and critical-device confirmation guards before any command executes",
+      "trigger": "command.evaluate_policy",
+      "steps": [
+        "validate:resolve_surface_privacy_rank_and_required_privacy",
+        "validate:detect_critical_targets_and_safety_level",
+        "emit:return_allow_deny_403_or_confirm_409_decision"
+      ],
+      "outcome": "Household surfaces cannot run private/admin commands and critical outlets require confirmCritical"
+    }
+  ]
+}

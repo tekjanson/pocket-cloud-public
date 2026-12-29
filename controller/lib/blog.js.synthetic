@@ -1,0 +1,16 @@
+{
+  "workflows": [
+    {
+      "id": "clusterctl-blog-publish-promote",
+      "user_intent": "Preflight, publish, announce, syndicate, backfill, sync Waymark setup/workbench sheets, verify, and generate launch kits for Waymark public blog posts",
+      "trigger": "blog:handle_blog_command",
+      "steps": [
+        "read:waymark_public_blog_sheet_and_resolve_selection",
+        "preflight:cover_photo_http200_and_doc_anyone_reader",
+        "update:sheet_status_published_and_sync_knowledge_graph",
+        "promote:waymark_notify_site_pulse_syndication_tier1_backfill_and_workbench_sync"
+      ],
+      "outcome": "Repeatable blog publishing, staggered Tier 1 syndication, and Waymark Content Workbench tracking across Waymark and Pocket Cloud"
+    }
+  ]
+}

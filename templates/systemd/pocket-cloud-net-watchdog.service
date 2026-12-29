@@ -1,0 +1,11 @@
+[Unit]
+Description=Pocket Cloud Root Network & Tailscale Self-Healing Watchdog
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pocket-cloud-net-watchdog
+TimeoutStartSec=45
+StandardOutput=journal
+StandardError=journal

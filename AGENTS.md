@@ -1,6 +1,6 @@
 # AGENTS.md — Android Compute Cluster Operations & Self-Healing Runbook
 
-This repository powers an unrooted Android compute cluster (`http://pocket-cloud.local:8080`) built on Termux + `runit` (`cluster-agent`), Tailscale mesh VPN, and `ClusterBridge` (Android companion APK + encrypted BLE L2CAP/RFCOMM mesh).
+This repository powers an unrooted Android compute cluster (`http://pocket-cloud.local:8080`) built on Termux + `runit` (`cluster-agent`), Tailscale mesh VPN, and `ClusterBridge` (Android companion APK + encrypted BLE L2CAP/RFCOMM mesh). The Pocket Cloud AI assistant and voice copilot across Pocket Call and connected surfaces is named **Polly** (**Polly Pocket Cloud**).
 
 ---
 
@@ -16,7 +16,7 @@ This repository powers an unrooted Android compute cluster (`http://pocket-cloud
 | Check fleet status | `./scripts/clusterctl status [--json]` | `cluster_status` |
 | Unlock / pair browser & iPhone session | `./scripts/clusterctl auth [pair\|pin\|link\|status\|token]` | — |
 | Offline Local Root CA & cluster HTTPS (`:8443`) | `./scripts/clusterctl tls [setup\|renew\|status]` (`http://pocket-cloud.local:8080/trust-ca`) | — |
-| Air-gapped Waymark Secret Vault | `./scripts/clusterctl secrets [status\|list\|init\|set-key\|encrypt-sheet\|sync\|run]` | — |
+| Air-gapped Waymark & optional LastPass Secret Vault | `./scripts/clusterctl secrets [status\|list\|lastpass\|init\|set-key\|encrypt-sheet\|sync\|run]` | — |
 | Sync inventory, SSH config & `peers.json` | `./scripts/clusterctl sync` | `cluster_sync` |
 | Diagnose & auto-heal drift/outages | `./scripts/clusterctl doctor --fix` | `cluster_doctor` |
 | Reap leaked processes & prune caches | `./scripts/clusterctl cleanup [node\|all] [--include-prev]` | `cluster_cleanup` |
@@ -28,7 +28,11 @@ This repository powers an unrooted Android compute cluster (`http://pocket-cloud
 | Run shell commands / workloads | `clusterctl exec`, `broadcast`, `dispatch` | `node_exec`, `cluster_broadcast`, `cluster_dispatch` |
 | Manage `runit` services & logs | `clusterctl service`, `logs`, `deploy` | `node_service`, `node_logs`, `node_deploy`, `node_files` |
 | Host multiple web apps (e.g. Waymark) | `./scripts/clusterctl apps list\|deploy\|bump\|restart\|rollback` *(auto-bumps patch semver on deploy unless `--no-bump`)* | `cluster_apps` |
-| Query Knowledge Graph & run cached actions | `./scripts/clusterctl graph [summary\|sync\|query\|neighbors\|impact\|audit\|versions\|growth\|questions\|accept\|dismiss\|curate\|resolve\|run]` | `cluster_graph` |
+| Repeatable Waymark blog publishing & promotion | `./scripts/clusterctl blog [list\|status\|connect\|onboard\|publish\|promote\|backfill]` *(preflight, Waymark Setup Checklist & Content Workbench, Tier 1 Bluesky/Dev.to/Hashnode Vault cross-post, Public Social, WebSub/IndexNow/Ping-O-Matic/Feedly, Launch Kits)* | — |
+| Ramble-to-YouTube Video Studio & GPU voice cloning (`:4700`) | `./scripts/clusterctl video [status\|list\|create\|voices\|render\|feedback\|revise\|github\|daily\|publish\|workbench-sync]` (`http://pocket-cloud.local:8080/video-studio/`) | `cluster_video` |
+| **3D / CAD / print-a-thing requests (MANDATORY — see CAD rule below)** | `./scripts/clusterctl apps` → CAD Studio `http://pocket-cloud.local:8080/cad-studio/` (build123d → STL/STEP/GLB + preview) | `cluster_cad` (`list\|get\|create\|update\|build`) |
+| Query Knowledge Graph & run cached actions | `./scripts/clusterctl graph [summary\|sync\|context-sync\|query\|neighbors\|impact\|audit\|versions\|growth\|questions\|accept\|dismiss\|curate\|resolve\|run]` | `cluster_graph` |
+| Waymark-to-Drive shared AI context sync (Gemini) | `./scripts/clusterctl graph context-sync [status\|preview\|run] [--dry-run\|--force\|--no-docs\|--no-sheets]` (or `./scripts/sync-gemini-context.sh`; hourly `pocket-cloud-context-sync.timer`) | `cluster_graph` (`context_sync`, `context_sync_status`) |
 | Unified cluster media, Disc Caster & resume | `./scripts/clusterctl media [status\|sessions\|progress\|targets\|play\|control\|switch-target]` | `cluster_media` |
 | Whole-house Google Cast speakers & intercom (`:3600`) | `./scripts/clusterctl sound [status\|speakers\|discover\|play\|volume\|mute\|stop\|announce]` (`http://pocket-cloud.local:8080/sound-caster/`) | `cluster_sound` |
 | On-device Android Vision & Photo Gen Lab (`:3700`) | `./scripts/setup-android-ai.sh [--all\|--node ID]` (`http://pocket-cloud.local:8080/vision-lab/`) | `cluster_apps` |
@@ -36,11 +40,12 @@ This repository powers an unrooted Android compute cluster (`http://pocket-cloud
 | Stadia Bluetooth gamepad router | `./scripts/clusterctl gamepad [status\|targets\|route\|mode\|pair\|test\|deploy]` | `cluster_gamepad` |
 | Dynamic Game Caster web app (`:3400`) | `./scripts/clusterctl apps deploy game-caster` (`http://pocket-cloud.local:8080/game-caster/`) | `cluster_apps` |
 | Unified Media Caster TV remote & streaming (`:3900`) | `./scripts/setup-media-caster.sh && ./scripts/clusterctl apps deploy media-caster` (`http://pocket-cloud.local:8080/media-caster/`) | `cluster_apps` |
+| Even Realities G2 EvenHub app (`dev.pocketcloud.evencaster`) | `./scripts/deploy-evenhub.sh [--bump] "<changelog>"` (packs `.ehpk`, uploads & promotes to EvenHub `beta`; MUST run alongside `apps deploy even-caster` whenever `apps/even-caster/evenhub/` changes) | — |
 | Smart home rooms, Z2M devices & critical guards | `./scripts/clusterctl home [overview\|rooms\|room\|devices\|control\|lock-all\|media]` | `cluster_home` |
 | Register AGY MCP tools & verify skills | `./scripts/install-agy-tools.sh [--dry-run] [--skip-sync]` | — |
+| Democracy.io Civic Voice CLI & stance bank (`https://github.com/tekjanson/pocket-cloud-civic-voice`) | `./scripts/clusterctl civic [status\|init\|reps\|topics\|campaigns\|stance\|digest\|prepare\|history\|install]` | `civic-voice` |
 | MQTT traffic recorder & AI usage profile | `./scripts/clusterctl mqtt-profile [status\|summary\|context\|events\|topics\|synthesize]` | `cluster_mqtt_profile` |
 | Live cluster-plug Zigbee2MQTT power telemetry | `./scripts/clusterctl energy [refresh\|config]` | `cluster_energy` |
-| Brainstorm ideas & headless comments | `./scripts/clusterctl ideas [list\|add\|comment\|status]` | `cluster_ideas` |
 | Shared AGY chat & headless worker queue | `./scripts/clusterctl agy [info\|ask\|queue\|sessions]` | `cluster_agy` |
 | AI Self-Healing Guardian pipeline | `./scripts/clusterctl guardian [status\|run\|config\|accept]` | `cluster_guardian` |
 | Pocket Cloud On The Go (hotspot / USB tether) | `./scripts/clusterctl travel [status\|prepare <node>\|usb]` | — |
@@ -57,12 +62,45 @@ This repository powers an unrooted Android compute cluster (`http://pocket-cloud
 
 ---
 
+## CAD Studio First (Mandatory, Model-Independent)
+
+- **Any request to design, model, or 3D-print something (boxes, mounts, cases, covers, jigs, props, STL/STEP)** MUST go through Pocket Cloud **CAD Studio** (`cluster_cad` MCP tool / `apps/cad-studio`, build123d). This applies equally to every agent and model (AGY, Codex, Claude, Gemini, …) — it is not the model's choice.
+- Read `.agents/skills/pocket-cloud-cad/SKILL.md` first and follow it: `list` → `create`/`update` with a parametric `model.py` (`build(params)`, `colorParts` for multicolor, `parts` for multi-piece) → `build` → inspect `preview.png`/metrics → report.
+- **Print-ready & assemblable is part of done:** split designs into support-free printable pieces with pegs/sockets using `print_kit` (`apps/cad-studio/lib/print-kit.py`), return a `dfm` audit from `model.py`, and pass `node scripts/cad-print-check.js <projectId>` before reporting. Template: `apps/cad-studio/presets/tree-power-strip-present/`.
+- **Never** hand-write OpenSCAD/CadQuery/raw STL, install other CAD tools, or drop CAD files into the repo as a substitute. If CAD Studio is unreachable, report the blocker instead of falling back.
+
+---
+
+## Knowledge Graph First (Mandatory Agent Workflow)
+
+- **Always query the Knowledge Graph before acting** when locating Waymark sheets (primary linker, blog, roadmaps/workboards, vaults, floorplans, trackers) or reasoning about cluster apps, hosts, rooms, devices, and shared-library blast radius:
+  - MCP: `cluster_graph` (`summary`, `query`, `neighbors`, `impact`, `sync`, `audit`, `versions`)
+  - CLI: `./scripts/clusterctl graph query <term>` / `neighbors <nodeId>` / `summary` / `sync`
+- **Never invent or create duplicate Waymark blogs, roadmaps, or linker sheets** when one already exists in the Knowledge Graph — inspect the primary linker node (`query primary-linker` + `neighbors`) first.
+- **Keep the Knowledge Graph & Roadmaps current:** After shipping major features, adding apps, or updating Waymark sheets/roadmaps, run `./scripts/clusterctl graph sync` and update the relevant Waymark roadmap/workboard tracked in the graph.
+- **Waymark-to-Drive Shared AI Context Sync (Gemini):**
+  - **When & how to run:** After shipping major features, adding/deploying apps, changing `shared/*` libraries, or updating Waymark roadmaps/workboards, run `./scripts/clusterctl graph sync && ./scripts/clusterctl graph context-sync run` (or MCP `cluster_graph(action: "sync")` then `cluster_graph(action: "context_sync")`, or `./scripts/sync-gemini-context.sh` to run `graph code index` → `graph sync` → `graph context-sync run` under `flock`). It also runs automatically every hour via the user systemd timer `pocket-cloud-context-sync.timer`.
+  - **Deterministic & idempotent in-place updates:** Compiles deterministically from the Knowledge Graph, `code-graph.db`, `apps/catalog.json`, and sibling repos into 6 bounded Google Docs (`00`–`05`, including `00 — README: Gemini Self-Configuration Guide`, ≤30 KB each) and 3 native Waymark sheets (`Pocket Cloud — AI Context Hub`, `Pocket Cloud — Projects & Architecture Index`, `Pocket Cloud — Brainstorm Inbox`). Preserves Drive file IDs in place (`PATCH` / sheet rewrite) and SHA-256 diffs every artifact so unchanged runs perform zero writes (state in `~/.cluster/gemini-context-sync.json`).
+  - **Brainstorm Inbox read-back & anti-echo:** `Pocket Cloud — Brainstorm Inbox` is seeded once when empty and never overwritten by sync; user/Gemini cards added there are ingested back into the Knowledge Graph on `clusterctl graph sync`, while anti-echo filtering skips the generated `00`–`05` Context Docs.
+  - **Private Drive folder privacy invariant:** All 9 files live exclusively inside the private Google Drive folder `"Pocket Cloud — Shared AI Context"` and MUST NEVER be linked from the public `primary-linker` sheet (`waymark_community`). Fail-closed redaction & audit strip `vault` scope, `person`/`identity`/`contact` nodes, secrets, and PII before any upload.
+
+---
+
+## Waymark-First Template Reuse (Mandatory Workflow)
+
+- **Always reuse native Waymark templates before building custom trackers or UIs:** Before creating custom checklists, trackers, guides, vaults, social walls, or workflow boards, inspect native Waymark templates (`checklist`, `tracker`, `guide`, `marketing`, `passwords`, `social`, `blog`, `kanban`, `linker`) and existing Knowledge Graph sheets, and store operational state in native Waymark sheets wherever possible.
+- Keep private operational sheets (e.g., `SwiftIrons Blog Syndication Setup`, `SwiftIrons Blog Content Workbench`, `Pocket Cloud Vault`, and `"Pocket Cloud — Shared AI Context"` sheets: `AI Context Hub`, `Projects & Architecture Index`, `Brainstorm Inbox`) out of the public `primary-linker` sheet (`waymark_community`).
+
+---
+
 ## Code & App Pattern Laws (Full Rules: `.github/instructions/pocket-cloud-laws.instructions.md`)
 
 1. **Canonical app & control-plane layout:** Every native app in `apps/<name>/` uses `package.json`, `server.js`, `lib/shared-loader.js`, `public/{index.html,styles.css,app.js}`, and `test/verify.test.js`; the cluster UI uses `agent/public/{index.html,styles.css,app.js}`. Never create single-file HTML monoliths, inline `style=` attributes, `<button>` without `type=`, unlabeled form controls, or copy-paste `tls-cert.js` / `shared-loader.js`.
 2. **Backend foundation (`shared/app-kit`):** Zero npm dependencies. Every native app's `server.js` loads `shared/app-kit` via `loadShared("app-kit")` for `sendJson` (security headers + gzip), `readJsonBody`, `stripBasePath`, and `/shared-ui/*` + static serving.
 3. **Frontend foundation (`shared/ui-kit`):** Every app's `public/index.html` links `./shared-ui/tokens.css` before `./styles.css`, loads `./shared-ui/dom.js` (or `dom.mjs`) for `esc()` / `el()` / `copyTextToClipboard()`, and uses `<h1>` cleanly once per document.
 4. **Verification:** Run `make test`, `make gates` (runs `audit-repo.js` + `interaction-audit.js` + `cbg`/`dbg`/`drift`/`sbg --strict`), and `make smoke` after changes (`.githooks/pre-commit` enforces `node scripts/audit-repo.js`). Use `./scripts/clusterctl scaffold` for new apps.
+5. **EvenHub `.ehpk` Release Requirement:** Deploying the backend (`./scripts/clusterctl apps deploy even-caster`) does NOT push the standalone EvenHub package to glasses users. Whenever `apps/even-caster/evenhub/` is modified, bump `apps/even-caster/evenhub/app.json` version and run `./scripts/deploy-evenhub.sh "<changelog>"` (or pass `--bump`) so the new `.ehpk` is packed, uploaded, and promoted to EvenHub `beta`.
+6. **Standard 2D Animation Pattern (Mandatory for All 2D Video Studio Stages):** Every 2D animated character scene in `apps/video-studio` MUST use the **Universal 2.5D Living Animation + Protagonist Micro-Story + Coupled Whole-Body Physics & Articulated IK Engine**: `lib/articulation-engine.js` (`ANATOMY_BLUEPRINTS` with curved multi-segment spines, `medium`, and canonical Z-order `far < torso < spine-tail < near`, `buildAnatomySheetPrompt`, `validateRigManifest`) + `scripts/anatomy-slicer.py` (auto-slices standardized `2×2` `#00FF00` anatomy sheets into Z-layered rounded-socket parts, curvature-aware elbow/knee fitting with `restBendDir`/`restKneeDeg`, `<name>-rig.json`, and 4-pose `<name>-rig-qa.png`) + optional `scripts/gpu-lookdev.py` (GPU host `RealESRGAN 2×` + `Depth-Anything-V2` normal maps → `<name>-rig-hd.json`) + `lib/physics-coupling.js` (`MEDIUM_PROFILES`, `deriveKinematics`, `stepWholeBodyPhysics` for ground/air/water coupling) + `lib/physics-fluidity.js` (6-pillar `movementFluidityScore` + `vis-rigid-torso-puppet`/`vis-unphysical-posture`/`vis-foot-skating`/`vis-disconnected-body-part`/`vis-stiff-limb-stick`/`vis-limb-overextended`/`vis-limb-reverse-bend`) + `lib/craft-soul-score.js` (6-pillar `craftSoulScore`: `snappyTiming`, `tactileBoil`, `facialActing`, `overshootSettle`, `shotRhythm`, `focalReadability`, opt-in via `enforceCraftSoul` and correlated in `lib/video-learning-graph.js`) + `lib/cute-paper-engine.js` (reusable 2-creature Cute Paper-Cut VS stage & storyboard builder: proper `voice` + `captions.burnIn: true` `shorts-pop`, zero 9:16 promo outro, multi-mood washes, `StageKit.renderComicSpeedLines`/`renderComicSteamBlast`/`renderComicCutawayBubble`) + `lib/paper-story-engine.js` (reusable heartwarming Paper-Craft story Shorts builder: `paintedEyes` preserving painted storybook faces, `renderPaperSnowfall` cut-paper snow & golden bokeh, carried props, warm golden bloom swell, cloned narrator voice, burned-in `shorts-pop` captions) + `scripts/scene-slicer.py` (multi-surface sloped `floorCurve` maps + occluders + feathered `groundTufts` + biome lighting), `lib/rig-archetypes.js` (`RIG_ARCHETYPES`, `TEMPERAMENTS`, `BIOME_PRESETS`), `StageKit.createArticulatedCreature`/`stepArticulatedCreature` (single-canvas unified WebGL2 multi-layer skinning + hinge-crisp `ik-leg` weights + seamless thick-outline socket melting + scene color/atmosphere `blending` + Cute Paper-Cut `craft` boil/paper-rim uniforms + parent-bone rotation inheritance + volume-preserving squash-and-stretch + normal-map lighting + geodesic weights), `stepPaperCadence`, `stepOvershootSpring`, `stepExpression` (head-pinned 6-state cute faces with `jawDropMouth` & `celebrateSparkles`), `renderComicSpeedLines`, `renderComicSteamBlast` (muzzle puff + multi-lobe organic cloud + starburst badge), `renderComicCutawayBubble` (overshoot science infographic card), `createSceneLightSampler`/`sampleSceneLight`, `stepFootShadows`, `solveIK2Bone`, `createGaitSolver`/`stepArticulatedGait` (scrub-safe 4-phase ground foot-planting), `createSpringChain`/`stepSpringChain`, `createSkinnedActor`/`stepSkinnedActor`, `createLifeController`/`stepLifeController` (`recordTelemetry: false` on `-alt` dual-pose rigs), `stepLocomotion` (`gaitBones`), `turnScaleX`, `stepDualPoseActor`, `stepEyeLife`, `stepBiomeAtmosphere`, and `lib/story-agents.js` + `StageKit.createStoryAgent`/`stepStoryAgent`/`aimHeadAt`/`stepWorldProp` so **every foreground AND background entity is the protagonist of its own visible goal-driven micro-story**. Enforce with `lifeRules: { enforce: true, enforceJointArticulation: true, enforcePinLock: true, enforceSpatialGrounding: true, enforceAllCastFullMotion: true, enforceCharacterArcs: true, enforcePhysicsFluidity: true, minFluidityScore: 76, enforceCraftSoul: true }`. Do NOT use deprecated flat `stepSpriteActor` cardboard slides, `art-*` character templates, or removed loose-bbox slicers (`rig-slicer.py`, `rig-band-slicer.py`).
 
 ---
 

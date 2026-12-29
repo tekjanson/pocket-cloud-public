@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "agent-harness-codex-driver",
+      "user_intent": "Translate Pocket Cloud agent requests into OpenAI Codex CLI exec arguments and JSONL stream events",
+      "trigger": "harness.codex_driver",
+      "steps": [
+        "validate:resolve_codex_binary_and_build_exec_args",
+        "external:parse_codex_jsonl_stream_and_schema_output",
+        "emit:normalized_harness_events_and_thread_ids"
+      ],
+      "outcome": "OpenAI Codex CLI integrates cleanly as a hot-swappable Pocket Cloud agent harness"
+    }
+  ]
+}

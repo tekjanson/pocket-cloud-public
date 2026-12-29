@@ -1,0 +1,16 @@
+{
+  "workflows": [
+    {
+      "id": "blog-waymark-sheets-sync",
+      "user_intent": "Ensure and synchronize the Waymark Setup Checklist and Content Workbench spreadsheets with verified blog syndication state",
+      "trigger": "blog:ensure_and_sync_waymark_sheets",
+      "steps": [
+        "ensure:waymark_checklist_and_workbench_spreadsheets_idempotently",
+        "sync:verified_tier1_and_indexnow_steps_to_checklist",
+        "sync:crossposts_and_community_queue_to_content_workbench",
+        "verify:indexnow_key_file_endpoint"
+      ],
+      "outcome": "Operational setup progress and cross-posting history live inside native Waymark checklist and marketing workbench sheets"
+    }
+  ]
+}

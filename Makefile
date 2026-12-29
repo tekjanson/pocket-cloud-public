@@ -15,6 +15,9 @@ gates: ## Run Pocket Cloud audit + optional external strict gates (cbg, dbg, dri
 smoke: ## Run headless Chromium Playwright UI smoke suite across all apps
 	node scripts/ui-smoke.mjs
 
+eval-g2: ## Run live E2E LLM + Knowledge Graph evals for Even G2 Polly Call & KG Co-Pilot
+	node scripts/run-g2-eval.js --strict
+
 scaffold: ## Scaffold a new pattern-compliant app (NAME=... PORT=...)
 	@test -n "$(NAME)" && test -n "$(PORT)" || { echo "Usage: make scaffold NAME=my-app PORT=3900"; exit 1; }
 	node scripts/scaffold-app.js $(NAME) --port $(PORT)

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<settings>
+  <category label="Pocket Cloud">
+    <setting id="cluster_url" type="text" label="Local Agent Proxy URL" default="http://127.0.0.1:8080"/>
+    <setting id="fallback_url" type="text" label="Cluster VIP Fallback URL" default="http://pocket-cloud.local:8080"/>
+    <setting id="node_id" type="text" label="This TV Node ID (blank = auto)" default=""/>
+    <setting id="room_id" type="text" label="Home Hub Room ID (blank = auto)" default=""/>
+    <setting id="other_tv_id" type="text" label="Other TV Node ID (blank = auto)" default=""/>
+  </category>
+</settings>

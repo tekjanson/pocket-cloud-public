@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "knowledge-graph-sqlite-fts5-index",
+      "user_intent": "Maintain a WAL-mode SQLite FTS5 sidecar index for fast hybrid search over Knowledge Graph nodes and edges",
+      "trigger": "sqlite-index:rebuild_or_search",
+      "steps": [
+        "open:sqlite_wal_database_and_ensure_fts5_tables",
+        "sync:atomic_transaction_from_graph_state",
+        "query:bm25_ranked_nodes_filtered_by_namespace_and_privacy"
+      ],
+      "outcome": "Sub-millisecond full-text retrieval over thousands of graph nodes without blocking JSON portability"
+    }
+  ]
+}

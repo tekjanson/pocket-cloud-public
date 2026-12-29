@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "ai-eval-report",
+      "user_intent": "Aggregate eval run metrics, write git-ignored scorecards, compare A/B runs, and promote human feedback into golden eval cases",
+      "trigger": "eval.save_and_compare_runs",
+      "steps": [
+        "transform:compute_suite_latency_and_dimension_summaries",
+        "emit:write_json_jsonl_and_markdown_review_artifacts",
+        "validate:compute_pairwise_win_rate_and_regression_deltas"
+      ],
+      "outcome": "Every eval iteration produces durable side-by-side metrics and human review packs"
+    }
+  ]
+}

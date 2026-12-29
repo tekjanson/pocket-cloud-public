@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "knowledge-graph-temporal-relevance",
+      "user_intent": "Assign temporal decay classes, relevance scores, and lifecycle states across all Knowledge Graph nodes",
+      "trigger": "temporal:apply_temporal_scoring",
+      "steps": [
+        "classify:evergreen_living_periodic_or_event_bound_temporal_class",
+        "compute:age_and_year_aware_relevance_score_and_lifecycle",
+        "attach:temporal_attrs_non_destructively_for_ranking_and_filtering"
+      ],
+      "outcome": "Stale event-bound items automatically cool to historical while evergreen records remain active at full relevance"
+    }
+  ]
+}

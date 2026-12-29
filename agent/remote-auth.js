@@ -384,6 +384,81 @@ function createRemoteAuth({ clusterDir = path.join(os.homedir(), ".cluster"), fi
     return crypto.timingSafeEqual(a, b);
   }
 
+  function signDeviceTokenValue(scope, expUnix, nonce) {
+    return crypto
+      .createHmac("sha256", state.cookieSecret)
+      .update(`pc-device-v1:${state.sessionEpoch}:${scope}:${expUnix}:${nonce}`)
+      .digest("hex");
+  }
+
+  function issueDeviceToken({ scope = "even-caster", ttlSec = 90 * 86400, nowMs = Date.now() } = {}) {
+    loadIfChanged();
+    const cleanScope = String(scope || "").trim().toLowerCase();
+    if (!/^[a-z0-9-]+$/.test(cleanScope)) {
+      throw Object.assign(new Error("Invalid device token scope"), { statusCode: 400 });
+    }
+    const maxTtl = cleanScope === "google-smarthome-refresh" ? 10 * 365 * 86400 : 365 * 86400;
+    const safeTtl = Math.max(300, Math.min(maxTtl, Math.round(Number(ttlSec) || 90 * 86400)));
+    const expUnix = Math.floor(nowMs / 1000) + safeTtl;
+    const nonce = crypto.randomBytes(12).toString("hex");
+    const sig = signDeviceTokenValue(cleanScope, expUnix, nonce);
+    return {
+      token: `pcg2.${cleanScope}.${expUnix}.${nonce}.${sig}`,
+      scope: cleanScope,
+      expiresAt: new Date(expUnix * 1000).toISOString(),
+    };
+  }
+
+  function inspectRawDeviceToken(rawToken, { requiredScope = "even-caster", nowMs = Date.now() } = {}) {
+    loadIfChanged();
+    if (!isConfigured() || !state.cookieSecret || !state.sessionEpoch) {
+      return { ok: false, reason: "not_configured" };
+    }
+    const cleanToken = String(rawToken || "").trim();
+    if (!cleanToken) {
+      return { ok: false, reason: "missing" };
+    }
+    const parts = cleanToken.split(".");
+    if (parts.length !== 5 || parts[0] !== "pcg2") {
+      return { ok: false, reason: "malformed" };
+    }
+    const [, scope, expStr, nonce, sig] = parts;
+    if (scope !== requiredScope) {
+      return { ok: false, reason: "wrong_scope" };
+    }
+    const expUnix = Number(expStr);
+    if (!Number.isInteger(expUnix) || !/^[a-f0-9]{24}$/i.test(nonce) || !/^[a-f0-9]{64}$/i.test(sig)) {
+      return { ok: false, reason: "malformed" };
+    }
+    if (expUnix <= Math.floor(nowMs / 1000)) {
+      return { ok: false, reason: "expired" };
+    }
+    const expected = signDeviceTokenValue(scope, expUnix, nonce);
+    const a = Buffer.from(sig, "hex");
+    const b = Buffer.from(expected, "hex");
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return { ok: false, reason: "invalid_signature" };
+    }
+    return { ok: true, scope, expUnix };
+  }
+
+  function verifyRawDeviceToken(rawToken, opts) {
+    return inspectRawDeviceToken(rawToken, opts).ok;
+  }
+
+  function inspectDeviceToken(req, opts) {
+    const authHeader = String((req && req.headers && req.headers.authorization) || "").trim();
+    if (!authHeader.toLowerCase().startsWith("bearer ")) {
+      return { ok: false, reason: "missing" };
+    }
+    const rawToken = authHeader.slice(7).trim();
+    return inspectRawDeviceToken(rawToken, opts);
+  }
+
+  function verifyDeviceToken(req, opts) {
+    return inspectDeviceToken(req, opts).ok;
+  }
+
   function revokeAllSessions() {
     loadIfChanged();
     const now = new Date().toISOString();
@@ -416,13 +491,307 @@ function createRemoteAuth({ clusterDir = path.join(os.homedir(), ".cluster"), fi
     issueSessionCookie,
     buildClearCookieHeader,
     verifySessionCookie,
+    issueDeviceToken,
+    inspectRawDeviceToken,
+    verifyRawDeviceToken,
+    inspectDeviceToken,
+    verifyDeviceToken,
     revokeAllSessions,
+  };
+}
+
+const GOOGLE_OAUTH_FILENAME = "google-smarthome.json";
+const GOOGLE_REDIRECT_RE = /^https:\/\/oauth-redirect(?:-sandbox)?\.googleusercontent\.com\/r\/([a-z0-9][a-z0-9-]{2,63})$/;
+
+/**
+ * Manage Google Smart Home OAuth 2.0 client credentials and redirect validation.
+ * @param {object} [opts]
+ * @returns {object}
+ */
+function createGoogleOAuthStore({ clusterDir = path.join(os.homedir(), ".cluster"), filePath: explicitPath = null } = {}) {
+  const filePath = explicitPath || path.join(clusterDir, GOOGLE_OAUTH_FILENAME);
+  let lastMtimeMs = -1;
+
+  function normalizeAutoSyncIntervalHours(raw, fallback = 12) {
+    if (raw === undefined || raw === null || raw === "") return fallback;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return fallback;
+    const rounded = Math.round(n);
+    if (rounded === 0) return 0;
+    return Math.max(1, Math.min(168, rounded));
+  }
+
+  function makeEmptyState() {
+    return {
+      version: 1,
+      enabled: false,
+      clientId: "",
+      clientSecret: "",
+      projectId: "",
+      agentUserId: "",
+      homeGraphServiceAccountPath: "",
+      autoSyncIntervalHours: 12,
+      reportStateEnabled: true,
+      linked: true,
+      updatedAt: null,
+    };
+  }
+
+  let state = makeEmptyState();
+
+  function load(force = false) {
+    try {
+      if (!fs.existsSync(filePath)) {
+        if (lastMtimeMs !== 0) {
+          state = makeEmptyState();
+          lastMtimeMs = 0;
+        }
+        return state;
+      }
+      const st = fs.statSync(filePath);
+      if (!force && st.mtimeMs === lastMtimeMs) return state;
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (!parsed || typeof parsed !== "object") return state;
+      state = {
+        version: 1,
+        enabled: parsed.enabled !== false && Boolean(parsed.clientId && parsed.clientSecret),
+        clientId: typeof parsed.clientId === "string" ? parsed.clientId.trim() : "",
+        clientSecret: typeof parsed.clientSecret === "string" ? parsed.clientSecret.trim() : "",
+        projectId: typeof parsed.projectId === "string" ? parsed.projectId.trim() : "",
+        agentUserId: typeof parsed.agentUserId === "string" ? parsed.agentUserId.trim() : "",
+        homeGraphServiceAccountPath:
+          typeof parsed.homeGraphServiceAccountPath === "string" ? parsed.homeGraphServiceAccountPath.trim() : "",
+        autoSyncIntervalHours: normalizeAutoSyncIntervalHours(parsed.autoSyncIntervalHours, 12),
+        reportStateEnabled: parsed.reportStateEnabled !== false,
+        linked: parsed.linked !== false,
+        updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
+      };
+      lastMtimeMs = st.mtimeMs;
+    } catch {
+      // Keep last valid in-memory state if transient read error occurs
+    }
+    return state;
+  }
+
+  function saveAtomic() {
+    const dir = path.dirname(filePath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try {
+      fs.chmodSync(dir, 0o700);
+    } catch {}
+    const tmpPath = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(3).toString("hex")}`;
+    fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+    try {
+      fs.chmodSync(tmpPath, 0o600);
+    } catch {}
+    fs.renameSync(tmpPath, filePath);
+    try {
+      lastMtimeMs = fs.statSync(filePath).mtimeMs;
+    } catch {}
+  }
+
+  function isConfigured() {
+    load();
+    return Boolean(state.clientId && state.clientSecret);
+  }
+
+  function getStatus() {
+    load();
+    return {
+      configured: Boolean(state.clientId && state.clientSecret),
+      enabled: Boolean(state.enabled && state.clientId && state.clientSecret),
+      clientId: state.clientId || null,
+      hasClientSecret: Boolean(state.clientSecret),
+      projectId: state.projectId || "",
+      agentUserId: state.agentUserId || "",
+      homeGraphServiceAccountPath: state.homeGraphServiceAccountPath || "",
+      autoSyncIntervalHours: state.autoSyncIntervalHours,
+      reportStateEnabled: state.reportStateEnabled !== false,
+      linked: state.linked !== false,
+      updatedAt: state.updatedAt || null,
+    };
+  }
+
+  function getCredentials() {
+    load();
+    return {
+      configured: Boolean(state.clientId && state.clientSecret),
+      enabled: Boolean(state.enabled && state.clientId && state.clientSecret),
+      clientId: state.clientId || "",
+      clientSecret: state.clientSecret || "",
+      projectId: state.projectId || "",
+      agentUserId: state.agentUserId || "",
+      homeGraphServiceAccountPath: state.homeGraphServiceAccountPath || "",
+      autoSyncIntervalHours: state.autoSyncIntervalHours,
+      reportStateEnabled: state.reportStateEnabled !== false,
+      linked: state.linked !== false,
+      updatedAt: state.updatedAt || null,
+    };
+  }
+
+  function normalizeProjectId(raw) {
+    const clean = String(raw || "").trim();
+    if (!clean) return "";
+    if (!/^[a-z0-9][a-z0-9-]{2,63}$/.test(clean)) {
+      throw Object.assign(new Error("Invalid Google Home projectId (expected 3-64 lowercase alphanumeric/hyphen chars)"), {
+        statusCode: 400,
+      });
+    }
+    return clean;
+  }
+
+  function ensureConfigured({ projectId } = {}) {
+    load();
+    const now = new Date().toISOString();
+    let changed = false;
+    const next = { ...state, version: 1 };
+    if (!next.clientId) {
+      next.clientId = `pc-gh-${crypto.randomBytes(8).toString("hex")}`;
+      changed = true;
+    }
+    if (!next.clientSecret) {
+      next.clientSecret = crypto.randomBytes(32).toString("hex");
+      changed = true;
+    }
+    if (!next.agentUserId) {
+      next.agentUserId = `pocket-cloud-home-${crypto.randomBytes(6).toString("hex")}`;
+      changed = true;
+    }
+    if (!next.enabled) {
+      next.enabled = true;
+      changed = true;
+    }
+    if (projectId !== undefined) {
+      const cleanProjectId = normalizeProjectId(projectId);
+      if (cleanProjectId !== next.projectId) {
+        next.projectId = cleanProjectId;
+        changed = true;
+      }
+    }
+    if (changed || !fs.existsSync(filePath)) {
+      next.updatedAt = now;
+      state = next;
+      saveAtomic();
+    }
+    return getCredentials();
+  }
+
+  function rotateSecret() {
+    load();
+    const now = new Date().toISOString();
+    const base = isConfigured() ? state : ensureConfigured();
+    state = {
+      ...base,
+      version: 1,
+      enabled: true,
+      clientSecret: crypto.randomBytes(32).toString("hex"),
+      updatedAt: now,
+    };
+    saveAtomic();
+    return getCredentials();
+  }
+
+  function setProjectId(projectId) {
+    load();
+    const clean = normalizeProjectId(projectId);
+    const base = isConfigured() ? state : ensureConfigured();
+    state = {
+      ...base,
+      version: 1,
+      projectId: clean,
+      updatedAt: new Date().toISOString(),
+    };
+    saveAtomic();
+    return getStatus();
+  }
+
+  function setEnabled(enabled) {
+    load();
+    state = {
+      ...state,
+      version: 1,
+      enabled: Boolean(enabled),
+      updatedAt: new Date().toISOString(),
+    };
+    saveAtomic();
+    return getStatus();
+  }
+
+  function configureHomeGraph({ serviceAccountPath, projectId, autoSyncIntervalHours, reportStateEnabled } = {}) {
+    load();
+    const base = isConfigured() ? state : ensureConfigured();
+    const next = { ...base, version: 1 };
+    if (serviceAccountPath !== undefined) {
+      next.homeGraphServiceAccountPath = String(serviceAccountPath || "").trim();
+    }
+    if (projectId !== undefined) {
+      next.projectId = normalizeProjectId(projectId);
+    }
+    if (autoSyncIntervalHours !== undefined) {
+      next.autoSyncIntervalHours = normalizeAutoSyncIntervalHours(autoSyncIntervalHours, next.autoSyncIntervalHours);
+    }
+    if (reportStateEnabled !== undefined) {
+      next.reportStateEnabled = Boolean(reportStateEnabled);
+    }
+    next.updatedAt = new Date().toISOString();
+    state = next;
+    saveAtomic();
+    return getStatus();
+  }
+
+  function setLinked(linked) {
+    load();
+    state = {
+      ...state,
+      version: 1,
+      linked: Boolean(linked),
+      updatedAt: new Date().toISOString(),
+    };
+    saveAtomic();
+    return getStatus();
+  }
+
+  function verifyClient(clientId, clientSecret) {
+    load();
+    if (!state.enabled || !state.clientId || !state.clientSecret) return false;
+    return (
+      timingSafeTextEqual(clientId, state.clientId) &&
+      timingSafeTextEqual(clientSecret, state.clientSecret)
+    );
+  }
+
+  function isValidRedirectUri(rawUri) {
+    load();
+    const clean = String(rawUri || "").trim();
+    const m = clean.match(GOOGLE_REDIRECT_RE);
+    if (!m) return false;
+    if (state.projectId && m[1] !== state.projectId) return false;
+    return true;
+  }
+
+  load(true);
+
+  return {
+    filePath,
+    load,
+    isConfigured,
+    getStatus,
+    getCredentials,
+    ensureConfigured,
+    rotateSecret,
+    setProjectId,
+    setEnabled,
+    configureHomeGraph,
+    setLinked,
+    verifyClient,
+    isValidRedirectUri,
   };
 }
 
 module.exports = {
   MIN_PASSPHRASE_LEN,
   createRemoteAuth,
+  createGoogleOAuthStore,
   isHttpsRequest,
   parseCookies,
 };

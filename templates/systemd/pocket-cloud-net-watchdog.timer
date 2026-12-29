@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Pocket Cloud Root Network Watchdog every 60 seconds
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=60s
+RandomizedDelaySec=5s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

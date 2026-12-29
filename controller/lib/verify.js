@@ -5,6 +5,7 @@ const {
   REPO_ROOT,
   getClusterConfig,
   loadInventory,
+  isUserEndpoint,
   nodeRequest,
   resolveSshTarget,
   runSshCommand,
@@ -86,23 +87,40 @@ async function verifyCluster({ bt = false, failover = false, checkGit = true, lo
   const checks = [];
   const inv = loadInventory();
   const nodes = inv.nodes || [];
+  const workerNodes = nodes.filter((n) => !isUserEndpoint(n));
+  const endpointNodes = nodes.filter((n) => isUserEndpoint(n));
 
   checks.push(
     await runCheck("inventory_loaded", async () => {
       if (!nodes.length) throw new Error("inventory/nodes.json has 0 nodes");
-      return { count: nodes.length, ids: nodes.map((n) => n.id) };
+      return {
+        count: nodes.length,
+        workerCount: workerNodes.length,
+        endpointCount: endpointNodes.length,
+        ids: nodes.map((n) => n.id),
+      };
     })
   );
 
   const onlineStatuses = [];
+  const asleepEndpoints = [];
   checks.push(
     await runCheck("all_nodes_online", async () => {
-      for (const n of nodes) {
+      for (const n of workerNodes) {
         const r = await nodeRequest(n, "GET", "/api/status?refresh=1", null, { timeoutMs: 5000 });
         if (!r.ok || !r.data) throw new Error(`Node ${n.id} HTTP ${r.status}`);
         onlineStatuses.push({ node: n, via: r.via, status: r.data });
       }
-      return { online: onlineStatuses.length };
+      for (const n of endpointNodes) {
+        try {
+          const r = await nodeRequest(n, "GET", "/api/status?refresh=1", null, { timeoutMs: 2500, btFallback: false });
+          if (r.ok && r.data) onlineStatuses.push({ node: n, via: r.via, status: r.data });
+          else asleepEndpoints.push(n.id);
+        } catch {
+          asleepEndpoints.push(n.id);
+        }
+      }
+      return { onlineWorkers: workerNodes.length, onlineTotal: onlineStatuses.length, asleepEndpoints };
     })
   );
 
@@ -159,13 +177,17 @@ async function verifyCluster({ bt = false, failover = false, checkGit = true, lo
       });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const ov = await r.json();
-      if (ov.summary.onlineNodes !== nodes.length || ov.summary.totalCores <= 0) {
-        throw new Error(`Expected ${nodes.length} online nodes, got ${JSON.stringify(ov.summary)}`);
+      const onlineWorkers = ov.summary.onlineWorkerNodes ?? ov.summary.onlineNodes;
+      const offlineWorkers = ov.summary.offlineNodes ?? 0;
+      if (onlineWorkers < workerNodes.length || offlineWorkers > 0 || ov.summary.totalCores <= 0) {
+        throw new Error(`Expected ${workerNodes.length} online worker nodes, got ${JSON.stringify(ov.summary)}`);
       }
       initialLeaderId = (ov.ha && ov.ha.leaderNodeId) || ov.servedBy;
       return {
         servedBy: ov.servedBy,
         leader: initialLeaderId,
+        onlineWorkers,
+        asleepEndpoints: ov.summary.asleepNodes || 0,
         onlineNodes: ov.summary.onlineNodes,
         totalCores: ov.summary.totalCores,
       };
@@ -175,7 +197,7 @@ async function verifyCluster({ bt = false, failover = false, checkGit = true, lo
   checks.push(
     await runCheck("cross_node_details", async () => {
       const out = [];
-      for (const n of nodes) {
+      for (const n of workerNodes) {
         const r = await fetch(`http://pocket-cloud.local:8080/api/cluster/nodes/${encodeURIComponent(n.id)}/details`, {
           signal: AbortSignal.timeout(5000),
         });
@@ -184,7 +206,7 @@ async function verifyCluster({ bt = false, failover = false, checkGit = true, lo
         if (!d.ok || !d.online) throw new Error(`Details not online for ${n.id}`);
         out.push(n.id);
       }
-      return { verifiedNodes: out };
+      return { verifiedNodes: out, asleepEndpoints };
     })
   );
 
@@ -325,9 +347,28 @@ async function verifyCluster({ bt = false, failover = false, checkGit = true, lo
         }
         summary.push({
           nodeId: entry.node.id,
+          platform: "android",
           bridge: st.bridge.version,
           l2capPsm: st.bridge.bluetooth.l2capPsm,
           watchdog: wd.state,
+        });
+      }
+      const linuxStatuses = onlineStatuses.filter(
+        ({ node, status: st }) =>
+          (st.platform || node.platform) === "linux" &&
+          (st.serviceManager || node.serviceManager || "systemd-user") === "systemd-user"
+      );
+      for (const entry of linuxStatuses) {
+        const st = entry.status;
+        const wd = (st.services || []).find((s) => s.name === "watchdog");
+        if (!wd || wd.state !== "run") {
+          throw new Error(`pocket-cloud-watchdog not running on ${entry.node.id} (${wd ? wd.state : "missing"})`);
+        }
+        summary.push({
+          nodeId: entry.node.id,
+          platform: "linux",
+          watchdog: wd.state,
+          tier2Installed: Boolean(st.watchdog && st.watchdog.tier2Installed),
         });
       }
       return summary;

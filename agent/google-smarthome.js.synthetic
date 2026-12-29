@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "fulfill-google-smarthome-lights",
+      "user_intent": "Expose curated Pocket Cloud voice lighting targets to Google Home over Cloud-to-Cloud SYNC, QUERY, EXECUTE, and DISCONNECT intents",
+      "trigger": "google-smarthome:fulfillment-post",
+      "steps": [
+        "validate:filter_light_targets_and_reject_critical_plugs",
+        "external:fetch_home_hub_overview_and_dispatch_light_commands",
+        "emit:return_google_smarthome_spec_json"
+      ],
+      "outcome": "Google Home speakers control the curated house lighting targets while door locks and critical plugs remain excluded"
+    }
+  ]
+}

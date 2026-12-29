@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "clusterctl-video-pipeline",
+      "user_intent": "Create, voice-clone, render, review with timestamped feedback, revise, track in Waymark Workbench, and publish YouTube drafts via Pocket Cloud Video Studio",
+      "trigger": "video:handle_video_command",
+      "steps": [
+        "resolve:video_studio_endpoint",
+        "manage:projects_voices_feedback_and_renders",
+        "publish:youtube_draft_and_sync_waymark_workbench"
+      ],
+      "outcome": "End-to-end ramble-to-YouTube video pipeline with local GPU voice cloning and watch-feedback iterations"
+    }
+  ]
+}

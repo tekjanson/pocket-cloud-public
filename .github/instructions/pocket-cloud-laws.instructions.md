@@ -56,4 +56,5 @@ apps/<name>/
 - Run `make smoke` (`./scripts/clusterctl smoke` / `node scripts/ui-smoke.mjs`) to verify all 9 native apps in headless Chromium across desktop & mobile viewports.
 - Core governed modules (`shared/`, `controller/`, `agent/`) carry `.synthetic` workflow specs checked by `drift-manifest.json`.
 - Use `node scripts/scaffold-app.js <name> --port <PORT>` when creating any new app.
+- **Waymark-First Template Reuse:** Before building custom operational checklists, trackers, workbenches, guides, or credential vaults, inspect native Waymark templates (`checklist`, `tracker`, `guide`, `marketing`, `passwords`, `social`, `blog`, `kanban`, `linker`) and reuse native Waymark sheets instead of duplicating UI/state in bespoke apps.
 - Never leave stray `.log` files, `TODO`/`FIXME` spam, placeholder comments, or git conflict markers in the repository.

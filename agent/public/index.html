@@ -7,9 +7,12 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Pocket Cloud" />
   <meta name="theme-color" content="#050811" />
+  <link rel="manifest" href="/manifest.json" crossorigin="use-credentials" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%232563eb'/%3E%3Cstop offset='52%25' stop-color='%2306b6d4'/%3E%3Cstop offset='100%25' stop-color='%2310b981'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Cpath d='M32 12L50 22V42L32 52L14 42V22L32 12Z' fill='none' stroke='%23fff' stroke-width='3.2' stroke-linejoin='round'/%3E%3Ccircle cx='32' cy='32' r='5.5' fill='%23fff'/%3E%3C/svg%3E" />
   <link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 180 180'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%232563eb'/%3E%3Cstop offset='52%25' stop-color='%2306b6d4'/%3E%3Cstop offset='100%25' stop-color='%2310b981'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='180' height='180' rx='40' fill='url(%23g)'/%3E%3Cpath d='M90 34L140 62V118L90 146L40 118V62L90 34Z' fill='none' stroke='%23fff' stroke-width='9' stroke-linejoin='round'/%3E%3Ccircle cx='90' cy='90' r='15' fill='%23fff'/%3E%3C/svg%3E" />
   <title>Pocket Cloud — HA Android Cluster Studio</title>
+  <link rel="stylesheet" href="/shared-ui/tokens.css" />
+  <link rel="stylesheet" href="/shared-ui/motion.css" />
   <link rel="stylesheet" href="/agent-ui/styles.css" />
 </head>
 <body>
@@ -44,10 +47,10 @@
       </header>
 
       <nav class="tabs" aria-label="Cluster Sections">
+        <span class="pc-glider nav-tab-glider" id="navTabGlider" aria-hidden="true"></span>
         <button class="tab active" id="tabFleet" onclick="goHash('#fleet')" type="button">Fleet</button>
         <button class="tab" id="tabApps" onclick="goHash('#apps')" type="button">Apps</button>
         <button class="tab" id="tabAgy" onclick="goHash('#agy')" type="button">AGY <span class="tab-badge num ag-u-6b99de" id="agyBadge">0</span></button>
-        <button class="tab" id="tabIdeas" onclick="goHash('#ideas')" type="button">Ideas <span class="tab-badge num ag-u-6b99de" id="ideasCountBadge">0</span></button>
         <button class="tab" id="tabResources" onclick="goHash('#resources')" type="button">Resources</button>
         <button class="tab" id="tabGuardian" onclick="goHash('#guardian')" type="button">Guardian <span class="tab-badge num ag-u-6b99de" id="guardianBadge">!</span></button>
         <button class="tab" id="tabEnergy" onclick="goHash('#energy')" type="button">Power</button>
@@ -96,11 +99,6 @@
       <span class="bnav-badge num ag-u-6b99de" id="mobAgyBadge">0</span>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 3l1.9 4.7L19 9.5l-5.1 1.8L12 16l-1.9-4.7L5 9.5l5.1-1.8L12 3z"/><path d="M5 19h14"/></svg>
       <span>AGY</span>
-    </button>
-    <button class="bnav-btn" id="mobTabIdeas" onclick="goHash('#ideas')" type="button">
-      <span class="bnav-badge num ag-u-6b99de" id="mobIdeasBadge">0</span>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 18h6M10 22h4"/><path d="M15.09 14c.18-.98.65-1.74 1.41-2.5A4.65 4.65 0 0 0 18 8 6 6 0 0 0 6 8c0 1 .23 2.23 1.5 3.5A4.61 4.61 0 0 1 8.91 14"/></svg>
-      <span>Ideas</span>
     </button>
     <button class="bnav-btn" id="mobTabMore" onclick="openMoreSheet()" type="button">
       <span class="bnav-dot ag-u-6b99de" id="mobMoreDot"></span>
@@ -218,17 +216,6 @@
     </div>
   </div>
 
-  <div class="modal-backdrop sheet-backdrop" id="ideaComposerSheet" onclick="if(event.target===this) closeIdeaComposer()">
-    <div class="sheet-panel ag-u-765d57">
-      <div class="sheet-handle"></div>
-      <div class="row ag-u-d2d053">
-        <div class="ag-u-3c945c">New idea</div>
-        <button class="btn-sm btn-ghost" onclick="closeIdeaComposer()" type="button">Cancel</button>
-      </div>
-      <div class="sheet-scroll" id="ideaComposerBody"></div>
-    </div>
-  </div>
-
   <div class="modal-backdrop sheet-backdrop" id="readmeTocSheet" onclick="if(event.target===this) closeReadmeTocSheet()">
     <div class="sheet-panel ag-u-c1130c">
       <div class="sheet-handle"></div>
@@ -241,11 +228,26 @@
     </div>
   </div>
 
+  <div class="modal-backdrop sheet-backdrop" id="drawerCustomizeSheet" onclick="if(event.target===this) closeDrawerCustomizeSheet()">
+    <div class="sheet-panel drawer-custom-panel">
+      <div class="sheet-handle"></div>
+      <div class="row ag-u-d2d053">
+        <div class="ag-u-19fb48">
+          <div class="ag-u-710280">Customize App Drawer</div>
+          <div class="small">Smart top row, pins &amp; purpose groups</div>
+        </div>
+        <button type="button" class="btn-sm btn-ghost" onclick="closeDrawerCustomizeSheet()">Done</button>
+      </div>
+      <div class="sheet-scroll" id="drawerCustomizeBody"></div>
+    </div>
+  </div>
+
   <div class="toast-bar" id="appToast" role="status" aria-live="polite">
     <span id="appToastMsg" class="ag-u-19fb48"></span>
     <button type="button" class="btn-sm btn-teal ag-u-6b99de" id="appToastAction"></button>
   </div>
 
+  <script src="/shared-ui/dom.js"></script>
   <script src="/agent-ui/app.js"></script>
 </body>
 </html>

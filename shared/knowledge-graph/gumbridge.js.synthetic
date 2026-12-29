@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "knowledge-graph-gumbridge",
+      "user_intent": "Extract GUMBridge-style discourse bridging relations, resolve conversational queries, and evaluate predictions",
+      "trigger": "gumbridge:extract_or_resolve",
+      "steps": [
+        "parse:split_documents_into_discourse_windows_or_webanno_tsv",
+        "classify:apply_gumbridge_taxonomy_and_negative_rules",
+        "emit:decontextualize_queries_or_score_predictions_with_kappa"
+      ],
+      "outcome": "Structured entity/set/comparison bridging links improve conversational memory resolution"
+    }
+  ]
+}

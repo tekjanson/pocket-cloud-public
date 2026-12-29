@@ -1,0 +1,16 @@
+{
+  "workflows": [
+    {
+      "id": "user-twin-store",
+      "user_intent": "Persist mined user interaction pairs, embeddings, config, and live prediction calibration in local SQLite outside git",
+      "trigger": "twin.open_store_and_retrieve",
+      "steps": [
+        "setup:open_sqlite_wal_tables_and_load_config",
+        "persist:upsert_interaction_pairs_and_ollama_embeddings",
+        "retrieve:score_hybrid_cosine_and_lexical_neighbors_before_max_timestamp",
+        "persist:record_and_resolve_live_hook_predictions_for_calibration"
+      ],
+      "outcome": "Leak-free chronological retrieval and persistent online calibration metrics"
+    }
+  ]
+}

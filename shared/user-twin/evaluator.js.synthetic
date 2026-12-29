@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "user-twin-evaluator",
+      "user_intent": "Measure User Twin pushback and reply prediction accuracy using a leak-free chronological hold-out split",
+      "trigger": "twin.evaluate_holdout",
+      "steps": [
+        "setup:split_corpus_chronologically_and_sample_stratified_holdout",
+        "transform:predict_each_holdout_pair_with_strict_max_timestamp_isolation",
+        "emit:compute_precision_recall_f1_similarity_and_save_reports"
+      ],
+      "outcome": "Objective precision, recall, F1, and latency benchmarks across local and heuristic backends"
+    }
+  ]
+}

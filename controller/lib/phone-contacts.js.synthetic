@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "controller-android-phone-contacts-sync",
+      "user_intent": "Pull contacts from online Android phones and Google People API into Household Contacts cache and Waymark sheet",
+      "trigger": "phone-contacts:sync_android_or_google_contacts",
+      "steps": [
+        "query:termux_contact_list_or_google_people_api_connections",
+        "deduplicate:merge_and_enrich_household_contacts_cache_with_provenance",
+        "persist:write_merged_contacts_to_waymark_household_contacts_sheet"
+      ],
+      "outcome": "All Android phone and Google Contacts flow cleanly into Waymark and the Knowledge Graph"
+    }
+  ]
+}

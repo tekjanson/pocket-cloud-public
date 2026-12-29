@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "clusterctl-llm-pool",
+      "user_intent": "Plan memory budgets (excluding user endpoints), start/stop, and benchmark the distributed llama.cpp RPC inference pool across Pocket Cloud workers",
+      "trigger": "llm:handle_llm_command",
+      "steps": [
+        "read:probe_fleet_memory_and_rpc_workers",
+        "validate:exclude_endpoints_and_reserve_headroom",
+        "emit:manage_coordinator_and_report_benchmark"
+      ],
+      "outcome": "Distributed LLM pool runs safely across always-on cloud workers without draining battery-powered mobile user endpoints"
+    }
+  ]
+}

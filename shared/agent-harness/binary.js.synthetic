@@ -1,0 +1,14 @@
+{
+  "workflows": [
+    {
+      "id": "agent-harness-binary-resolution",
+      "user_intent": "Resolve agent CLI binaries across platforms, build deterministic child environments, and probe versions",
+      "trigger": "harness.resolve_executable",
+      "steps": [
+        "validate:check_env_override_and_search_paths",
+        "transform:build_child_env_and_parse_json_output"
+      ],
+      "outcome": "Every harness driver resolves its executable and child environment consistently without stale test caches"
+    }
+  ]
+}

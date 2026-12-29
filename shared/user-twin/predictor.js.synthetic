@@ -1,0 +1,16 @@
+{
+  "workflows": [
+    {
+      "id": "user-twin-predictor",
+      "user_intent": "Anticipate turn-start user expectations and predict user pushback and response to candidate assistant drafts",
+      "trigger": "twin.anticipate_or_predict_response",
+      "steps": [
+        "setup:classify_domain_and_load_playbook_guidance",
+        "retrieve:query_similar_historical_pairs_with_hybrid_vectors",
+        "external:call_local_ollama_or_agy_with_heuristic_fallback",
+        "emit:return_normalized_reaction_pushback_confidence_and_fixes"
+      ],
+      "outcome": "Fast turn-start guidance and accurate pre-send pushback prediction"
+    }
+  ]
+}

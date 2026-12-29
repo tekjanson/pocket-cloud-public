@@ -1,0 +1,17 @@
+{
+  "workflows": [
+    {
+      "id": "voice-pack-analyzer",
+      "user_intent": "Compute quantitative voice metrics, select stratified kid-friendly exemplars, and synthesize a structured voice profile",
+      "trigger": "voice_pack.synthesize_profile",
+      "steps": [
+        "transform:compute_sentence_contraction_opener_and_transition_metrics",
+        "transform:select_balanced_exemplars_across_five_registers",
+        "external:synthesize_structured_voice_profile_via_agy_or_local_ollama_with_heuristic_fallback",
+        "guard:sanitize_synthesized_rules_for_toddler_safety",
+        "emit:return_structured_voice_profile_and_synthesis_source"
+      ],
+      "outcome": "Grounded, 2-year-old-friendly linguistic fingerprint and mode guidance"
+    }
+  ]
+}

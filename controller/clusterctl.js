@@ -1,9 +1,24 @@
 #!/usr/bin/env node
 "use strict";
 
+process.stdout.on("error", (err) => {
+  if (err && err.code === "EPIPE") process.exit(0);
+});
+
+const os = require("os");
 const path = require("path");
 const { execFileSync, spawnSync } = require("child_process");
-const { REPO_ROOT, getClusterConfig, loadInventory, getNode, nodeRequest, resolveSshTarget } = require("./lib/cluster");
+const {
+  REPO_ROOT,
+  getClusterConfig,
+  loadInventory,
+  getNode,
+  upsertNode,
+  isUserEndpoint,
+  applyNodeClassDefaults,
+  nodeRequest,
+  resolveSshTarget,
+} = require("./lib/cluster");
 const { getFleetStatus, dispatchWorkload, broadcastCommand, deployDirectoryToNodes, cleanupCluster } = require("./lib/ops");
 const { loadCatalog, loadVersionHistory, listClusterApps, deployCatalogApp, bumpAppVersion, appAction, setAppEnv, syncEnvFileToApp } = require("./lib/apps");
 const { updateCluster } = require("./lib/updater");
@@ -15,6 +30,10 @@ const { listGamepadTargets, getGamepadStatus, routeGamepad, setGamepadMode, pair
 const { setupClusterTls, getTlsStatus } = require("./lib/tls");
 const { handleSecretsCommand } = require("./lib/vault");
 const { handleRemoteCommand } = require("./lib/remote");
+const { handleDriveCommand } = require("./lib/drive");
+const { handleBlogCommand } = require("./lib/blog");
+const { handleVideoCommand } = require("./lib/video");
+const { handleLlmCommand } = require("./lib/llm-pool");
 const { provisionAndroidE2eNodes, getE2ePoolStatus, runDistributedE2e } = require("./lib/e2e-runner");
 const { startDashboard } = require("./dashboard");
 
@@ -24,6 +43,7 @@ function printUsage() {
 Usage:
   clusterctl status [--json]
   clusterctl nodes
+  clusterctl node-class <nodeId> <endpoint|worker>
   clusterctl preflight [--serial SERIAL] [--json]
   clusterctl scrub [--serial SERIAL] [--apply] [--wipe-storage] [--wipe-personal] [--node-id ID] [--open-accounts] [--keep pkg1,pkg2] [--json]
   clusterctl sync
@@ -33,11 +53,11 @@ Usage:
   clusterctl balance [status|run] [--apply] [--rotate] [--max-carriers N] [--min-carriers N] [--json]
   clusterctl travel [status [--json] | prepare <node> [--failover] | usb [--adb-forward]]
   clusterctl auth [status | pin [status|set|clear] | pair | link | token]
-  clusterctl remote [status [--json] | set-passphrase [--totp|--disable-totp] | totp [setup|disable] | revoke-sessions | connect --handle NAME --invite CODE | disconnect | invite [create|list|revoke]]
+  clusterctl remote [status [--json] | token [--scope even-caster] [--days 90] [--json] | set-passphrase [--totp|--disable-totp] | totp [setup|disable] | revoke-sessions | connect --handle NAME --invite CODE | disconnect | invite [create|list|revoke] | google-home [status|setup|rotate|test-sync|test-query|test-exec]]
   clusterctl tls [setup [--node <id>] [--force-ca] | renew [--node <id>] | status [--json]]
-  clusterctl secrets [status [--json] | list | init --sheet-id <id> [--sheet-url <url>] | set-key | encrypt-sheet | sync [node|all] | run --site <site> -- <cmd...>]
+  clusterctl secrets [status [--json] | list [--source auto|waymark|lastpass] | lastpass [status|enable|disable] | init --sheet-id <id> [--sheet-url <url>] | set-key | set --site <name> [...] | request --site <name> [...] | encrypt-sheet | sync [node|all] | add-placeholder --site <name> [...] | sudo <node> --site <site> [--source auto|waymark|lastpass] [--timeout <ms>] -- <cmd...> | run --site <site> [--source auto|waymark|lastpass] -- <cmd...>]
   clusterctl guardian [status [--json] | run [--dry-run] [--model M] [--json] | history [--limit N] [--json] | runs [--limit N] [--json] | config [--mode auto|dry-run|off] [--grace-min N] [--model M] [--periodic-min N] [--json] | accept <nodeId> [--reason "..."] | reset <nodeId>]
-  clusterctl agy [info | models | usage [--refresh] [--json] | workspaces | sessions | ask [--workspace W] [--model M] [--mode auto|plan|safe] [--session ID] <prompt...> | queue [list | add [--idea ID] [--workspace W] [--model M] [--mode plan|auto|safe] <prompt...> | cancel <jobId>]]
+  clusterctl agy [info | harness [list | use <id>] | models | usage [--refresh] [--json] | economy [status|auto|on|off] | audit [--days N] [--json] | rolling [status|sync] [--update-cli] [--json] | workspaces | sessions | ask [--workspace W] [--model M] [--mode auto|plan|safe] [--session ID] <prompt...> | queue [list | add [--workspace W] [--model M] [--mode plan|auto|safe] <prompt...> | cancel <jobId>]]
   clusterctl apps list [--json]
   clusterctl apps deploy <catalog-name> [--node <id>|all] [--role <role>] [--bump patch|minor|major|none] [--no-bump] [--version X.Y.Z] [--summary "..."] [--env KEY=VAL]
   clusterctl apps bump <catalog-name|all> [--bump patch|minor|major] [--version X.Y.Z] [--summary "..."]
@@ -48,12 +68,16 @@ Usage:
   clusterctl apps tunnel <app-name> [--local-port N] [--node <id>]
   clusterctl energy [--json] | refresh | config [--host IP] [--port 1883] [--topic T] [--rate 0.16]
   clusterctl mqtt-profile [status|summary|context|events|topics|anomalies|zigbee|synthesize|sync] [--days N] [--budget compact|standard|deep] [--json]
-  clusterctl graph [summary|sync [--offline]|query [--type T] [--room R] [--host H] [q]|neighbors <nodeId> [--depth N]|impact <nodeId>|actions|resolve <intent...>|run <intent...> [--dry-run] [--confirm-critical]]
+  clusterctl graph [summary|sync [--offline]|schema|embed [--limit N] [--force]|search <query...> [--privacy P] [--budget N] [--namespace N]|export [--format json|jsonld|graphml|nquads|cypher] [--privacy P] [--namespace N] [--out FILE]|context <query...> [--privacy lan] [--budget 1200] [--namespace N]|context-sync [status|preview|run] [--dry-run] [--force] [--no-docs] [--no-sheets] [--out-dir DIR] [--json]|query [--type T] [--room R] [--host H] [--lifecycle L] [--active-only] [q]|neighbors <nodeId> [--depth N]|impact <nodeId>|actions|resolve <intent...>|run <intent...> [--dry-run] [--confirm-critical]]
+  clusterctl drive [auth [--account <email>] [--port N] [--redirect-uri U] [--with-contacts] [--with-gmail] [--url-only] [--code <code_or_url>] | scan [--account <email>] [--full] [--include-waymark-fallback] [--json] | sync-phones [--no-sheet] [--json] | sync-contacts [--account <email>] [--no-sheet] [--json] | status [--json] | search <query...> [--account <email>] [--mime M] [--limit N] [--json] | report [--account <email>] [--json]]
+  clusterctl blog [list [--status draft|published|all] [--json] | status [--sync] [--json] | connect <bluesky|devto|hashnode> [--handle H] [--pub-id ID] [--token T] | onboard [bluesky|devto|hashnode|all] [--email E] [--port N] [--no-browser] | publish [<targets...>] [--all-drafts] [--date YYYY-MM-DD] [--promote] [--no-crosspost] [--no-social] [--no-ping] [--no-waymark-notify] [--no-graph] [--allow-no-photo] [--kit-out DIR] [--json] | promote [<targets...>] [--latest N] [--platform P] [--force] [--no-crosspost] [--no-social] [--no-ping] [--no-waymark-notify] [--no-workbench] [--kit-out DIR] [--json] | backfill [--limit N] [--platform P] [--dry-run] [--json]]
+  clusterctl video [status|list|create <topic> [--ramble "..."] [--format 16:9|9:16] [--voice ID]|voices [list|enroll <wav> --name N|test <id> <text>]|colab [status|connect|exchange-code <CODE>|render <projectId> [--gpu L4|A100|H100|T4] [--engine ltx-i2v|wan-i2v]|stop]|render <projectId> [--quality draft|final]|render-thumbnail <projectId> [--revision vN]|packaging <projectId> [--strict]|truth <projectId> [--strict]|audit <projectId> [--strict]|sniff <projectId> [--strict]|qa <projectId> [--strict]|feedback <projectId> --at <sec> --note "..."|revise <projectId>|youtube-status|youtube-default <accountId>|youtube-connect [--account ID --email E]|analytics|engage [status|config|preview|run|reply-own|history]|publish <projectId> [--account ID --privacy unlisted|private]|update-youtube <projectId> [--title T --rerender-thumbnail]|daily [status|config|research|run]|benchmark [status|config|run|report|runs|rules|refresh-rules|graph]|burner [status|start|stop|spin|config|queue|reset-project]|workbench-sync]
+  clusterctl llm [status|budget [--profile hybrid|android-only|linux-only]|models|pull <preset-or-url>|start <preset-or-file> [--profile P] [--ctx N] [--force]|stop|bench]
   clusterctl media [status|sessions|progress|targets|play [--target T] [--title N] [--file rel] [--resume auto|restart|<sec>]|control <cmd> [val]|switch-target <targetId>|eject]
+  clusterctl cmd [catalog [--domain D] [--q Q] | resolve <actionId|--intent "..."> [--params '{...}'] | run <actionId|--intent "..."> [--params '{...}'] [--dry-run] [--confirm-critical] | history [--limit N] [--domain D]] [--json]
   clusterctl sound [status|speakers|discover|play [--target T] [--track ID|--preset ID|--url URL|--tone NAME]|pause|resume|stop|volume <0-100> [--target T]|mute [true|false] [--target T]|announce "<text>" [--target T] [--chime pa]|intercom [list|create <A> <B> [--name "..."]|delete <id>]|library]
   clusterctl gamepad [status|targets|route <nodeId>|mode <auto|manual>|pair [nodeId] [--timeout N]|test [targetId]|deploy [nodeId]]
   clusterctl home [overview|rooms|room <roomId>|devices [--room R] [--q Q]|control <device> <ON|OFF|TOGGLE> [--confirm-critical]|lock-all|media|wifi [status|refresh|discover|label <ip> <name> [roomId]]]
-  clusterctl ideas [list [--status S] [--json] | add "<title>" [--summary "..."] [--category C] [--priority P] [--resources "..."] [--tags a,b] [--author agent|user] | comment <id> "<text>" [--author agent|user] [--name "..."] | status <id> <status> | vote <id> [delta] | delete <id>]
   clusterctl node-red <status|cutover-to-cluster|rollback-to-host|failover|sync-standby> [args...]
   clusterctl zigbee2mqtt <status|cutover-to-cluster|rollback-to-host|failover|sync-standby> [args...]
   clusterctl mqtt <status|cutover-to-cluster|rollback-to-host|failover|sync-standby|repoint-clients> [args...]
@@ -61,12 +85,12 @@ Usage:
   clusterctl pair-adb <ip:pair-port> <6-digit-code> [--node <id>]
   clusterctl upgrade-bridge [--serial SERIAL] [--node-id <id>]
   clusterctl exec <node> <command...>
-  clusterctl broadcast [--role <role>] <command...>
+  clusterctl broadcast [--role <role>] [--include-endpoints] <command...>
   clusterctl dispatch [--role <role>] <command...>
   clusterctl service <node> <name> <start|stop|restart|enable|disable|status>
   clusterctl logs <node> <service> [--lines N]
   clusterctl deploy <node|all> <local-dir> <app-name> --cmd "<start-cmd>" [--port N] [--npm] [--pip]
-  clusterctl update [--node <id> | --all] [--role <role>] [--components all|agent,mdns,boot,watchdog,bridge,apt,apps] [--continue-on-error]
+  clusterctl update [--node <id> | --all] [--role <role>] [--include-endpoints] [--components all|agent,mdns,boot,watchdog,bridge,apt,apps] [--continue-on-error]
   clusterctl hardware <node> <locate|torch|vibrate|tts|camera|sensors|wifi-scan|tailscale> [json]
   clusterctl android <node> <info|apps|launch|ui-tree|ui-click|ui-tap|ui-swipe|ui-text|ui-action|update-status|open-install-settings|reboot> [arg-or-json]
   clusterctl bt <node> <peers|inbox|scan|ping|send|relay> [arg-or-json]
@@ -74,6 +98,10 @@ Usage:
   clusterctl test [--filter <substr>] [--jobs N] [--json]
   clusterctl audit [--gates] [--json]
   clusterctl smoke [--filter <app>]
+  clusterctl eval [run|compare|report|scenarios|promote] [args...]
+  clusterctl twin [sync|review|playbook|predict|eval|status|mode|calibration|export-lora|install-hooks] [args...]
+  clusterctl voice-pack [build|status|inspect|rewrite] [args...]
+  clusterctl civic [status|init|reps|topics|campaigns|stance|digest|prepare|history|install] [args...]
   clusterctl scaffold <app-name> --port <PORT> [--display "..."] [--accent "#hex"] [--dry-run]
   clusterctl dashboard [--port 9090] [--host 127.0.0.1]
 `);
@@ -104,6 +132,31 @@ async function main() {
     return;
   }
 
+  if (cmd === "node-class") {
+    const [targetId, targetClass] = rest;
+    if (!targetId || !["endpoint", "worker"].includes(String(targetClass || "").toLowerCase())) {
+      throw new Error("Usage: clusterctl node-class <nodeId> <endpoint|worker>");
+    }
+    const existing = getNode(targetId);
+    const updatedFields = applyNodeClassDefaults(existing, targetClass);
+    upsertNode({ id: existing.id, ...updatedFields });
+    const syncRes = await syncCluster({ logger: (msg) => console.error(msg) });
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          nodeId: existing.id,
+          ...updatedFields,
+          synced: Boolean(syncRes && syncRes.syncedNodes),
+          asleepEndpoints: (syncRes && syncRes.asleepEndpoints && syncRes.asleepEndpoints.length) || 0,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
   if (cmd === "status") {
     const asJson = rest.includes("--json");
     const fleet = await getFleetStatus();
@@ -111,13 +164,18 @@ async function main() {
       console.log(JSON.stringify(fleet, null, 2));
       return;
     }
+    const headCounts =
+      fleet.endpointNodes > 0
+        ? `${fleet.onlineWorkerNodes}/${fleet.workerNodes} cloud online · ${fleet.activeEndpoints}/${fleet.endpointNodes} endpoints active (${fleet.asleepEndpoints} asleep)`
+        : `${fleet.onlineNodes}/${fleet.totalNodes} online`;
     console.log(
-      `Cluster: ${fleet.onlineNodes}/${fleet.totalNodes} online | Cores: ${fleet.totalCores} | RAM avail: ${fleet.availRamMB}/${fleet.totalRamMB} MB`
+      `Cluster: ${headCounts} | Cores: ${fleet.totalCores} | RAM avail: ${fleet.availRamMB}/${fleet.totalRamMB} MB`
     );
     console.log("NODE                 STATUS   VIA               TAILSCALE        LAN IP          BATT        PLATFORM/CAPS");
     for (const n of fleet.nodes) {
       const s = n.status || {};
-      const st = n.online ? "ONLINE" : "OFFLINE";
+      const endpoint = Boolean(n.isEndpoint || isUserEndpoint(n.inventory || s));
+      const st = endpoint ? (n.online ? "ACTIVE" : "ASLEEP") : n.online ? "ONLINE" : "OFFLINE";
       const via = n.online ? (n.relayNode ? `bt:${n.relayNode}` : n.via) : "-";
       const ts = (s.tailscaleIp || n.inventory.tailscaleIp || "-").padEnd(16);
       const lan = (s.lanIp || n.inventory.lanIp || "-").padEnd(15);
@@ -149,6 +207,8 @@ async function main() {
                   ? "OTA:perm"
                   : "legacy";
           br = `v${ver} [${otaTag}] (bt:${s.btPeerCount || 0})`;
+        } else if (endpoint && !n.online) {
+          br = "sleep";
         }
         infoCol = `android/${br}`;
       } else {
@@ -157,10 +217,11 @@ async function main() {
         );
         infoCol = caps.length ? `${platform}/${caps.join("+")}` : platform;
       }
+      if (endpoint) infoCol += " [endpoint]";
       console.log(
         `${n.nodeId.padEnd(20)} ${st.padEnd(8)} ${String(via).padEnd(17)} ${ts} ${lan} ${batt} ${infoCol}`
       );
-      if (!n.online && n.error) console.log(`  error: ${n.error}`);
+      if (!n.online && !endpoint && n.error) console.log(`  error: ${n.error}`);
     }
     return;
   }
@@ -222,16 +283,19 @@ async function main() {
 
   if (cmd === "broadcast") {
     let role = null;
+    let includeEndpoints = false;
     const parts = [];
     for (let i = 0; i < rest.length; i++) {
       if (rest[i] === "--role" && rest[i + 1]) {
         role = rest[++i];
+      } else if (rest[i] === "--include-endpoints") {
+        includeEndpoints = true;
       } else {
         parts.push(rest[i]);
       }
     }
-    if (!parts.length) throw new Error("Usage: clusterctl broadcast [--role <role>] <command...>");
-    const res = await broadcastCommand(parts.join(" "), { role });
+    if (!parts.length) throw new Error("Usage: clusterctl broadcast [--role <role>] [--include-endpoints] <command...>");
+    const res = await broadcastCommand(parts.join(" "), { role, includeEndpoints });
     console.log(JSON.stringify(res, null, 2));
     return;
   }
@@ -317,12 +381,14 @@ async function main() {
   if (cmd === "update") {
     let nodeId = "all";
     let role = null;
+    let includeEndpoints = false;
     let components = ["all"];
     let continueOnError = false;
     for (let i = 0; i < rest.length; i++) {
       if (rest[i] === "--node" && rest[i + 1]) nodeId = rest[++i];
       else if (rest[i] === "--all") nodeId = "all";
       else if (rest[i] === "--role" && rest[i + 1]) role = rest[++i];
+      else if (rest[i] === "--include-endpoints") includeEndpoints = true;
       else if (rest[i] === "--components" && rest[i + 1]) {
         components = rest[++i].split(",").map((s) => s.trim()).filter(Boolean);
       } else if (rest[i] === "--continue-on-error") continueOnError = true;
@@ -330,6 +396,7 @@ async function main() {
     const res = await updateCluster({
       nodeId,
       role,
+      includeEndpoints,
       components,
       continueOnError,
       logger: (msg) => console.error(msg),
@@ -849,6 +916,45 @@ async function main() {
       );
       return;
     }
+    if (sub === "embed") {
+      const { standards } = require("../shared/knowledge-graph");
+      const { createLocalAiClient } = require("../shared/app-kit");
+      let limit = 1500;
+      const force = subArgs.includes("--force");
+      for (let i = 0; i < subArgs.length; i++) {
+        if (subArgs[i] === "--limit" && subArgs[i + 1]) limit = Math.max(1, parseInt(subArgs[++i], 10) || 1500);
+      }
+      store.ensureLoaded();
+      const out = await standards.semantic.embedGraphNodes(store, createLocalAiClient(), { limit, force });
+      console.log(JSON.stringify(out, null, 2));
+      return;
+    }
+    if (sub === "search") {
+      const { standards } = require("../shared/knowledge-graph");
+      const { createLocalAiClient } = require("../shared/app-kit");
+      let privacyMax = "lan";
+      let tokenBudget = 800;
+      let namespaces = null;
+      const qParts = [];
+      for (let i = 0; i < subArgs.length; i++) {
+        if (subArgs[i] === "--privacy" && subArgs[i + 1]) privacyMax = subArgs[++i];
+        else if (subArgs[i] === "--budget" && subArgs[i + 1]) tokenBudget = Math.max(100, parseInt(subArgs[++i], 10) || 800);
+        else if (subArgs[i] === "--namespace" && subArgs[i + 1]) namespaces = subArgs[++i].split(",").map((s) => s.trim()).filter(Boolean);
+        else if (subArgs[i] !== "--json") qParts.push(subArgs[i]);
+      }
+      const queryText = qParts.join(" ").trim();
+      if (!queryText) throw new Error("Usage: clusterctl graph search <query...> [--privacy P] [--budget N] [--namespace N]");
+      store.ensureLoaded();
+      const res = await standards.semantic.semanticContextSearch(store, queryText, {
+        localAi: createLocalAiClient(),
+        privacyMax,
+        namespaces,
+        tokenBudget,
+        surface: "cli-search",
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
     if (sub === "context") {
       if (asJson) {
         const data = await callProfiler(`/api/profile/ai-context?days=${days}&budget=${encodeURIComponent(budget)}&format=json`);
@@ -936,95 +1042,103 @@ async function main() {
     return;
   }
 
-  if (cmd === "ideas") {
-    const sub = rest[0] && !rest[0].startsWith("-") ? rest[0] : "list";
+  if (cmd === "cmd") {
+    const sub = rest[0] && !rest[0].startsWith("-") ? rest[0] : "catalog";
     const asJson = rest.includes("--json");
-    const baseCall = async (apiPath, method = "GET", body = null) => {
-      try {
-        const res = await fetch(`http://pocket-cloud.local:8080${apiPath}`, {
-          method,
-          headers: body !== null ? { "Content-Type": "application/json" } : undefined,
-          body: body !== null ? JSON.stringify(body) : undefined,
-          signal: AbortSignal.timeout(5000),
-        });
-        if (res.ok || res.status < 500) return await res.json();
-      } catch {}
-      const { loadInventory } = require("./lib/cluster");
-      const first = (loadInventory().nodes || [])[0];
-      if (!first) throw new Error("No nodes available");
-      const r = await nodeRequest(first, method, apiPath, body);
-      return r.data;
+    const dryRun = rest.includes("--dry-run");
+    const confirmCritical = rest.includes("--confirm-critical");
+    const domain = readFlag(rest, "--domain") || "";
+    const q = readFlag(rest, "--q") || "";
+    const surface = readFlag(rest, "--surface") || "cli";
+    const intentFlag = readFlag(rest, "--intent") || "";
+    const paramsRaw = readFlag(rest, "--params") || "";
+    const limit = parseInt(readFlag(rest, "--limit") || "30", 10) || 30;
+    const params = paramsRaw ? parseJsonArg(paramsRaw, {}) : {};
+    const { getClusterConfig } = require("./lib/cluster");
+    const { clusterToken } = getClusterConfig();
+
+    const callCmdApi = async (apiPath, { method = "GET", body = null } = {}) => {
+      const headers = { Accept: "application/json" };
+      if (clusterToken) headers["X-Cluster-Token"] = clusterToken;
+      if (body !== null) headers["Content-Type"] = "application/json";
+      const urls = [
+        process.env.CLUSTER_AGENT_URL ? process.env.CLUSTER_AGENT_URL.replace(/\/+$/, "") : null,
+        "http://127.0.0.1:8080",
+        "http://pocket-cloud.local:8080",
+      ].filter(Boolean);
+      let lastErr = null;
+      for (const base of urls) {
+        try {
+          const res = await fetch(`${base}${apiPath}`, {
+            method,
+            headers,
+            body: body !== null ? JSON.stringify(body) : undefined,
+            signal: AbortSignal.timeout(10000),
+          });
+          const data = await res.json().catch(() => ({ ok: res.ok }));
+          return { status: res.status, data };
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      throw lastErr || new Error("Unable to reach cluster-agent command bus");
     };
 
-    if (sub === "add") {
-      const title = rest[1];
-      if (!title || title.startsWith("--")) throw new Error('Usage: clusterctl ideas add "<title>" [--summary "..."] [--category C] [--priority P] [--resources "..."] [--tags a,b] [--author agent|user]');
-      const payload = { title };
-      for (let i = 2; i < rest.length; i += 1) {
-        if (rest[i] === "--summary" && rest[i + 1]) payload.summary = rest[++i];
-        else if (rest[i] === "--category" && rest[i + 1]) payload.category = rest[++i];
-        else if (rest[i] === "--status" && rest[i + 1]) payload.status = rest[++i];
-        else if (rest[i] === "--priority" && rest[i + 1]) payload.priority = rest[++i];
-        else if (rest[i] === "--resources" && rest[i + 1]) payload.resourceHint = rest[++i];
-        else if (rest[i] === "--tags" && rest[i + 1]) payload.tags = rest[++i].split(",").map((s) => s.trim()).filter(Boolean);
-        else if (rest[i] === "--author" && rest[i + 1]) payload.author = rest[++i];
-        else if (rest[i] === "--name" && rest[i + 1]) payload.authorName = rest[++i];
+    if (sub === "catalog") {
+      const qs = new URLSearchParams();
+      if (domain) qs.set("domain", domain);
+      if (q) qs.set("q", q);
+      if (surface && surface !== "cli") qs.set("surface", surface);
+      const { data } = await callCmdApi(`/api/cmd/catalog${qs.toString() ? `?${qs}` : ""}`);
+      if (asJson) return console.log(JSON.stringify(data, null, 2));
+      console.log(`Command Bus Catalog (${(data.actions || []).length} action(s), ${(data.groups || []).length} group(s)):`);
+      for (const a of data.actions || []) {
+        console.log(`  - ${a.id.padEnd(28)} [${a.domain}/${a.privacyMin}/${a.safetyLevel}] ${a.title}`);
       }
-      console.log(JSON.stringify(await baseCall("/api/ideas", "POST", payload), null, 2));
-      return;
-    }
-    if (sub === "comment") {
-      const id = rest[1];
-      const text = rest[2];
-      if (!id || !text) throw new Error('Usage: clusterctl ideas comment <id> "<text>" [--author agent|user] [--name "Antigravity"]');
-      const payload = { text, author: "agent", authorName: "Antigravity" };
-      for (let i = 3; i < rest.length; i += 1) {
-        if (rest[i] === "--author" && rest[i + 1]) payload.author = rest[++i];
-        else if (rest[i] === "--name" && rest[i + 1]) payload.authorName = rest[++i];
+      if (Array.isArray(data.groups) && data.groups.length) {
+        console.log("Groups:");
+        for (const g of data.groups) {
+          console.log(`  - ${g.id.padEnd(36)} (${g.label})`);
+        }
       }
-      console.log(JSON.stringify(await baseCall(`/api/ideas/${encodeURIComponent(id)}/comments`, "POST", payload), null, 2));
-      return;
-    }
-    if (sub === "status") {
-      const id = rest[1];
-      const status = rest[2];
-      if (!id || !status) throw new Error("Usage: clusterctl ideas status <id> <idea|discussing|planned|building|shipped|archived>");
-      console.log(JSON.stringify(await baseCall(`/api/ideas/${encodeURIComponent(id)}`, "PATCH", { status }), null, 2));
-      return;
-    }
-    if (sub === "vote") {
-      const id = rest[1];
-      const delta = parseInt(rest[2] || "1", 10) || 1;
-      if (!id) throw new Error("Usage: clusterctl ideas vote <id> [delta]");
-      console.log(JSON.stringify(await baseCall(`/api/ideas/${encodeURIComponent(id)}/vote`, "POST", { delta }), null, 2));
-      return;
-    }
-    if (sub === "delete") {
-      const id = rest[1];
-      if (!id) throw new Error("Usage: clusterctl ideas delete <id>");
-      console.log(JSON.stringify(await baseCall(`/api/ideas/${encodeURIComponent(id)}`, "DELETE"), null, 2));
       return;
     }
 
-    let filterStatus = null;
-    const sIdx = rest.indexOf("--status");
-    if (sIdx >= 0 && rest[sIdx + 1]) filterStatus = rest[sIdx + 1];
-    const data = await baseCall("/api/ideas");
-    const list = (data.ideas || []).filter((x) => !filterStatus || x.status === filterStatus);
-    if (asJson) {
-      console.log(JSON.stringify({ ...data, ideas: list }, null, 2));
+    if (sub === "history") {
+      const qs = new URLSearchParams({ limit: String(limit) });
+      if (domain) qs.set("domain", domain);
+      const { data } = await callCmdApi(`/api/cmd/history?${qs}`);
+      if (asJson) return console.log(JSON.stringify(data, null, 2));
+      for (const h of data.history || []) {
+        console.log(`${h.ts}  ${String(h.actionId).padEnd(24)} [${h.surface}] ${h.status} (${h.latencyMs}ms) — ${h.summary || ""}`);
+      }
       return;
     }
-    console.log(`Cluster Ideas (${list.length} / ${data.count || list.length}) | node=${data.nodeId || "?"}`);
-    for (const item of list) {
-      const cCount = Array.isArray(item.comments) ? item.comments.length : 0;
-      console.log(`- [${item.status}|${item.priority}|+${item.votes || 0}|${cCount}c] ${item.id}: ${item.title}`);
-      if (item.resourceHint) console.log(`    resources: ${item.resourceHint}`);
-      for (const c of (item.comments || []).slice(-2)) {
-        console.log(`    > ${c.authorName || c.author}: ${c.text}`);
+
+    if (sub === "resolve" || sub === "run" || sub === "dispatch") {
+      const posArgs = rest.slice(1).filter((t, idx, arr) => !t.startsWith("-") && (idx === 0 || !["--domain", "--q", "--surface", "--intent", "--params", "--limit"].includes(arr[idx - 1])));
+      const targetStr = posArgs.join(" ").trim();
+      const looksLikeId = targetStr && /^[a-z0-9_-]+(?:\.[a-z0-9_-]+){1,2}$/i.test(targetStr);
+      const payload = {
+        actionId: looksLikeId ? targetStr : null,
+        intent: intentFlag || (!looksLikeId ? targetStr : null),
+        params,
+        source: { surface, actor: "cli" },
+        options: { dryRun, confirmCritical },
+      };
+      const endpoint = sub === "resolve" ? "/api/cmd/resolve" : "/api/cmd/dispatch";
+      const { status, data } = await callCmdApi(endpoint, { method: "POST", body: payload });
+      if (asJson) return console.log(JSON.stringify(data, null, 2));
+      if (status >= 400) {
+        console.error(`Command ${sub} (${status}): ${data.warning || data.error || data.summary || "Failed"}`);
+        process.exitCode = 1;
+        return;
       }
+      console.log(JSON.stringify(data, null, 2));
+      return;
     }
-    return;
+
+    throw new Error(`Unknown cmd subcommand '${sub}'. Expected catalog, resolve, run, or history.`);
   }
 
   if (cmd === "cleanup") {
@@ -1169,8 +1283,13 @@ async function main() {
     const subArgs = rest[0] && !rest[0].startsWith("-") ? rest.slice(1) : rest.slice();
     const asJson = subArgs.includes("--json");
     const invNodes = loadInventory().nodes || [];
+    const localHost = os.hostname();
+    const hasAgyCap = (n) => Array.isArray(n.capabilities) && n.capabilities.includes("agy");
     const agyNode =
-      invNodes.find((n) => Array.isArray(n.capabilities) && n.capabilities.includes("agy")) ||
+      invNodes.find((n) => n.id === localHost && hasAgyCap(n) && !isUserEndpoint(n) && n.platform !== "android") ||
+      invNodes.find((n) => n.platform !== "android" && !isUserEndpoint(n) && hasAgyCap(n)) ||
+      invNodes.find((n) => n.platform !== "android" && hasAgyCap(n)) ||
+      invNodes.find((n) => hasAgyCap(n)) ||
       invNodes.find((n) => Array.isArray(n.roles) && n.roles.includes("agy")) ||
       invNodes[0];
     if (!agyNode) throw new Error("No nodes found in inventory/nodes.json");
@@ -1179,11 +1298,35 @@ async function main() {
       const r = await nodeRequest(agyNode, "GET", "/api/agy/info");
       if (asJson) return console.log(JSON.stringify(r.data, null, 2));
       const d = r.data || {};
+      const harnessId = (d.harness && d.harness.id) || d.activeHarness || "agy";
       console.log(
-        `AGY Core: ${d.available ? "AVAILABLE" : "UNAVAILABLE"} | host=${d.activeHost || "-"} | version=${d.agyVersion || "-"} | defaultModel=${d.defaultModel || "-"} | queuePending=${d.queuePendingCount || 0}`
+        `AGY Core: ${d.available ? "AVAILABLE" : "UNAVAILABLE"} | harness=${harnessId} | host=${d.activeHost || "-"} | version=${d.agyVersion || "-"} | defaultModel=${d.defaultModel || "-"} | queuePending=${d.queuePendingCount || 0}`
       );
       for (const h of d.hosts || []) {
         console.log(`  - ${h.nodeId} (${h.platform || "?"}) v${h.agyVersion || "?"} lan=${h.lanIp || "-"} ts=${h.tailscaleIp || "-"}`);
+      }
+      return;
+    }
+
+    if (sub === "harness" || sub === "harnesses") {
+      const action = subArgs[0] && !subArgs[0].startsWith("-") ? subArgs[0] : "list";
+      if (action === "use" || action === "set") {
+        const targetHarness = subArgs[1];
+        if (!targetHarness) throw new Error("Usage: clusterctl agy harness use <agy|claude|codex|auto>");
+        const r = await nodeRequest(agyNode, "POST", "/api/agy/harness", { harness: targetHarness });
+        if (asJson) return console.log(JSON.stringify(r.data, null, 2));
+        const d = r.data || {};
+        console.log(`Active harness: ${d.resolvedHarness || targetHarness} (requested=${d.activeHarness || targetHarness}, defaultModel=${d.defaultModel || "-"})`);
+        return;
+      }
+      const r = await nodeRequest(agyNode, "GET", "/api/agy/harnesses");
+      if (asJson) return console.log(JSON.stringify(r.data, null, 2));
+      const d = r.data || {};
+      console.log(`Active harness: ${d.resolvedHarness || "-"} (configured=${d.activeHarness || "-"})`);
+      for (const h of d.harnesses || []) {
+        const mark = h.active ? "*" : " ";
+        const status = h.installed ? `installed v${h.version || "?"}` : "not installed";
+        console.log(` ${mark} ${h.id.padEnd(10)} ${h.label.padEnd(22)} [${status}] default=${h.defaultModel || "-"}`);
       }
       return;
     }
@@ -1219,6 +1362,97 @@ async function main() {
           console.log(`  - ${b.name}${win}: ${b.remainingPct}% remaining${rst}`);
         }
       }
+      if (d.economy) {
+        console.log(
+          `\nEconomy Mode: mode=${d.economy.mode} active=${d.economy.active} chatTarget=${d.economy.recommendedChatModel} fastTarget=${d.economy.recommendedFastModel}`
+        );
+      }
+      if (d.breakdown && d.breakdown.windows) {
+        const fmtTok = (n) => {
+          const v = Number(n || 0);
+          if (v >= 1e6) return `${(v / 1e6).toFixed(1)}M`;
+          if (v >= 1e3) return `${Math.round(v / 1e3)}k`;
+          return String(v);
+        };
+        console.log("\nManual vs Automation:");
+        for (const wk of ["5h", "24h", "7d"]) {
+          const w = d.breakdown.windows[wk];
+          if (!w) continue;
+          console.log(
+            `  - ${wk.padEnd(3)} Manual ${w.manual.sharePct}% (${fmtTok(w.manual.tokens)} tok) | Auto ${w.automation.sharePct}% (${fmtTok(w.automation.tokens)} tok)`
+          );
+        }
+        const top24 = (d.breakdown.windows["24h"] && d.breakdown.windows["24h"].sources) || [];
+        if (top24.length) {
+          console.log("  Top 24h sources:");
+          for (const s of top24.slice(0, 5)) {
+            console.log(`    - [${s.bucket === "automation" ? "AUTO" : "MAN"}] ${s.label}: ${fmtTok(s.tokens)} tok (${s.sharePct}%)`);
+          }
+        }
+      }
+      return;
+    }
+
+    if (sub === "economy") {
+      const action = (subArgs.find((a) => !a.startsWith("-")) || "status").toLowerCase();
+      if (["auto", "on", "off"].includes(action)) {
+        const r = await nodeRequest(agyNode, "POST", "/api/agy/economy", { mode: action });
+        if (asJson) return console.log(JSON.stringify(r.data, null, 2));
+        const e = (r.data && r.data.economy) || {};
+        console.log(
+          `AGY Economy: mode=${e.mode} active=${e.active} reason=${e.reason} chatTarget=${e.recommendedChatModel} fastTarget=${e.recommendedFastModel}`
+        );
+        return;
+      }
+      if (action !== "status") {
+        throw new Error("Usage: clusterctl agy economy [status|auto|on|off]");
+      }
+      const r = await nodeRequest(agyNode, "GET", "/api/agy/economy");
+      if (asJson) return console.log(JSON.stringify(r.data, null, 2));
+      const e = (r.data && r.data.economy) || {};
+      console.log(
+        `AGY Economy: mode=${e.mode} active=${e.active} geminiWk=${e.geminiWeeklyPct ?? "-"}% claudeWk=${e.claudeWeeklyPct ?? "-"}% chatTarget=${e.recommendedChatModel} fastTarget=${e.recommendedFastModel}`
+      );
+      return;
+    }
+
+    if (sub === "audit") {
+      const { runAiUsageAudit, formatAiUsageAuditText } = require("./lib/ai-audit");
+      let days = 7;
+      for (let i = 0; i < subArgs.length; i += 1) {
+        if (subArgs[i] === "--days" && subArgs[i + 1]) {
+          days = Number(subArgs[i + 1]) || 7;
+          i += 1;
+        }
+      }
+      const report = await runAiUsageAudit({ days });
+      if (asJson) return console.log(JSON.stringify(report, null, 2));
+      console.log(formatAiUsageAuditText(report));
+      return;
+    }
+
+    if (sub === "rolling") {
+      const { checkRollingStatus, applyRuntimeSync } = require("../shared/agent-harness/rolling-update");
+      const action = (subArgs[0] && !subArgs[0].startsWith("--")) ? subArgs[0].toLowerCase() : "status";
+      const updateCli = subArgs.includes("--update-cli");
+      const offline = subArgs.includes("--offline");
+      if (action === "sync") {
+        const res = await applyRuntimeSync({ updateCli });
+        if (asJson) return console.log(JSON.stringify(res, null, 2));
+        console.log(`AGY Rolling Sync: ${res.updated.length} change(s) applied.`);
+        for (const u of res.updated) {
+          console.log(`  - ${u.target} :: ${u.key}: ${JSON.stringify(u.from)} -> ${JSON.stringify(u.to)}`);
+        }
+        return;
+      }
+      if (action !== "status") {
+        throw new Error("Usage: clusterctl agy rolling [status|sync] [--update-cli] [--json]");
+      }
+      const st = await checkRollingStatus({ disableNetwork: offline });
+      if (asJson) return console.log(JSON.stringify(st, null, 2));
+      console.log(
+        `AGY Rolling: needsUpdate=${st.needsUpdate} cli=${st.localCliVersion || "-"}/${st.latestCliVersion || "-"} (upd=${st.cliUpdateAvailable}) models=${st.adoptedModelRelease || "-"}/${st.latestModelRelease || "-"} (new=${st.newModels.length}, removed=${st.removedModels.length}) drift=${st.configDrift.length} fp=${st.changeFingerprint}`
+      );
       return;
     }
 
@@ -1245,7 +1479,6 @@ async function main() {
       let model = null;
       let mode = null;
       let sessionId = null;
-      let ideaId = null;
       let host = null;
       const images = [];
       const free = [];
@@ -1255,7 +1488,6 @@ async function main() {
         else if (a === "--model" && argv[i + 1]) model = argv[++i];
         else if (a === "--mode" && argv[i + 1]) mode = argv[++i];
         else if (a === "--session" && argv[i + 1]) sessionId = argv[++i];
-        else if (a === "--idea" && argv[i + 1]) ideaId = argv[++i];
         else if (a === "--host" && argv[i + 1]) host = argv[++i];
         else if (a === "--image" && argv[i + 1]) {
           const imgPath = path.resolve(process.cwd(), argv[++i]);
@@ -1277,7 +1509,7 @@ async function main() {
         }
         else if (a !== "--json") free.push(a);
       }
-      return { workspace, model, mode, sessionId, ideaId, host, images, text: free.join(" ").trim() };
+      return { workspace, model, mode, sessionId, host, images, text: free.join(" ").trim() };
     };
 
     if (sub === "ask") {
@@ -1358,7 +1590,7 @@ async function main() {
       if (qSub === "add") {
         const parsed = parseAgyFlags(qArgs);
         if (!parsed.text && !parsed.images.length) {
-          throw new Error("Usage: clusterctl agy queue add [--image PATH] [--idea ID] [--workspace W] [--model M] [--mode plan|auto|safe] <prompt...>");
+          throw new Error("Usage: clusterctl agy queue add [--image PATH] [--workspace W] [--model M] [--mode plan|auto|safe] <prompt...>");
         }
         const r = await nodeRequest(agyNode, "POST", "/api/agy/queue", {
           prompt: parsed.text,
@@ -1366,8 +1598,6 @@ async function main() {
           workspace: parsed.workspace,
           model: parsed.model,
           mode: parsed.mode || "plan",
-          ideaId: parsed.ideaId,
-          autoCommentIdea: true,
           source: "clusterctl-queue",
         });
         console.log(JSON.stringify(r.data, null, 2));
@@ -1383,12 +1613,12 @@ async function main() {
       const r = await nodeRequest(agyNode, "GET", "/api/agy/queue");
       if (asJson) return console.log(JSON.stringify(r.data, null, 2));
       for (const j of r.data.jobs || []) {
-        console.log(`- [${j.status}] ${j.id}: ${j.title}${j.ideaId ? ` (idea:${j.ideaId})` : ""}`);
+        console.log(`- [${j.status}] ${j.id}: ${j.title}`);
       }
       return;
     }
 
-    throw new Error(`Unknown agy subcommand '${sub}'. Try: info | models | usage | workspaces | sessions | ask | queue`);
+    throw new Error(`Unknown agy subcommand '${sub}'. Try: info | harness | models | usage | economy | audit | rolling | workspaces | sessions | ask | queue`);
   }
 
   if (cmd === "tls") {
@@ -1658,8 +1888,13 @@ async function main() {
     const subArgs = rest[0] && !rest[0].startsWith("-") ? rest.slice(1) : rest.slice();
     const asJson = subArgs.includes("--json");
     const invNodes = loadInventory().nodes || [];
+    const localHost = os.hostname();
+    const hasAgyCap = (n) => Array.isArray(n.capabilities) && n.capabilities.includes("agy");
     const agyNode =
-      invNodes.find((n) => Array.isArray(n.capabilities) && n.capabilities.includes("agy")) ||
+      invNodes.find((n) => n.id === localHost && hasAgyCap(n) && !isUserEndpoint(n) && n.platform !== "android") ||
+      invNodes.find((n) => n.platform !== "android" && !isUserEndpoint(n) && hasAgyCap(n)) ||
+      invNodes.find((n) => n.platform !== "android" && hasAgyCap(n)) ||
+      invNodes.find((n) => hasAgyCap(n)) ||
       invNodes.find((n) => Array.isArray(n.roles) && n.roles.includes("agy")) ||
       invNodes[0];
     if (!agyNode) throw new Error("No nodes found in inventory/nodes.json");
@@ -1810,6 +2045,52 @@ async function main() {
   if (cmd === "graph") {
     const sub = rest[0] || "summary";
     const subArgs = rest.slice(1);
+    if (sub === "context-sync") {
+      const { standards } = require("../shared/knowledge-graph");
+      const wcs = standards.waymarkContextSync;
+      const mode = (subArgs[0] && !subArgs[0].startsWith("--") ? subArgs[0] : "status").toLowerCase();
+      const flagArgs = subArgs[0] && !subArgs[0].startsWith("--") ? subArgs.slice(1) : subArgs;
+      if (mode === "status") {
+        console.log(JSON.stringify(wcs.getContextSyncStatus(), null, 2));
+        return;
+      }
+      const dryRun = mode === "preview" || flagArgs.includes("--dry-run");
+      const force = flagArgs.includes("--force");
+      const includeDocs = !flagArgs.includes("--no-docs");
+      const includeSheets = !flagArgs.includes("--no-sheets");
+      let outDir = mode === "preview" ? "/tmp/gemini-ctx-preview" : null;
+      for (let i = 0; i < flagArgs.length; i++) {
+        if (flagArgs[i] === "--out-dir" && flagArgs[i + 1]) outDir = path.resolve(flagArgs[++i]);
+      }
+      const store = getGraphStore({ autoSyncIfEmpty: true });
+      const cStore = standards.createCodeStore();
+      const repoRoot = path.resolve(__dirname, "..");
+      const compile = (knownIds = {}) =>
+        wcs.compileContextBundle({
+          store,
+          codeStore: cStore && cStore.isAvailable() ? cStore : null,
+          repoDir: repoRoot,
+          privacyMax: "private",
+          knownIds,
+        });
+      const initialIds = wcs.loadSyncState();
+      const initialBundle = compile({
+        folderId: initialIds.folderId,
+        sheets: Object.fromEntries(Object.entries(initialIds.sheets || {}).map(([k, v]) => [k, v && v.sheetId])),
+        docs: Object.fromEntries(Object.entries(initialIds.docs || {}).map(([k, v]) => [k, v && v.fileId])),
+      });
+      const out = await wcs.publishContextBundle({
+        bundle: initialBundle,
+        recompileWithIds: (ids) => compile(ids),
+        dryRun,
+        force,
+        includeDocs,
+        includeSheets,
+        outDir,
+      });
+      console.log(JSON.stringify(out, null, 2));
+      return;
+    }
     if (sub === "sync") {
       const live = !subArgs.includes("--offline");
       const out = await syncGraph({ live });
@@ -1875,18 +2156,255 @@ async function main() {
       console.log(JSON.stringify(store.patchNodeOverride(nodeId, patch), null, 2));
       return;
     }
+    if (sub === "schema") {
+      const { standards } = require("../shared/knowledge-graph");
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            ...standards.schemaRegistry.describe(),
+            collectors: standards.collectorRegistry.listCollectors(),
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+    if (sub === "discourse") {
+      const { standards } = require("../shared/knowledge-graph");
+      const dStore = standards.createDiscourseStore();
+      const dAct = subArgs[0] || "status";
+      if (dAct === "status") {
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              storage: store.getStorageStats(),
+              discourse: dStore.getStats(),
+              docs: dStore.listDocs({ limit: 30 }),
+              federation: dStore.federatedJoinWithCore(store.dbPath, { limit: 30 }),
+            },
+            null,
+            2
+          )
+        );
+        return;
+      }
+      if (dAct === "doc") {
+        const docId = subArgs[1];
+        if (!docId) throw new Error("Usage: clusterctl graph discourse doc <docId>");
+        console.log(JSON.stringify(dStore.getDoc(docId) || { ok: false, error: "Not found" }, null, 2));
+        return;
+      }
+      if (dAct === "search") {
+        const q = subArgs.slice(1).join(" ").trim();
+        console.log(JSON.stringify({ ok: true, query: q, hits: dStore.searchDiscourse(q, { limit: 15 }) }, null, 2));
+        return;
+      }
+      throw new Error(`Unknown graph discourse subcommand '${dAct}' (use status|doc|search)`);
+    }
+    if (sub === "code") {
+      const { standards } = require("../shared/knowledge-graph");
+      const cStore = standards.createCodeStore();
+      const dStore = standards.createDiscourseStore();
+      const cAct = subArgs[0] || "status";
+      if (cAct === "status") {
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              code: cStore.getStats(),
+              taxonomy: standards.codeBridge.CODE_BRIDGE_TAXONOMY,
+              federation: cStore.federatedJoinWithCore(store.dbPath, { limit: 30 }),
+            },
+            null,
+            2
+          )
+        );
+        return;
+      }
+      if (cAct === "index") {
+        const repoRoot = path.resolve(__dirname, "..");
+        const indexed = standards.codeBridge.indexCodebase({
+          rootDir: repoRoot,
+          discourseStore: dStore.isAvailable() ? dStore : null,
+        });
+        const saved = cStore.replaceIndex(indexed);
+        console.log(JSON.stringify({ ok: saved.ok, durationMs: indexed.meta.durationMs, stats: saved.stats }, null, 2));
+        return;
+      }
+      if (cAct === "search") {
+        const q = subArgs.slice(1).join(" ").trim();
+        console.log(JSON.stringify({ ok: true, query: q, hits: cStore.searchCode(q, { limit: 20 }) }, null, 2));
+        return;
+      }
+      if (cAct === "file") {
+        const fp = subArgs[1];
+        if (!fp) throw new Error("Usage: clusterctl graph code file <repo-relative-path>");
+        console.log(JSON.stringify(cStore.getFileDetail(fp) || { ok: false, error: "File not indexed" }, null, 2));
+        return;
+      }
+      if (cAct === "impact") {
+        const target = subArgs[1];
+        if (!target) throw new Error("Usage: clusterctl graph code impact <file|symbol|route|table|owner>");
+        console.log(JSON.stringify({ ok: true, ...cStore.traceCodeImpact(target, { maxDepth: 4 }) }, null, 2));
+        return;
+      }
+      if (cAct === "bridges") {
+        const kind = subArgs[1] || null;
+        console.log(
+          JSON.stringify({ ok: true, bridges: cStore.listBridges({ bridgeKind: kind, limit: 50 }) }, null, 2)
+        );
+        return;
+      }
+      if (cAct === "audit") {
+        const refresh = subArgs.includes("--refresh");
+        let audit = !refresh ? cStore.getContractAudit() : null;
+        if (!audit) {
+          const repoRoot = path.resolve(__dirname, "..");
+          const indexed = standards.codeBridge.indexCodebase({
+            rootDir: repoRoot,
+            discourseStore: dStore.isAvailable() ? dStore : null,
+          });
+          audit = indexed.contractAudit || null;
+          if (audit) cStore.saveContractAudit(audit);
+        }
+        console.log(JSON.stringify({ ok: true, audit }, null, 2));
+        return;
+      }
+      if (cAct === "embed") {
+        const { execFileSync } = require("child_process");
+        const script = path.resolve(__dirname, "..", "scripts", "index-code-graph.js");
+        const passArgs = [script, "--embed"];
+        if (subArgs.includes("--force")) passArgs.push("--force");
+        if (subArgs.includes("--no-index")) passArgs.push("--embed-only");
+        const out = execFileSync(process.execPath, passArgs, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+        process.stdout.write(out);
+        return;
+      }
+      throw new Error(`Unknown graph code subcommand '${cAct}' (use status|index|search|file|impact|bridges|audit|embed)`);
+    }
+    if (sub === "export") {
+      const { standards } = require("../shared/knowledge-graph");
+      let format = "json";
+      let privacyMax = "vault";
+      let namespace = null;
+      let outPath = null;
+      for (let i = 0; i < subArgs.length; i++) {
+        if (subArgs[i] === "--format" && subArgs[i + 1]) format = subArgs[++i];
+        else if (subArgs[i] === "--privacy" && subArgs[i + 1]) privacyMax = subArgs[++i];
+        else if (subArgs[i] === "--namespace" && subArgs[i + 1]) namespace = subArgs[++i];
+        else if (subArgs[i] === "--out" && subArgs[i + 1]) outPath = subArgs[++i];
+      }
+      store.ensureLoaded();
+      const exported = standards.exportGraph(store.state, format, {
+        privacyMax,
+        namespace,
+        includeRetired: format === "json",
+      });
+      if (outPath) {
+        fs.writeFileSync(outPath, exported.body, "utf8");
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              outPath,
+              format: exported.format,
+              nodeCount: exported.nodeCount,
+              edgeCount: exported.edgeCount,
+            },
+            null,
+            2
+          )
+        );
+      } else {
+        process.stdout.write(exported.body);
+      }
+      return;
+    }
+    if (sub === "embed") {
+      const { standards } = require("../shared/knowledge-graph");
+      const { createLocalAiClient } = require("../shared/app-kit");
+      let limit = 1500;
+      const force = subArgs.includes("--force");
+      for (let i = 0; i < subArgs.length; i++) {
+        if (subArgs[i] === "--limit" && subArgs[i + 1]) limit = Math.max(1, parseInt(subArgs[++i], 10) || 1500);
+      }
+      store.ensureLoaded();
+      const out = await standards.semantic.embedGraphNodes(store, createLocalAiClient(), { limit, force });
+      console.log(JSON.stringify(out, null, 2));
+      return;
+    }
+    if (sub === "search") {
+      const { standards } = require("../shared/knowledge-graph");
+      const { createLocalAiClient } = require("../shared/app-kit");
+      let privacyMax = "lan";
+      let tokenBudget = 800;
+      let namespaces = null;
+      const qParts = [];
+      for (let i = 0; i < subArgs.length; i++) {
+        if (subArgs[i] === "--privacy" && subArgs[i + 1]) privacyMax = subArgs[++i];
+        else if (subArgs[i] === "--budget" && subArgs[i + 1]) tokenBudget = Math.max(100, parseInt(subArgs[++i], 10) || 800);
+        else if (subArgs[i] === "--namespace" && subArgs[i + 1]) namespaces = subArgs[++i].split(",").map((s) => s.trim()).filter(Boolean);
+        else if (subArgs[i] !== "--json") qParts.push(subArgs[i]);
+      }
+      const queryText = qParts.join(" ").trim();
+      if (!queryText) throw new Error("Usage: clusterctl graph search <query...> [--privacy P] [--budget N] [--namespace N]");
+      store.ensureLoaded();
+      const res = await standards.semantic.semanticContextSearch(store, queryText, {
+        localAi: createLocalAiClient(),
+        privacyMax,
+        namespaces,
+        tokenBudget,
+        surface: "cli-search",
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    if (sub === "context") {
+      let privacyMax = "lan";
+      let tokenBudget = 1200;
+      let namespaces = null;
+      let surface = "cli";
+      const qParts = [];
+      for (let i = 0; i < subArgs.length; i++) {
+        if (subArgs[i] === "--privacy" && subArgs[i + 1]) privacyMax = subArgs[++i];
+        else if (subArgs[i] === "--budget" && subArgs[i + 1]) tokenBudget = Math.max(100, parseInt(subArgs[++i], 10) || 1200);
+        else if (subArgs[i] === "--namespace" && subArgs[i + 1]) namespaces = subArgs[++i].split(",").map((s) => s.trim()).filter(Boolean);
+        else if (subArgs[i] === "--surface" && subArgs[i + 1]) surface = subArgs[++i];
+        else if (subArgs[i] !== "--json") qParts.push(subArgs[i]);
+      }
+      const res = store.compileContext({
+        query: qParts.join(" "),
+        surface,
+        namespaces,
+        privacyMax,
+        tokenBudget,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
     if (sub === "query") {
       let type = null;
       let room = null;
       let host = null;
+      let tag = null;
+      let lifecycle = null;
+      let activeOnly = false;
+      let limit = 50;
       const qParts = [];
       for (let i = 0; i < subArgs.length; i++) {
         if (subArgs[i] === "--type" && subArgs[i + 1]) type = subArgs[++i];
         else if (subArgs[i] === "--room" && subArgs[i + 1]) room = subArgs[++i];
         else if (subArgs[i] === "--host" && subArgs[i + 1]) host = subArgs[++i];
+        else if (subArgs[i] === "--tag" && subArgs[i + 1]) tag = subArgs[++i];
+        else if (subArgs[i] === "--lifecycle" && subArgs[i + 1]) lifecycle = subArgs[++i];
+        else if (subArgs[i] === "--active-only") activeOnly = true;
+        else if (subArgs[i] === "--limit" && subArgs[i + 1]) limit = Math.max(1, parseInt(subArgs[++i], 10) || 50);
         else if (subArgs[i] !== "--json") qParts.push(subArgs[i]);
       }
-      const nodes = store.findNodes({ type, room, host, query: qParts.join(" ") || null });
+      const nodes = store.findNodes({ type, room, host, tag, lifecycle, activeOnly, limit, query: qParts.join(" ") || null });
       console.log(JSON.stringify({ count: nodes.length, nodes }, null, 2));
       return;
     }
@@ -2129,22 +2647,87 @@ async function main() {
       console.log(JSON.stringify(await callHomeHubApi({ action: "room", room: subArgs[0] }), null, 2));
       return;
     }
-    if (sub === "devices") {
+    if (sub === "devices" || sub === "ha-devices") {
       let room = null;
       let device = null;
+      let source = null;
+      let domain = null;
+      let integration = null;
       for (let i = 0; i < subArgs.length; i++) {
         if (subArgs[i] === "--room" && subArgs[i + 1]) room = subArgs[++i];
         else if (subArgs[i] === "--q" && subArgs[i + 1]) device = subArgs[++i];
+        else if (subArgs[i] === "--source" && subArgs[i + 1]) source = subArgs[++i];
+        else if (subArgs[i] === "--domain" && subArgs[i + 1]) domain = subArgs[++i];
+        else if (subArgs[i] === "--integration" && subArgs[i + 1]) integration = subArgs[++i];
       }
-      console.log(JSON.stringify(await callHomeHubApi({ action: "devices", room, device }), null, 2));
+      console.log(
+        JSON.stringify(
+          await callHomeHubApi({
+            action: sub === "ha-devices" ? "ha_devices" : "devices",
+            room,
+            device,
+            source,
+            domain,
+            integration,
+          }),
+          null,
+          2
+        )
+      );
+      return;
+    }
+    if (sub === "ha-service") {
+      const confirmCritical = subArgs.includes("--confirm-critical");
+      const clean = subArgs.filter((a) => a !== "--confirm-critical");
+      const [domain, service, jsonRaw] = clean;
+      if (!domain || !service) {
+        throw new Error("Usage: clusterctl home ha-service <domain> <service> ['{\"entity_id\":\"...\"}'] [--confirm-critical]");
+      }
+      const serviceData = jsonRaw ? JSON.parse(jsonRaw) : {};
+      const out = await callHomeHubApi({ action: "ha_service", domain, service, serviceData, confirmCritical });
+      console.log(JSON.stringify(out, null, 2));
+      if (!out.ok) process.exit(1);
       return;
     }
     if (sub === "control") {
       const confirmCritical = subArgs.includes("--confirm-critical");
-      const clean = subArgs.filter((a) => a !== "--confirm-critical");
-      const [device, state] = clean;
-      if (!device || !state) throw new Error("Usage: clusterctl home control <device> <ON|OFF|TOGGLE> [--confirm-critical]");
-      const out = await callHomeHubApi({ action: "control", device, state, confirmCritical });
+      let brightness = null;
+      let colorTemp = null;
+      let color = null;
+      let temperature = null;
+      let hvacMode = null;
+      let operationMode = null;
+      let source = null;
+      const positional = [];
+      for (let i = 0; i < subArgs.length; i++) {
+        const a = subArgs[i];
+        if (a === "--confirm-critical") continue;
+        if (a === "--brightness" && subArgs[i + 1]) brightness = Number(subArgs[++i]);
+        else if (a === "--color-temp" && subArgs[i + 1]) colorTemp = Number(subArgs[++i]);
+        else if (a === "--color" && subArgs[i + 1]) color = subArgs[++i];
+        else if (a === "--temp" && subArgs[i + 1]) temperature = Number(subArgs[++i]);
+        else if (a === "--hvac-mode" && subArgs[i + 1]) hvacMode = subArgs[++i];
+        else if (a === "--operation-mode" && subArgs[i + 1]) operationMode = subArgs[++i];
+        else if (a === "--source" && subArgs[i + 1]) source = subArgs[++i];
+        else positional.push(a);
+      }
+      const [device, state] = positional;
+      if (!device || (!state && !color && brightness === null && colorTemp === null && temperature === null && !hvacMode && !operationMode)) {
+        throw new Error("Usage: clusterctl home control <device|entity_id> [ON|OFF|TOGGLE] [--color green] [--brightness N] [--temp N] [--confirm-critical]");
+      }
+      const out = await callHomeHubApi({
+        action: "control",
+        device,
+        state: state || null,
+        brightness,
+        colorTemp,
+        color,
+        temperature,
+        hvacMode,
+        operationMode,
+        source,
+        confirmCritical,
+      });
       console.log(JSON.stringify(out, null, 2));
       if (!out.ok) process.exit(1);
       return;
@@ -2263,12 +2846,38 @@ async function main() {
     throw new Error(`Unknown e2e subcommand '${sub}' (expected status|setup|run)`);
   }
 
-  if (cmd === "test" || cmd === "audit" || cmd === "smoke" || cmd === "scaffold") {
+  if (cmd === "drive") {
+    await handleDriveCommand(rest);
+    return;
+  }
+
+  if (cmd === "blog") {
+    await handleBlogCommand(rest);
+    return;
+  }
+
+  if (cmd === "video") {
+    await handleVideoCommand(rest);
+    return;
+  }
+
+  if (cmd === "llm") {
+    await handleLlmCommand(rest);
+    return;
+  }
+
+  if (cmd === "test" || cmd === "audit" || cmd === "smoke" || cmd === "scaffold" || cmd === "eval" || cmd === "twin" || cmd === "voice-pack" || cmd === "voice" || cmd === "civic" || cmd === "civic-voice") {
     const scriptMap = {
       test: "run-tests.js",
       audit: "audit-repo.js",
       smoke: "ui-smoke.mjs",
       scaffold: "scaffold-app.js",
+      eval: "ai-eval.js",
+      twin: "user-twin.js",
+      "voice-pack": "voice-pack.js",
+      voice: "voice-pack.js",
+      civic: "civic-voice.js",
+      "civic-voice": "civic-voice.js",
     };
     const scriptName = scriptMap[cmd];
     const scriptPath = path.join(REPO_ROOT, "scripts", scriptName);

@@ -10,6 +10,7 @@ const { mqttWire, createBusClient, TOPIC_ROOT } = require("../../event-bus");
 const {
   createProgressStore,
   createMediaCoordinator,
+  createTargetRegistry,
   classifyNodeTarget,
   normalizeMediaItem,
 } = require("../index");
@@ -172,6 +173,19 @@ function runUnitTests() {
     assert.strictEqual(ps2.getResumeOffset(movie.mediaId).resumeSec, 1195);
     assert.strictEqual(ps2.getContainerProgress("dvd:dino:abc123").lastMediaId, movie.mediaId);
 
+    // Forced zero-position write (e.g., after a VLC read-error crash) must NOT clobber deep bookmark
+    const kept = ps2.recordProgress(movie, { positionSec: 0, durationSec: 4000, force: true });
+    assert.strictEqual(kept.positionSec, 1200);
+    assert.strictEqual(ps2.getResumeOffset(movie.mediaId).resumeSec, 1195);
+
+    // Explicit allowReset resets the bookmark
+    const resetRec = ps2.recordProgress(movie, { positionSec: 0, durationSec: 4000, force: true, allowReset: true });
+    assert.strictEqual(resetRec.positionSec, 0);
+    assert.strictEqual(ps2.getResumeOffset(movie.mediaId).resumable, false);
+
+    // Restore 1200s before testing completion
+    ps2.recordProgress(movie, { positionSec: 1200, durationSec: 4000, force: true });
+
     // At 95% -> marked completed, no longer auto-resumable
     const doneRec = ps2.recordProgress(movie, { positionSec: 3820, durationSec: 4000, force: true });
     assert.strictEqual(doneRec.completed, true);
@@ -332,8 +346,216 @@ async function runCoordinatorIntegrationTests() {
   }
 }
 
+async function runSourceStoppedRegressionTest() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "media-source-stop-"));
+  const progressStore = createProgressStore({
+    provider: "disc-caster",
+    storePath: path.join(tmpDir, "disc.json"),
+  });
+  const targets = [
+    { id: "media-box-1", label: "Living Room TV", kind: "kodi", roomId: "sitting_room", online: true, supportsVolume: true },
+  ];
+  const targetRegistry = {
+    getTargets: async () => targets,
+    getTarget: async (id) => targets.find((t) => t.id === id) || null,
+    publishTargets: async () => {},
+  };
+  const mockDriver = {
+    play: async () => ({ ok: true, launchMode: "kodi" }),
+    stop: async () => ({ ok: true }),
+    getStatus: async () => ({ playing: true, paused: false, positionSec: 0, durationSec: 0 }),
+  };
+  const drivers = { getDriver: () => mockDriver, browser: { broadcastPlayerCommand: () => {} } };
+  let sourceState = { available: true, state: "playing", paused: false, time: 1560, length: 5175 };
+  const provider = {
+    preparePlayback: async ({ media }) => ({ streamUrl: "http://127.0.0.1:8095/disc-caster/hls/stream.m3u8", media }),
+    getSourceStatus: async () => ({ ...sourceState }),
+    stopSource: async () => ({ ok: true }),
+  };
+  const coord = createMediaCoordinator({
+    provider,
+    providerId: "disc-caster",
+    instanceId: "mac",
+    nodeId: "mac",
+    progressStore,
+    targetRegistry,
+    drivers,
+    trackerIntervalMs: 0,
+  });
+
+  try {
+    const dvd = {
+      mediaId: "dvd:lorax:18d46167:t4",
+      containerId: "dvd:lorax:18d46167",
+      mediaKind: "video",
+      sourceKind: "live-disc",
+      timelineOwner: "source",
+      title: "The Lorax",
+      durationSec: 5175,
+    };
+    await coord.play({ media: dvd, targetId: "media-box-1" });
+    const firstCheck = await coord.refreshSessionPosition();
+    assert.strictEqual(firstCheck.alive, true);
+    assert.strictEqual(coord.getActiveSession().positionSec, 1560);
+
+    // Simulate VLC dvdread crash: process still answers HTTP with state="stopped", time=0
+    sourceState = { available: true, state: "stopped", paused: false, time: 0, length: 0 };
+    const crashCheck = await coord.refreshSessionPosition();
+    assert.strictEqual(crashCheck.alive, false);
+    assert.strictEqual(coord.getActiveSession().positionSec, 1560);
+
+    await coord.stopSession({ stopSource: true });
+    assert.strictEqual(progressStore.getProgress(dvd.mediaId).positionSec, 1560);
+  } finally {
+    progressStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function runRestartSeekAndStandaloneTests() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "media-restart-seek-"));
+  const progressStore = createProgressStore({
+    provider: "disc-caster",
+    storePath: path.join(tmpDir, "disc.json"),
+  });
+  const targets = [
+    {
+      id: "media-box-1",
+      label: "Living Room TV",
+      kind: "kodi",
+      roomId: "sitting_room",
+      online: true,
+      playerStreamKind: "hls",
+      supportsVolume: true,
+    },
+  ];
+  const targetRegistry = {
+    getTargets: async () => targets,
+    getTarget: async (id) => targets.find((t) => t.id === id) || null,
+    publishTargets: async () => {},
+  };
+  const playCalls = [];
+  const browserCmds = [];
+  const mockDriver = {
+    play: async (tgt, opts) => {
+      playCalls.push({ targetId: tgt.id, streamUrl: opts.streamUrl });
+      return { ok: true, launchMode: "kodi" };
+    },
+    stop: async () => ({ ok: true }),
+    getStatus: async () => ({ playing: true, paused: false, positionSec: 0, durationSec: 0 }),
+  };
+  const drivers = {
+    getDriver: () => mockDriver,
+    browser: { broadcastPlayerCommand: (cmd) => browserCmds.push(cmd) },
+  };
+  let sourceState = { available: true, state: "playing", paused: false, time: 600, length: 4381, title: 4 };
+  const provider = {
+    preparePlayback: async ({ media }) => ({
+      streamUrl: "http://192.0.2.52:8095/disc-caster/hls/stream.m3u8?v=100",
+      streamUrlRel: "/disc-caster/hls/stream.m3u8?v=100",
+      media,
+    }),
+    getSourceStatus: async () => ({ ...sourceState }),
+    controlSource: async (action, params) => {
+      if (action === "seek") sourceState.time = params.positionSec || 900;
+      return {
+        ok: true,
+        action,
+        restarted: true,
+        stream: { hlsGen: "999", hlsRelativeUrl: "/disc-caster/hls/stream.m3u8" },
+        source: { ...sourceState },
+      };
+    },
+    stopSource: async () => ({ ok: true }),
+  };
+
+  const coord = createMediaCoordinator({
+    provider,
+    providerId: "disc-caster",
+    instanceId: "mac",
+    nodeId: "mac",
+    progressStore,
+    targetRegistry,
+    drivers,
+    trackerIntervalMs: 0,
+  });
+
+  try {
+    // 1. Standalone "Watch Right Here" seek when activeSession === null
+    const standaloneRes = await coord.control(null, "seek", { positionSec: 720 });
+    assert.strictEqual(standaloneRes.ok, true);
+    assert.strictEqual(standaloneRes.restarted, true);
+    assert.ok(browserCmds.some((c) => c.type === "seek-sync" && c.streamUrl === "/disc-caster/hls/stream.m3u8?v=999"));
+
+    // 2. Active Kodi session restarted seek -> immediate re-cue with ?v=999 (< 500ms, no 5s timeout)
+    const dvd = {
+      mediaId: "dvd:family:cc39bde2:t5",
+      containerId: "dvd:family:cc39bde2",
+      mediaKind: "video",
+      sourceKind: "live-disc",
+      timelineOwner: "source",
+      title: "Family Multi Features",
+      durationSec: 4381,
+      metadata: { discKind: "dvd", title: 5 },
+    };
+    await coord.play({ media: dvd, targetId: "media-box-1" });
+    browserCmds.length = 0;
+    playCalls.length = 0;
+
+    const t0 = Date.now();
+    await coord.control("media-box-1", "seek", { positionSec: 1200 });
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 500, `Restarted seek should re-cue immediately, took ${elapsed}ms`);
+    assert.ok(browserCmds.some((c) => c.type === "seek-sync" && c.streamUrl === "/disc-caster/hls/stream.m3u8?v=999"));
+    assert.ok(playCalls.some((p) => p.streamUrl.includes("?v=999")));
+
+    // 3. Transient short intro title length must NOT clobber 4381s movie duration
+    sourceState = { available: true, state: "playing", paused: false, time: 10, length: 26, title: 2 };
+    await coord.refreshSessionPosition();
+    assert.strictEqual(coord.getActiveSession().durationSec, 4381);
+
+    // 4. Kodi driver clears Linux tty1/fb0 console layer without blanking fb0 sysfs
+    const kodiDriverSrc = fs.readFileSync(path.resolve(__dirname, "../targets/kodi-driver.js"), "utf8");
+    assert.ok(kodiDriverSrc.includes("/dev/tty1"), "kodi-driver.js must clear /dev/tty1");
+    assert.ok(kodiDriverSrc.includes("/dev/fb0"), "kodi-driver.js must zero /dev/fb0");
+    assert.ok(kodiDriverSrc.includes("cursor_blink"), "kodi-driver.js must disable fbcon cursor_blink");
+    assert.ok(!kodiDriverSrc.includes("/sys/class/graphics/fb0/blank"), "kodi-driver.js must not blank /sys/class/graphics/fb0/blank");
+
+    await coord.stopSession({ stopSource: true });
+  } finally {
+    progressStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function runTargetRegistryLookupTests() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "media-reg-"));
+  const peersFile = path.join(tmpDir, "peers.json");
+  fs.writeFileSync(
+    peersFile,
+    JSON.stringify({
+      peers: [
+        { id: "media-box-1", platform: "linux", lanIp: "192.0.2.35", capabilities: ["kodi", "tv"], roles: ["media", "tv"] },
+      ],
+    })
+  );
+  try {
+    const reg = createTargetRegistry({ peersFile, agentPort: 1 });
+    const plain = await reg.getTarget("media-box-1");
+    assert.ok(plain && plain.id === "media-box-1");
+    const prefixed = await reg.getTarget("kodi:media-box-1");
+    assert.ok(prefixed && prefixed.id === "media-box-1");
+    assert.strictEqual(await reg.getTarget("kodi:missing-box"), null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 runUnitTests();
 runCoordinatorIntegrationTests()
+  .then(() => runSourceStoppedRegressionTest())
+  .then(() => runRestartSeekAndStandaloneTests())
+  .then(() => runTargetRegistryLookupTests())
   .then(() => {
     console.log("[PASS] shared/media-core unit & integration tests PASSED");
   })

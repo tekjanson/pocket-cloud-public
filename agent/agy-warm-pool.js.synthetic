@@ -1,0 +1,14 @@
+{
+  "workflows": [
+    {
+      "id": "agy-warm-worker-pool",
+      "user_intent": "Provide warm persistent agent CLI worker pool delegating to shared agent-harness SDK",
+      "trigger": "router.warm_fast_turn",
+      "steps": [
+        "setup:load_shared_agent_harness_pool",
+        "transform:delegate_warm_pool_lifecycle_to_shared_sdk"
+      ],
+      "outcome": "Voice and HUD surfaces get sub-second responses without cold CLI startup overhead"
+    }
+  ]
+}

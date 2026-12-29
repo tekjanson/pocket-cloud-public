@@ -11,6 +11,7 @@ const {
   keyFingerprint,
 } = require("./crypto");
 const { createSheetsClient } = require("./sheets-client");
+const { createLastPassClient } = require("./lastpass-client");
 
 const SERVICE_SYNONYMS = {
   netflix: ["netflix"],
@@ -63,8 +64,40 @@ function colLetter(idx) {
   return out;
 }
 
+function normalizeLastPassConfig(raw) {
+  const obj = raw && typeof raw === "object" ? raw : {};
+  return {
+    enabled: Boolean(obj.enabled),
+    folder: String(obj.folder || "").trim(),
+    sync: ["auto", "now", "no"].includes(obj.sync) ? obj.sync : "auto",
+    binary: String(obj.binary || "").trim() || null,
+  };
+}
+
+function resolveProviders(cfg) {
+  if (!cfg || typeof cfg !== "object") return [];
+  const hasWaymark = Boolean(cfg.sheetId);
+  const lp = normalizeLastPassConfig(cfg.lastpass);
+  const hasLastPass = lp.enabled;
+
+  if (Array.isArray(cfg.providers) && cfg.providers.length > 0) {
+    const out = [];
+    for (const p of cfg.providers) {
+      if (p === "waymark" && hasWaymark && !out.includes("waymark")) out.push("waymark");
+      if (p === "lastpass" && hasLastPass && !out.includes("lastpass")) out.push("lastpass");
+    }
+    if (out.length > 0) return out;
+  }
+
+  const defaults = [];
+  if (hasWaymark) defaults.push("waymark");
+  if (hasLastPass) defaults.push("lastpass");
+  return defaults;
+}
+
 /**
- * Create an air-gapped Pocket Cloud secret vault client backed by Waymark + local vault.key.
+ * Create an air-gapped Pocket Cloud secret vault client backed by Waymark + local vault.key
+ * and optional LastPass CLI (`lpass`).
  */
 function createVaultClient(opts = {}) {
   const clusterDir = opts.clusterDir || defaultClusterDir();
@@ -72,31 +105,99 @@ function createVaultClient(opts = {}) {
   const keyPath = opts.keyPath || path.join(clusterDir, "vault.key");
   const sheets = opts.sheetsClient || createSheetsClient({ serviceAccountPath: opts.serviceAccountPath });
 
-  function getConfig() {
+  function readRawConfig() {
     try {
       if (!fs.existsSync(configPath)) return null;
       const parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
-      return parsed && parsed.sheetId ? parsed : null;
+      return parsed && typeof parsed === "object" ? parsed : null;
     } catch {
       return null;
     }
+  }
+
+  function writeRawConfig(next) {
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    fs.writeFileSync(configPath, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+    try { fs.chmodSync(configPath, 0o600); } catch {}
+    return next;
+  }
+
+  function getConfig() {
+    const parsed = readRawConfig();
+    if (!parsed) return null;
+    const lp = normalizeLastPassConfig(parsed.lastpass);
+    return parsed.sheetId || lp.enabled ? parsed : null;
+  }
+
+  function getLastPassClient(cfgOverride = null) {
+    const cfg = cfgOverride || readRawConfig() || {};
+    const lp = normalizeLastPassConfig(cfg.lastpass);
+    if (opts.lastpassClient) return opts.lastpassClient;
+    return createLastPassClient({
+      binary: lp.binary,
+      folder: lp.folder,
+      sync: lp.sync,
+      inferServiceId,
+    });
   }
 
   function saveConfig(cfg) {
     if (!cfg || !cfg.sheetId) {
       throw new Error("sheetId is required in vault config");
     }
-    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    const existing = readRawConfig() || {};
     const next = {
       sheetId: String(cfg.sheetId).trim(),
       sheetUrl: String(cfg.sheetUrl || "").trim() || null,
       range: String(cfg.range || "A1:F200").trim(),
-      createdAt: cfg.createdAt || new Date().toISOString(),
+      createdAt: cfg.createdAt || existing.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
-    fs.writeFileSync(configPath, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
-    try { fs.chmodSync(configPath, 0o600); } catch {}
-    return next;
+    if (existing.lastpass) {
+      next.lastpass = normalizeLastPassConfig(existing.lastpass);
+    }
+    if (Array.isArray(existing.providers) && existing.providers.length > 0) {
+      next.providers = resolveProviders({ ...next, providers: existing.providers });
+    } else if (next.lastpass && next.lastpass.enabled) {
+      next.providers = ["waymark", "lastpass"];
+    }
+    return writeRawConfig(next);
+  }
+
+  function saveLastPassConfig({ enabled, folder, sync, binary, priority, only } = {}) {
+    const existing = readRawConfig() || {};
+    const prevLp = normalizeLastPassConfig(existing.lastpass);
+    const nextLp = normalizeLastPassConfig({
+      enabled: enabled !== undefined ? Boolean(enabled) : prevLp.enabled,
+      folder: folder !== undefined ? folder : prevLp.folder,
+      sync: sync !== undefined ? sync : prevLp.sync,
+      binary: binary !== undefined ? binary : prevLp.binary,
+    });
+
+    const hasWaymark = Boolean(existing.sheetId);
+    let providers;
+    if (!nextLp.enabled) {
+      providers = hasWaymark ? ["waymark"] : [];
+    } else if (only) {
+      providers = ["lastpass"];
+    } else if (priority === "first") {
+      providers = hasWaymark ? ["lastpass", "waymark"] : ["lastpass"];
+    } else if (priority === "fallback") {
+      providers = hasWaymark ? ["waymark", "lastpass"] : ["lastpass"];
+    } else if (Array.isArray(existing.providers) && existing.providers.includes("lastpass")) {
+      providers = resolveProviders({ ...existing, lastpass: nextLp });
+    } else {
+      providers = hasWaymark ? ["waymark", "lastpass"] : ["lastpass"];
+    }
+
+    const next = {
+      ...existing,
+      lastpass: nextLp,
+      providers,
+      createdAt: existing.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    return writeRawConfig(next);
   }
 
   function readLocalKey() {
@@ -141,8 +242,8 @@ function createVaultClient(opts = {}) {
 
   async function fetchParsedRows() {
     const cfg = getConfig();
-    if (!cfg) {
-      throw Object.assign(new Error("Vault is not initialized (run clusterctl secrets init)"), { statusCode: 404 });
+    if (!cfg || !cfg.sheetId) {
+      throw Object.assign(new Error("Waymark vault is not initialized (run clusterctl secrets init)"), { statusCode: 404 });
     }
     const values = await sheets.getValues(cfg.sheetId, cfg.range || "A1:F200");
     const headers = Array.isArray(values[0]) ? values[0] : [];
@@ -171,56 +272,104 @@ function createVaultClient(opts = {}) {
     return { cfg, cols, values, entries };
   }
 
+  async function getLastPassStatus() {
+    const rawCfg = readRawConfig() || {};
+    const lpCfg = normalizeLastPassConfig(rawCfg.lastpass);
+    const lpClient = getLastPassClient(rawCfg);
+    const cliStatus = await lpClient.getStatus();
+    return {
+      ...lpCfg,
+      installed: Boolean(cliStatus.installed),
+      binaryPath: cliStatus.binaryPath || null,
+      version: cliStatus.version || null,
+      loggedIn: Boolean(cliStatus.loggedIn),
+      error: cliStatus.error || null,
+    };
+  }
+
   /**
    * Return LLM-safe vault metadata with zero plaintext credentials or keys.
    */
   async function getMetadataStatus() {
+    const rawCfg = readRawConfig();
     const cfg = getConfig();
     const key = readLocalKey();
+    const lpCfg = normalizeLastPassConfig(rawCfg && rawCfg.lastpass);
+    const lpClient = getLastPassClient(rawCfg);
+    const lpCliStatus = await lpClient.getStatus();
+    const providers = resolveProviders(rawCfg);
+
     const base = {
-      configured: Boolean(cfg && cfg.sheetId),
-      sheetId: cfg ? cfg.sheetId : null,
-      sheetUrl: cfg ? cfg.sheetUrl : null,
+      configured: Boolean((cfg && cfg.sheetId) || lpCfg.enabled),
+      providers,
+      sheetId: cfg && cfg.sheetId ? cfg.sheetId : null,
+      sheetUrl: cfg && cfg.sheetUrl ? cfg.sheetUrl : null,
       configPath,
       keyPath,
       keyPresent: Boolean(key),
       keyFingerprint: key ? keyFingerprint(key) : null,
       serviceAccountPresent: sheets.hasServiceAccount(),
+      lastpass: {
+        enabled: lpCfg.enabled,
+        folder: lpCfg.folder,
+        sync: lpCfg.sync,
+        installed: Boolean(lpCliStatus.installed),
+        binaryPath: lpCliStatus.binaryPath || null,
+        version: lpCliStatus.version || null,
+        loggedIn: Boolean(lpCliStatus.loggedIn),
+        error: lpCliStatus.error || null,
+      },
       entries: [],
       error: null,
     };
 
-    if (!cfg || !cfg.sheetId || !sheets.hasServiceAccount()) {
-      return base;
+    const waymarkEntries = [];
+    if (cfg && cfg.sheetId && sheets.hasServiceAccount()) {
+      try {
+        const { entries } = await fetchParsedRows();
+        for (const e of entries) {
+          const userEnc = isEncrypted(e.usernameRaw);
+          const passEnc = isEncrypted(e.passwordRaw);
+          let canDecrypt = true;
+          if (passEnc) {
+            canDecrypt = Boolean(key && decryptCell(key, cfg.sheetId, e.passwordRaw) !== null);
+          }
+          if (userEnc && canDecrypt) {
+            canDecrypt = Boolean(key && decryptCell(key, cfg.sheetId, e.usernameRaw) !== null);
+          }
+          waymarkEntries.push({
+            rowNumber: e.rowNumber,
+            site: e.site,
+            serviceId: e.serviceId,
+            category: e.category,
+            url: e.url,
+            hasUsername: Boolean(e.usernameRaw),
+            hasPassword: Boolean(e.passwordRaw),
+            usernameEncrypted: userEnc,
+            passwordEncrypted: passEnc,
+            canDecrypt,
+            source: "waymark",
+          });
+        }
+      } catch (err) {
+        base.error = err.message;
+      }
     }
 
-    try {
-      const { entries } = await fetchParsedRows();
-      base.entries = entries.map((e) => {
-        const userEnc = isEncrypted(e.usernameRaw);
-        const passEnc = isEncrypted(e.passwordRaw);
-        let canDecrypt = true;
-        if (passEnc) {
-          canDecrypt = Boolean(key && decryptCell(key, cfg.sheetId, e.passwordRaw) !== null);
-        }
-        if (userEnc && canDecrypt) {
-          canDecrypt = Boolean(key && decryptCell(key, cfg.sheetId, e.usernameRaw) !== null);
-        }
-        return {
-          rowNumber: e.rowNumber,
-          site: e.site,
-          serviceId: e.serviceId,
-          category: e.category,
-          url: e.url,
-          hasUsername: Boolean(e.usernameRaw),
-          hasPassword: Boolean(e.passwordRaw),
-          usernameEncrypted: userEnc,
-          passwordEncrypted: passEnc,
-          canDecrypt,
-        };
-      });
-    } catch (err) {
-      base.error = err.message;
+    const lastpassEntries = [];
+    if (lpCfg.enabled && lpCliStatus.installed && lpCliStatus.loggedIn) {
+      try {
+        const lpList = await lpClient.listEntries({ folder: lpCfg.folder, sync: lpCfg.sync });
+        lastpassEntries.push(...lpList);
+      } catch (err) {
+        base.lastpass.error = err.message;
+      }
+    }
+
+    const order = providers.length > 0 ? providers : ["waymark", "lastpass"];
+    for (const provider of order) {
+      if (provider === "waymark") base.entries.push(...waymarkEntries);
+      if (provider === "lastpass") base.entries.push(...lastpassEntries);
     }
     return base;
   }
@@ -240,13 +389,8 @@ function createVaultClient(opts = {}) {
     return plain;
   }
 
-  /**
-   * Runtime-only credential resolution (never call from LLM-facing responses).
-   */
-  async function resolveSecret(query) {
+  async function resolveWaymarkSecret(query) {
     const q = String(query || "").trim().toLowerCase();
-    if (!q) throw Object.assign(new Error("Missing site or serviceId"), { statusCode: 400 });
-
     const { cfg, entries } = await fetchParsedRows();
     const key = readLocalKey();
     const match =
@@ -268,7 +412,57 @@ function createVaultClient(opts = {}) {
       url: match.url,
       category: match.category,
       notes: match.notes,
+      source: "waymark",
     };
+  }
+
+  /**
+   * Runtime-only credential resolution (never call from LLM-facing responses).
+   */
+  async function resolveSecret(query, resolveOpts = {}) {
+    const rawQuery = String(query || "").trim();
+    const q = rawQuery.toLowerCase();
+    if (!q) throw Object.assign(new Error("Missing site or serviceId"), { statusCode: 400 });
+
+    const source = String(resolveOpts.source || "auto").trim().toLowerCase();
+    const rawCfg = readRawConfig();
+    const lpCfg = normalizeLastPassConfig(rawCfg && rawCfg.lastpass);
+    const lpClient = getLastPassClient(rawCfg);
+
+    let providersToTry;
+    if (source === "waymark") {
+      providersToTry = ["waymark"];
+    } else if (source === "lastpass") {
+      providersToTry = ["lastpass"];
+    } else {
+      providersToTry = resolveProviders(rawCfg);
+      if (providersToTry.length === 0) {
+        providersToTry = ["waymark"];
+      }
+    }
+
+    const errors = [];
+    for (const provider of providersToTry) {
+      try {
+        if (provider === "waymark") {
+          return await resolveWaymarkSecret(rawQuery);
+        }
+        if (provider === "lastpass") {
+          return await lpClient.resolveSecret(rawQuery, { folder: lpCfg.folder, sync: lpCfg.sync });
+        }
+      } catch (err) {
+        errors.push({ provider, err });
+      }
+    }
+
+    if (errors.length === 1) {
+      throw errors[0].err;
+    }
+    const non404 = errors.find((e) => e.err && e.err.statusCode && e.err.statusCode !== 404);
+    const msg = errors.map((e) => `${e.provider}: ${e.err.message}`).join("; ");
+    throw Object.assign(new Error(msg || `No vault entry matching '${rawQuery}' found`), {
+      statusCode: non404 ? non404.err.statusCode : 404,
+    });
   }
 
   /**
@@ -305,22 +499,174 @@ function createVaultClient(opts = {}) {
     };
   }
 
+  /**
+   * Ensure an empty-password row exists in the Waymark vault sheet.
+   */
+  async function ensureEntry({ site, serviceId = "", username = "", url = "", category = "Cluster", notes = "" } = {}) {
+    const cleanSite = String(site || "").trim();
+    if (!cleanSite) {
+      throw Object.assign(new Error("site is required"), { statusCode: 400 });
+    }
+    const cleanServiceId = String(serviceId || "").trim();
+    const cleanUsername = String(username || "").trim();
+    const cleanUrl = String(url || "").trim();
+    const cleanCategory = String(category || "Cluster").trim();
+    const cleanNotes = String(notes || "").trim();
+
+    const { cfg, cols, values, entries } = await fetchParsedRows();
+    const existing =
+      (cleanServiceId && entries.find((e) => e.serviceId && e.serviceId.toLowerCase() === cleanServiceId.toLowerCase())) ||
+      entries.find((e) => e.site.toLowerCase() === cleanSite.toLowerCase());
+
+    if (existing) {
+      return {
+        created: false,
+        rowNumber: existing.rowNumber,
+        site: existing.site,
+        serviceId: existing.serviceId,
+        hasUsername: Boolean(existing.usernameRaw),
+        hasPassword: Boolean(existing.passwordRaw),
+        sheetId: cfg.sheetId,
+        sheetUrl: cfg.sheetUrl,
+      };
+    }
+
+    const nextRow = Math.max(2, values.length + 1);
+    let finalNotes = cleanNotes;
+    if (cleanServiceId && !/service\s*=\s*[a-z0-9_-]+/i.test(cleanNotes)) {
+      finalNotes = cleanNotes ? `service=${cleanServiceId}; ${cleanNotes}` : `service=${cleanServiceId}`;
+    }
+
+    const maxCol = Math.max(cols.site, cols.username, cols.password, cols.url, cols.category, cols.notes, 5);
+    const row = new Array(maxCol + 1).fill("");
+    row[cols.site] = cleanSite;
+    row[cols.username] = cleanUsername;
+    row[cols.password] = "";
+    row[cols.url] = cleanUrl;
+    row[cols.category] = cleanCategory;
+    row[cols.notes] = finalNotes;
+
+    const endCol = colLetter(maxCol);
+    await sheets.updateRange(cfg.sheetId, `A${nextRow}:${endCol}${nextRow}`, [row]);
+
+    return {
+      created: true,
+      rowNumber: nextRow,
+      site: cleanSite,
+      serviceId: cleanServiceId || inferServiceId({ site: cleanSite, url: cleanUrl, notes: finalNotes }),
+      hasUsername: Boolean(cleanUsername),
+      hasPassword: false,
+      sheetId: cfg.sheetId,
+      sheetUrl: cfg.sheetUrl,
+    };
+  }
+
+  /**
+   * Encrypt a password in memory with local vault.key and store it in the Waymark sheet.
+   */
+  async function setSecretEntry({ site, serviceId = "", username = "", password = "", url = "", category = "Cluster", notes = "" } = {}) {
+    const cleanServiceId = String(serviceId || "").trim();
+    const cleanSite = String(site || cleanServiceId || "").trim();
+    if (!cleanSite) {
+      throw Object.assign(new Error("site or serviceId is required"), { statusCode: 400 });
+    }
+    const cleanPassword = String(password || "");
+    if (!cleanPassword.trim()) {
+      throw Object.assign(new Error("password is required"), { statusCode: 400 });
+    }
+
+    const key = readLocalKey();
+    if (!key) {
+      throw Object.assign(new Error("Local vault.key not found — run clusterctl secrets init or set-key first"), {
+        statusCode: 400,
+      });
+    }
+
+    const cleanUsername = String(username || "").trim();
+    const cleanUrl = String(url || "").trim();
+    const cleanCategory = String(category || "Cluster").trim();
+    const cleanNotes = String(notes || "").trim();
+
+    const { cfg, cols, values, entries } = await fetchParsedRows();
+    const encryptedPassword = encryptCell(key, cfg.sheetId, cleanPassword);
+
+    const existing =
+      (cleanServiceId && entries.find((e) => e.serviceId && e.serviceId.toLowerCase() === cleanServiceId.toLowerCase())) ||
+      entries.find((e) => e.site.toLowerCase() === cleanSite.toLowerCase());
+
+    if (existing) {
+      const passCell = `${colLetter(cols.password)}${existing.rowNumber}`;
+      await sheets.updateRange(cfg.sheetId, passCell, [[encryptedPassword]]);
+      if (cleanUsername && cleanUsername !== existing.usernameRaw) {
+        const userCell = `${colLetter(cols.username)}${existing.rowNumber}`;
+        await sheets.updateRange(cfg.sheetId, userCell, [[cleanUsername]]);
+      }
+      return {
+        created: false,
+        rowNumber: existing.rowNumber,
+        site: existing.site,
+        serviceId: existing.serviceId || cleanServiceId || null,
+        hasUsername: Boolean(cleanUsername || existing.usernameRaw),
+        hasPassword: true,
+        encrypted: true,
+        sheetId: cfg.sheetId,
+        sheetUrl: cfg.sheetUrl,
+      };
+    }
+
+    const nextRow = Math.max(2, values.length + 1);
+    let finalNotes = cleanNotes;
+    if (cleanServiceId && !/service\s*=\s*[a-z0-9_-]+/i.test(cleanNotes)) {
+      finalNotes = cleanNotes ? `service=${cleanServiceId}; ${cleanNotes}` : `service=${cleanServiceId}`;
+    }
+
+    const maxCol = Math.max(cols.site, cols.username, cols.password, cols.url, cols.category, cols.notes, 5);
+    const row = new Array(maxCol + 1).fill("");
+    row[cols.site] = cleanSite;
+    row[cols.username] = cleanUsername;
+    row[cols.password] = encryptedPassword;
+    row[cols.url] = cleanUrl;
+    row[cols.category] = cleanCategory;
+    row[cols.notes] = finalNotes;
+
+    const endCol = colLetter(maxCol);
+    await sheets.updateRange(cfg.sheetId, `A${nextRow}:${endCol}${nextRow}`, [row]);
+
+    return {
+      created: true,
+      rowNumber: nextRow,
+      site: cleanSite,
+      serviceId: cleanServiceId || inferServiceId({ site: cleanSite, url: cleanUrl, notes: finalNotes }),
+      hasUsername: Boolean(cleanUsername),
+      hasPassword: true,
+      encrypted: true,
+      sheetId: cfg.sheetId,
+      sheetUrl: cfg.sheetUrl,
+    };
+  }
+
   return {
     configPath,
     keyPath,
     getConfig,
     saveConfig,
+    saveLastPassConfig,
+    getLastPassStatus,
     readLocalKey,
     writeLocalKey,
     ensureLocalKey,
     getMetadataStatus,
     resolveSecret,
     encryptPlaintextPasswords,
+    ensureEntry,
+    setSecretEntry,
   };
 }
 
 module.exports = {
   findColumns,
   inferServiceId,
+  normalizeLastPassConfig,
+  resolveProviders,
   createVaultClient,
 };

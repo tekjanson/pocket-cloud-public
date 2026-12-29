@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "context-router-http-client",
+      "user_intent": "Create, update, route, and hand off cross-surface AI threads over Cluster Agent HTTP and SSE",
+      "trigger": "surface.ai_route",
+      "steps": [
+        "validate:normalize_source_and_routing_fields",
+        "external:http_call_cluster_agent_ai_endpoints",
+        "emit:return_thread_or_run_stream_handle"
+      ],
+      "outcome": "Cluster apps share one Context Router SDK for threads, routing, and handoffs"
+    }
+  ]
+}

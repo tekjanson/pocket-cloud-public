@@ -792,3 +792,638 @@ test("remote-gateway /_remote/security serves QR TOTP enrollment and passphrase 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("remote-gateway scoped even-caster device tokens enforce strict /even-caster/api/* isolation and revocation", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pc-remote-devtok-"));
+  const receivedPaths = [];
+  const receivedSecFetch = [];
+  const upstream = http.createServer((req, res) => {
+    receivedPaths.push(`${req.method} ${req.url}`);
+    receivedSecFetch.push(req.headers["sec-fetch-site"] || null);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, path: req.url }));
+  });
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  const upPort = upstream.address().port;
+
+  const gw = createRemoteGateway({
+    port: 0,
+    upstreamPort: upPort,
+    clusterDir: tmpDir,
+  });
+  await gw.auth.setPassphrase("device-token-passphrase-12345");
+  gw.auth.setHandle("demo");
+  const secret = gw.auth.generateTotpSecret();
+  gw.auth.enableTotp(secret);
+  const addr = await gw.start();
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // Preflight OPTIONS on /_remote/api/device-token and /even-caster/api/hud/stream
+    const optDev = await fetch(`${base}/_remote/api/device-token`, {
+      method: "OPTIONS",
+      headers: { Origin: "https://evenhub.local", "Access-Control-Request-Method": "POST" },
+    });
+    assert.equal(optDev.status, 204);
+    assert.equal(optDev.headers.get("access-control-allow-origin"), "*");
+
+    const optHud = await fetch(`${base}/even-caster/api/hud/stream`, {
+      method: "OPTIONS",
+      headers: { Origin: "https://evenhub.local", "Access-Control-Request-Method": "GET" },
+    });
+    assert.equal(optHud.status, 204);
+    assert.equal(optHud.headers.get("access-control-allow-origin"), "*");
+
+    // Bad TOTP rejected
+    const badRes = await fetch(`${base}/_remote/api/device-token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: "https://evenhub.local", "Sec-Fetch-Site": "cross-site" },
+      body: JSON.stringify({ passphrase: "device-token-passphrase-12345", totp: "000000" }),
+    });
+    assert.equal(badRes.status, 401);
+    assert.equal(badRes.headers.get("access-control-allow-origin"), "*");
+
+    // Valid passphrase + TOTP issues scoped pcg2.even-caster.* token
+    const step = Math.floor(Date.now() / 1000 / 30);
+    const code = gw.auth.computeTotpAtStep(secret, step);
+    const tokRes = await fetch(`${base}/_remote/api/device-token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: "https://evenhub.local", "Sec-Fetch-Site": "cross-site" },
+      body: JSON.stringify({ passphrase: "device-token-passphrase-12345", totp: code }),
+    });
+    assert.equal(tokRes.status, 200);
+    const tokData = await tokRes.json();
+    assert.equal(tokData.ok, true);
+    assert.equal(tokData.scope, "even-caster");
+    assert.ok(tokData.token.startsWith("pcg2.even-caster."));
+
+    // Scoped Bearer token accesses /even-caster/api/* including cross-site POST with CORS
+    const okGet = await fetch(`${base}/even-caster/api/health`, {
+      headers: { Authorization: `Bearer ${tokData.token}`, Origin: "https://evenhub.local" },
+    });
+    assert.equal(okGet.status, 200);
+    assert.equal(okGet.headers.get("access-control-allow-origin"), "*");
+
+    const okPost = await fetch(`${base}/even-caster/api/hud/scene`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokData.token}`,
+        Origin: "https://evenhub.local",
+        "Sec-Fetch-Site": "cross-site",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ title: "Test" }),
+    });
+    assert.equal(okPost.status, 200);
+
+    // OpenAI-compatible Even AI routes (/even-caster/api/v1/*) also work with scoped Bearer token
+    const okModels = await fetch(`${base}/even-caster/api/v1/models`, {
+      headers: { Authorization: `Bearer ${tokData.token}`, Origin: "https://evenhub.local" },
+    });
+    assert.equal(okModels.status, 200);
+
+    const okChat = await fetch(`${base}/even-caster/api/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokData.token}`,
+        Origin: "https://evenhub.local",
+        "Sec-Fetch-Site": "cross-site",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ model: "pocket-cloud-agy", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(okChat.status, 200);
+
+    // Root OpenAI-compatible aliases (/v1/models, /v1/chat/completions) also work with scoped Bearer token and rewrite to /even-caster/api/v1/*
+    const rootModels = await fetch(`${base}/v1/models`, {
+      headers: { Authorization: `Bearer ${tokData.token}`, Origin: "https://evenhub.local" },
+    });
+    assert.equal(rootModels.status, 200);
+
+    const rootChat = await fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokData.token}`,
+        Origin: "https://evenhub.local",
+        "Sec-Fetch-Site": "cross-site",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ model: "openclaw", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(rootChat.status, 200);
+
+    // Scoped Bearer token MUST BE BLOCKED on all other routes
+    for (const blockedPath of ["/api/status", "/_remote/api/session", "/home-hub/api/overview", "/even-caster/../api/status"]) {
+      const blocked = await fetch(`${base}${blockedPath}`, {
+        headers: { Authorization: `Bearer ${tokData.token}`, Origin: "https://evenhub.local" },
+      });
+      assert.equal(blocked.status, 401, `Expected 401 for ${blockedPath}, got ${blocked.status}`);
+    }
+    assert.deepStrictEqual(receivedPaths, [
+      "GET /even-caster/api/health",
+      "POST /even-caster/api/hud/scene",
+      "GET /even-caster/api/v1/models",
+      "POST /even-caster/api/v1/chat/completions",
+      "GET /even-caster/api/v1/models",
+      "POST /even-caster/api/v1/chat/completions",
+    ]);
+    assert.deepStrictEqual(receivedSecFetch, [null, null, null, null, null, null]);
+
+    // revokeAllSessions immediately invalidates the device token
+    gw.auth.revokeAllSessions();
+    const revokedRes = await fetch(`${base}/even-caster/api/health`, {
+      headers: { Authorization: `Bearer ${tokData.token}` },
+    });
+    assert.equal(revokedRes.status, 401);
+  } finally {
+    await gw.stop();
+    await new Promise((r) => upstream.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("remote-gateway Google Smart Home OAuth 2.0 flow and strict fulfillment-only Bearer isolation", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pc-remote-gsh-"));
+  const receivedPaths = [];
+  const upstream = http.createServer((req, res) => {
+    receivedPaths.push(`${req.method} ${req.url}`);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ requestId: "r1", payload: { devices: [] } }));
+  });
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  const upPort = upstream.address().port;
+
+  const gw = createRemoteGateway({
+    port: 0,
+    upstreamPort: upPort,
+    clusterDir: tmpDir,
+  });
+  await gw.auth.setPassphrase("google-home-oauth-passphrase-123");
+  gw.auth.setHandle("demo");
+  const secret = gw.auth.generateTotpSecret();
+  gw.auth.enableTotp(secret);
+  const addr = await gw.start();
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. Unconfigured google-smarthome rejects authorize and fulfillment
+    const unconfAuth = await fetch(
+      `${base}/_remote/oauth/authorize?response_type=code&client_id=abc&redirect_uri=https://oauth-redirect.googleusercontent.com/r/demo-proj&state=s1`
+    );
+    assert.equal(unconfAuth.status, 503);
+
+    // 2. Configure credentials with projectId lock
+    const creds = gw.googleOAuth.ensureConfigured({ projectId: "demo-proj" });
+    assert.ok(creds.clientId.startsWith("pc-gh-"));
+    assert.ok(creds.clientSecret.length >= 32);
+
+    // 3. Reject open redirect / non-Google redirect_uri and mismatched projectId
+    const badRedirect = await fetch(
+      `${base}/_remote/oauth/authorize?response_type=code&client_id=${encodeURIComponent(creds.clientId)}&redirect_uri=${encodeURIComponent("https://evil.example.com/cb")}&state=s1`
+    );
+    assert.equal(badRedirect.status, 400);
+
+    const wrongProjectRedirect = await fetch(
+      `${base}/_remote/oauth/authorize?response_type=code&client_id=${encodeURIComponent(creds.clientId)}&redirect_uri=${encodeURIComponent("https://oauth-redirect.googleusercontent.com/r/other-proj")}&state=s1`
+    );
+    assert.equal(wrongProjectRedirect.status, 400);
+
+    // 4. Valid GET /_remote/oauth/authorize renders HTML login/consent form
+    const validRedirect = "https://oauth-redirect.googleusercontent.com/r/demo-proj";
+    const getAuth = await fetch(
+      `${base}/_remote/oauth/authorize?response_type=code&client_id=${encodeURIComponent(creds.clientId)}&redirect_uri=${encodeURIComponent(validRedirect)}&state=xyz-123`
+    );
+    assert.equal(getAuth.status, 200);
+    const html = await getAuth.text();
+    assert.ok(html.includes("Link Google Home to Pocket Cloud Lights"));
+
+    // 5. POST /_remote/oauth/authorize with invalid TOTP fails 401
+    const badTotpPost = await fetch(`${base}/_remote/oauth/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_id: creds.clientId,
+        redirect_uri: validRedirect,
+        state: "xyz-123",
+        passphrase: "google-home-oauth-passphrase-123",
+        totp: "000000",
+      }),
+    });
+    assert.equal(badTotpPost.status, 401);
+
+    // 6. POST /_remote/oauth/authorize with valid passphrase + TOTP issues redirectUrl with single-use code
+    const step = Math.floor(Date.now() / 1000 / 30);
+    const totpCode = gw.auth.computeTotpAtStep(secret, step);
+    const okAuthPost = await fetch(`${base}/_remote/oauth/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_id: creds.clientId,
+        redirect_uri: validRedirect,
+        state: "xyz-123",
+        passphrase: "google-home-oauth-passphrase-123",
+        totp: totpCode,
+      }),
+    });
+    assert.equal(okAuthPost.status, 200);
+    const authPostData = await okAuthPost.json();
+    assert.equal(authPostData.ok, true);
+    const redirUrl = new URL(authPostData.redirectUrl);
+    assert.equal(redirUrl.origin + redirUrl.pathname, validRedirect);
+    assert.equal(redirUrl.searchParams.get("state"), "xyz-123");
+    const authCode = redirUrl.searchParams.get("code");
+    assert.ok(authCode && authCode.length >= 32);
+
+    // 7. Exchange authorization_code via application/x-www-form-urlencoded (cross-site allowed for Google backend)
+    const tokForm = new URLSearchParams({
+      grant_type: "authorization_code",
+      code: authCode,
+      redirect_uri: validRedirect,
+      client_id: creds.clientId,
+      client_secret: creds.clientSecret,
+    });
+    const tokRes = await fetch(`${base}/_remote/oauth/token`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Sec-Fetch-Site": "cross-site",
+      },
+      body: tokForm.toString(),
+    });
+    assert.equal(tokRes.status, 200);
+    const tokData = await tokRes.json();
+    assert.equal(tokData.token_type, "Bearer");
+    assert.ok(tokData.access_token.startsWith("pcg2.google-smarthome."));
+    assert.ok(tokData.refresh_token.startsWith("pcg2.google-smarthome-refresh."));
+    assert.equal(tokData.expires_in, 30 * 86400);
+
+    // 8. Reusing the same authorization_code fails
+    const replayRes = await fetch(`${base}/_remote/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: tokForm.toString(),
+    });
+    assert.equal(replayRes.status, 400);
+    assert.equal((await replayRes.json()).error, "invalid_grant");
+
+    // 9. Refresh token exchange via HTTP Basic Auth issues a fresh access_token
+    const basicCreds = Buffer.from(`${creds.clientId}:${creds.clientSecret}`).toString("base64");
+    const refreshRes = await fetch(`${base}/_remote/oauth/token`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Authorization: `Basic ${basicCreds}`,
+      },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: tokData.refresh_token,
+      }).toString(),
+    });
+    assert.equal(refreshRes.status, 200);
+    const refreshData = await refreshRes.json();
+    assert.ok(refreshData.access_token.startsWith("pcg2.google-smarthome."));
+    assert.equal(refreshData.expires_in, 30 * 86400);
+
+    // 10. access_token succeeds on POST /api/google-smarthome/fulfillment
+    const fulfillOk = await fetch(`${base}/api/google-smarthome/fulfillment`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${refreshData.access_token}`,
+        "Content-Type": "application/json",
+        "Sec-Fetch-Site": "cross-site",
+      },
+      body: JSON.stringify({ requestId: "r1", inputs: [{ intent: "action.devices.SYNC" }] }),
+    });
+    assert.equal(fulfillOk.status, 200);
+
+    // 11. refresh_token is rejected on fulfillment with RFC 6750 WWW-Authenticate header and inspectRawDeviceToken reasons
+    const refreshCheck = gw.auth.inspectRawDeviceToken(tokData.refresh_token, { requiredScope: "google-smarthome" });
+    assert.equal(refreshCheck.ok, false);
+    assert.equal(refreshCheck.reason, "wrong_scope");
+
+    const pastMs = Date.now() - 4000 * 1000;
+    const expiredTok = gw.auth.issueDeviceToken({ scope: "google-smarthome", ttlSec: 300, nowMs: pastMs });
+    const expiredCheck = gw.auth.inspectRawDeviceToken(expiredTok.token, { requiredScope: "google-smarthome" });
+    assert.equal(expiredCheck.ok, false);
+    assert.equal(expiredCheck.reason, "expired");
+
+    const refreshOnFulfill = await fetch(`${base}/api/google-smarthome/fulfillment`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokData.refresh_token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ requestId: "r2", inputs: [{ intent: "action.devices.SYNC" }] }),
+    });
+    assert.equal(refreshOnFulfill.status, 401);
+    const wwwAuth = refreshOnFulfill.headers.get("www-authenticate") || "";
+    assert.ok(wwwAuth.includes("Bearer") && wwwAuth.includes("invalid_token"), `Expected RFC 6750 WWW-Authenticate header, got: ${wwwAuth}`);
+
+    const expiredOnFulfill = await fetch(`${base}/api/google-smarthome/fulfillment`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${expiredTok.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ requestId: "r2b", inputs: [{ intent: "action.devices.SYNC" }] }),
+    });
+    assert.equal(expiredOnFulfill.status, 401);
+    const wwwAuthExp = expiredOnFulfill.headers.get("www-authenticate") || "";
+    assert.ok(wwwAuthExp.includes("Bearer") && wwwAuthExp.includes("invalid_token"));
+
+    // 12. access_token is strictly blocked on every other endpoint
+    for (const blocked of [
+      { method: "GET", path: "/api/status" },
+      { method: "POST", path: "/api/exec" },
+      { method: "GET", path: "/home-hub/api/overview" },
+      { method: "GET", path: "/even-caster/api/health" },
+      { method: "GET", path: "/" },
+      { method: "GET", path: "/api/google-smarthome/fulfillment" },
+    ]) {
+      const r = await fetch(`${base}${blocked.path}`, {
+        method: blocked.method,
+        headers: { Authorization: `Bearer ${refreshData.access_token}` },
+      });
+      assert.equal(r.status, 401, `Expected 401 for ${blocked.method} ${blocked.path}, got ${r.status}`);
+    }
+    assert.deepStrictEqual(receivedPaths, ["POST /api/google-smarthome/fulfillment"]);
+
+    // 13. revokeAllSessions invalidates both access_token and refresh_token
+    gw.auth.revokeAllSessions();
+    const afterRevokeFulfill = await fetch(`${base}/api/google-smarthome/fulfillment`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${refreshData.access_token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ requestId: "r3", inputs: [{ intent: "action.devices.SYNC" }] }),
+    });
+    assert.equal(afterRevokeFulfill.status, 401);
+
+    const afterRevokeRefresh = await fetch(`${base}/_remote/oauth/token`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Authorization: `Basic ${basicCreds}`,
+      },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: tokData.refresh_token,
+      }).toString(),
+    });
+    assert.equal(afterRevokeRefresh.status, 400);
+  } finally {
+    await gw.stop();
+    await new Promise((r) => upstream.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("remote-gateway enforces scoped Bearer tokens for riddles-diary API and isolates from even-caster/cluster routes", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pc-remote-riddles-test-"));
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    seen.push({ method: req.method, url: req.url, xClusterToken: req.headers["x-cluster-token"] || null });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, path: req.url }));
+  });
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  const upPort = upstream.address().port;
+
+  const gw = createRemoteGateway({
+    port: 0,
+    upstreamPort: upPort,
+    clusterDir: tmpDir,
+    resolveClusterToken: () => "local-secret-cluster-token-123",
+  });
+  await gw.auth.setPassphrase("test-passphrase-riddles-1234");
+  gw.auth.setHandle("demo");
+  const addr = await gw.start();
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. Mint a riddles-diary scoped device token via /_remote/api/device-token
+    const tokResp = await fetch(`${base}/_remote/api/device-token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ passphrase: "test-passphrase-riddles-1234", scope: "riddles-diary" }),
+    });
+    assert.equal(tokResp.status, 200);
+    const tokData = await tokResp.json();
+    assert.equal(tokData.ok, true);
+    assert.equal(tokData.scope, "riddles-diary");
+    assert.ok(tokData.token.startsWith("pcg2.riddles-diary."));
+
+    // 2. riddles-diary token works on /riddles-diary/api/health and /riddles-diary/api/respond-stream
+    const healthOk = await fetch(`${base}/riddles-diary/api/health`, {
+      headers: { Authorization: `Bearer ${tokData.token}`, Origin: "https://demo.pocket-cloud.dev" },
+    });
+    assert.equal(healthOk.status, 200);
+
+    const streamOk = await fetch(`${base}/riddles-diary/api/respond-stream`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokData.token}`,
+        Origin: "https://demo.pocket-cloud.dev",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ voiceTranscript: "hello" }),
+    });
+    assert.equal(streamOk.status, 200);
+
+    // 3. riddles-diary token is rejected on /even-caster/api/state, /api/status, and /riddles-diary/
+    for (const blocked of ["/even-caster/api/state", "/api/status", "/riddles-diary/"]) {
+      const r = await fetch(`${base}${blocked}`, {
+        headers: { Authorization: `Bearer ${tokData.token}`, Origin: "https://demo.pocket-cloud.dev" },
+      });
+      assert.equal(r.status, 401, `Expected 401 on ${blocked}, got ${r.status}`);
+    }
+
+    // 4. even-caster token is rejected on /riddles-diary/api/health
+    const evenTok = gw.auth.issueDeviceToken({ scope: "even-caster" }).token;
+    const crossScope = await fetch(`${base}/riddles-diary/api/health`, {
+      headers: { Authorization: `Bearer ${evenTok}`, Origin: "https://demo.pocket-cloud.dev" },
+    });
+    assert.equal(crossScope.status, 401);
+
+    assert.equal(seen.length, 2);
+    assert.ok(seen[0].xClusterToken && seen[0].xClusterToken.length >= 16);
+    assert.equal(seen[0].xClusterToken, seen[1].xClusterToken);
+  } finally {
+    await gw.stop();
+    await new Promise((r) => upstream.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("remote-gateway preserves pocket-call deep-link query strings on login redirect and scopes X-Callback-Token strictly to trigger", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pc-remote-cb-"));
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    seen.push({
+      method: req.method,
+      url: req.url,
+      xCallbackToken: req.headers["x-callback-token"] || null,
+      xClusterToken: req.headers["x-cluster-token"] || null,
+    });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  const upPort = upstream.address().port;
+
+  const gw = createRemoteGateway({
+    port: 0,
+    upstreamPort: upPort,
+    clusterDir: tmpDir,
+    resolveClusterToken: () => "local-secret-cluster-token-123",
+  });
+  await gw.auth.setPassphrase("test-passphrase-callback-1234");
+  gw.auth.setHandle("demo");
+  const addr = await gw.start();
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. Login redirect preserves ?action=callback&callbackId=...&workloadId=...
+    const htmlRedirect = await fetch(
+      `${base}/pocket-call/?action=callback&callbackId=cb_test_1&workloadId=wl_test_1`,
+      { headers: { Accept: "text/html" }, redirect: "manual" }
+    );
+    assert.equal(htmlRedirect.status, 302);
+    const loc = htmlRedirect.headers.get("location") || "";
+    assert.match(loc, /^\/_remote\/login\?next=/);
+    const nextDecoded = decodeURIComponent(loc.split("next=")[1] || "");
+    assert.equal(nextDecoded, "/pocket-call/?action=callback&callbackId=cb_test_1&workloadId=wl_test_1");
+
+    // 2. X-Callback-Token (>=24 chars) is allowed strictly on POST /pocket-call/api/callbacks/:id/trigger (even cross-site)
+    const validTrig = await fetch(`${base}/pocket-call/api/callbacks/cb_test_1/trigger`, {
+      method: "POST",
+      headers: {
+        "X-Callback-Token": "1799999999999.0123456789abcdef0123456789abcdef",
+        "Sec-Fetch-Site": "cross-site",
+      },
+    });
+    assert.equal(validTrig.status, 200);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].url, "/pocket-call/api/callbacks/cb_test_1/trigger");
+    assert.equal(seen[0].xCallbackToken, "1799999999999.0123456789abcdef0123456789abcdef");
+
+    // 3. X-Callback-Token is rejected on all other routes or when too short
+    for (const bad of [
+      { method: "GET", url: "/pocket-call/api/callbacks/cb_test_1" },
+      { method: "POST", url: "/pocket-call/api/workloads/kickoff" },
+      { method: "GET", url: "/api/status" },
+    ]) {
+      const r = await fetch(`${base}${bad.url}`, {
+        method: bad.method,
+        headers: { "X-Callback-Token": "1799999999999.0123456789abcdef0123456789abcdef" },
+      });
+      assert.equal(r.status, 401, `Expected 401 for ${bad.method} ${bad.url}, got ${r.status}`);
+    }
+
+    const shortTok = await fetch(`${base}/pocket-call/api/callbacks/cb_test_1/trigger`, {
+      method: "POST",
+      headers: { "X-Callback-Token": "short" },
+    });
+    assert.equal(shortTok.status, 401);
+  } finally {
+    await gw.stop();
+    await new Promise((r) => upstream.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("remote-gateway tears down upstream SSE stream promptly when client disconnects", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pc-remote-sse-"));
+  let upstreamClosedResolve = null;
+  const upstreamClosed = new Promise((resolve) => {
+    upstreamClosedResolve = resolve;
+  });
+  const activeUpstreamRes = new Set();
+
+  const upstream = http.createServer((req, res) => {
+    if (req.url === "/pocket-call/api/events") {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-store",
+        Connection: "keep-alive",
+      });
+      res.write("event: ready\ndata: {\"ok\":true}\n\n");
+      activeUpstreamRes.add(res);
+      res.once("close", () => {
+        activeUpstreamRes.delete(res);
+        upstreamClosedResolve(true);
+      });
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  const upPort = upstream.address().port;
+
+  const gw = createRemoteGateway({
+    port: 0,
+    upstreamPort: upPort,
+    clusterDir: tmpDir,
+    resolveClusterToken: () => "local-secret-cluster-token-123",
+  });
+  await gw.auth.setPassphrase("test-passphrase-sse-teardown-1234");
+  const addr = await gw.start();
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const loginRes = await fetch(`${base}/_remote/api/login`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.77",
+      },
+      body: JSON.stringify({ passphrase: "test-passphrase-sse-teardown-1234" }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookiePair = (loginRes.headers.get("set-cookie") || "").split(";")[0];
+    assert.ok(cookiePair.startsWith("pc_remote="), `Unexpected login cookie: ${cookiePair}`);
+
+    await new Promise((resolve, reject) => {
+      const clientReq = http.get(
+        {
+          hostname: "127.0.0.1",
+          port: addr.port,
+          path: "/pocket-call/api/events",
+          headers: {
+            Accept: "text/event-stream",
+            Cookie: cookiePair,
+          },
+        },
+        (clientRes) => {
+          assert.equal(clientRes.statusCode, 200);
+          let buf = "";
+          clientRes.on("data", (chunk) => {
+            buf += chunk.toString("utf8");
+            if (buf.includes("event: ready")) {
+              clientReq.destroy();
+              resolve();
+            }
+          });
+          clientRes.on("error", () => {});
+        }
+      );
+      clientReq.on("error", () => {});
+      setTimeout(() => reject(new Error("Timed out waiting for SSE ready")), 3000);
+    });
+
+    const closedQuickly = await Promise.race([
+      upstreamClosed,
+      new Promise((resolve) => setTimeout(() => resolve(false), 1000)),
+    ]);
+    assert.equal(closedQuickly, true, "Expected upstream SSE response to close within 1000ms after client disconnect");
+  } finally {
+    for (const r of activeUpstreamRes) {
+      try { r.destroy(); } catch {}
+    }
+    await gw.stop();
+    await new Promise((r) => upstream.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

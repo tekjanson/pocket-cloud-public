@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "knowledge-graph-semantic-vector-engine",
+      "user_intent": "Embed Knowledge Graph nodes into a sidecar vector store using local GPU models and run privacy-scoped hybrid semantic recall",
+      "trigger": "semantic:embed_or_search",
+      "steps": [
+        "hash:node_semantic_text_and_skip_unchanged",
+        "embed:pending_nodes_via_local_gpu_ollama",
+        "query:combine_fts5_lexical_and_cosine_similarity_under_privacy_scope"
+      ],
+      "outcome": "Zero-cost hybrid semantic recall across smart home, infra, and personal memory without bloating knowledge-graph.json"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "ai-eval-runner",
+      "user_intent": "Execute multi-turn AI evaluation suites across isolated Pocket Call, Riddle's Diary, and cross-surface instances safely",
+      "trigger": "eval.run_suite",
+      "steps": [
+        "setup:launch_isolated_app_instances_and_dry_run_home_proxy",
+        "external:execute_multi_turn_scenarios_and_optional_acoustic_roundtrip",
+        "emit:score_and_save_gitignored_run_artifacts"
+      ],
+      "outcome": "Reproducible, safe end-to-end eval scorecards across real cluster AI backends"
+    }
+  ]
+}

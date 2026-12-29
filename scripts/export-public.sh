@@ -72,12 +72,30 @@ if [ ! -d ".git" ]; then
 fi
 
 APP_NAME=""
+APP_SHARED_LIBS=""
 if [[ "$PROFILE" == app:* ]]; then
   APP_NAME="${PROFILE#app:}"
   if [ -z "$APP_NAME" ] || [ ! -d "apps/$APP_NAME" ]; then
     echo "[export-public] App directory not found: apps/$APP_NAME" >&2
     exit 2
   fi
+  APP_SHARED_LIBS="$(node -e '
+    const fs = require("fs");
+    const appName = process.argv[1];
+    let libs = [];
+    try {
+      const m = JSON.parse(fs.readFileSync(`apps/${appName}/pocket-cloud-app.json`, "utf8"));
+      if (Array.isArray(m.sharedLibs)) libs = m.sharedLibs;
+    } catch {}
+    if (!libs.length) {
+      try {
+        const c = JSON.parse(fs.readFileSync("apps/catalog.json", "utf8"));
+        const entry = c.apps && c.apps[appName];
+        if (entry && Array.isArray(entry.sharedLibs)) libs = entry.sharedLibs;
+      } catch {}
+    }
+    process.stdout.write(libs.map(s => String(s).trim()).filter(Boolean).join(" "));
+  ' "$APP_NAME")"
 fi
 
 rm -rf "$OUT_DIR"
@@ -93,6 +111,12 @@ is_forbidden_rel() {
   local f="$1"
   case "$f" in
     .cluster/*|.cache/*|*/__pycache__/*|__pycache__/*|inventory/nodes.json|inventory/nodes.md|inventory/apps.local.json|result.json|*/result.json|*.apk|*.jks|*.keystore|*.pem|*.key|*.crt|*.p12|*.pfx|*.pyc|*.db|*.sqlite|*.sqlite3|vault.key|vault.json|*privacy-denylist.txt|*service-account*.json)
+      return 0
+      ;;
+    docs/plans/*|android/blink-the-end/*|ios/blink-the-end/*|apps/blink-breaker/*|controller/blink-drive-watch.test.js)
+      return 0
+      ;;
+    scripts/setup-blink-ios-signing.mjs|scripts/setup-pocket-cloud-ios-signing.mjs|scripts/build-blink-play-aab.sh|scripts/publish-blink-play.mjs|scripts/update-blink-play-listing.mjs|scripts/deploy-blink-everywhere.sh|scripts/deploy-g2-breaker.sh|scripts/sync-blink-drive.mjs|scripts/watch-blink-drive.mjs|scripts/watch-blink-drive.sh|scripts/lib/blink-drive-lib.mjs|scripts/capture-blink-store-screenshots.mjs|scripts/bake-card-art-3d.mjs|scripts/bake-hero-rig-3d.mjs|scripts/sync-youtube-auth.sh|scripts/value-audit.js|scripts/harden-*-thermals.sh|scripts/cluster-backup.sh|scripts/setup-*-ai.sh|scripts/setup-*-video-gen.sh)
       return 0
       ;;
     .env|.env.*)
@@ -119,14 +143,14 @@ is_allowlisted_rel() {
   if [ "$PROFILE" = "full" ]; then
     case "$f" in
       LICENSE|SECURITY.md|Makefile|README.md|AGENTS.md|dbg-manifest.json|drift-manifest.json|sbg-manifest.json|.sbgignore|.gitignore) return 0 ;;
-      .github/*|.githooks/*|.agents/*|agent/*|apps/*|android-bridge/*|controller/*|docker/*|docs/*|firmware/*|gamepad/*|scripts/*|shared/*|templates/*) return 0 ;;
+      .github/*|.githooks/*|.agents/*|agent/*|apps/*|android-bridge/*|android-riddles-diary/*|ble-lights/*|cloudflare/*|controller/*|docker/*|docs/*|firmware/*|gamepad/*|ios/PocketCloud/*|ios/PocketCloudWatch/*|kodi/*|scripts/*|shared/*|sjcam-stream/*|templates/*|tuya-lights/*) return 0 ;;
       inventory/nodes.example.json|inventory/nodes.example.md) return 0 ;;
       *) return 1 ;;
     esac
   elif [ "$PROFILE" = "platform" ]; then
     case "$f" in
       LICENSE|SECURITY.md|Makefile|README.md|AGENTS.md|dbg-manifest.json|drift-manifest.json|sbg-manifest.json|.sbgignore|.gitignore) return 0 ;;
-      .github/*|.githooks/*|.agents/*|agent/*|android-bridge/*|cloudflare/*|controller/*|docker/*|docs/*|firmware/*|gamepad/*|scripts/*|shared/*|templates/*) return 0 ;;
+      .github/*|.githooks/*|.agents/*|agent/*|android-bridge/*|ble-lights/*|cloudflare/*|controller/*|docker/*|docs/*|firmware/*|gamepad/*|ios/PocketCloud/*|ios/PocketCloudWatch/*|kodi/*|scripts/*|shared/*|sjcam-stream/*|templates/*|tuya-lights/*) return 0 ;;
       inventory/nodes.example.json|inventory/nodes.example.md) return 0 ;;
       *) return 1 ;;
     esac
@@ -135,8 +159,26 @@ is_allowlisted_rel() {
       shared/*.synthetic|shared/*/*.synthetic|shared/*/*/*.synthetic|shared/test/*|shared/*/test/*|shared/*/*/test/*)
         return 1
         ;;
-      LICENSE|SECURITY.md|.gitignore|shared/*) return 0 ;;
+      LICENSE|SECURITY.md|.gitignore) return 0 ;;
+      shared/package.json|shared/index.js)
+        if [ -z "$APP_SHARED_LIBS" ]; then
+          return 1
+        fi
+        return 0
+        ;;
+      shared/*)
+        if [ -z "$APP_SHARED_LIBS" ]; then
+          return 1
+        fi
+        local lib_part="${f#shared/}"
+        lib_part="${lib_part%%/*}"
+        case " $APP_SHARED_LIBS " in
+          *" $lib_part "*) return 0 ;;
+          *) return 1 ;;
+        esac
+        ;;
       "apps/$APP_NAME/"*) return 0 ;;
+      "android-$APP_NAME/"*) return 0 ;;
       *) return 1 ;;
     esac
   fi
@@ -152,9 +194,15 @@ while IFS= read -r -d '' rel; do
 
   if [ "$PROFILE" = "full" ] || [ "$PROFILE" = "platform" ]; then
     dest_rel="$rel"
+    case "$dest_rel" in
+      docker/*-ai/*) dest_rel="docker/gpu-ai/${dest_rel#docker/*-ai/}" ;;
+      docker/*-video-gen/*) dest_rel="docker/gpu-video-gen/${dest_rel#docker/*-video-gen/}" ;;
+    esac
   else
     if [[ "$rel" == "apps/$APP_NAME/"* ]]; then
       dest_rel="${rel#apps/$APP_NAME/}"
+    elif [[ "$rel" == "android-$APP_NAME/"* ]]; then
+      dest_rel="$rel"
     elif [[ "$rel" == shared/* ]]; then
       dest_rel="vendor/pocket-cloud-sdk/${rel#shared/}"
     else

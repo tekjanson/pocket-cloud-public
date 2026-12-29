@@ -297,9 +297,6 @@ async function startSyntheticControlPlane(appUrls) {
     if (p === "/api/guardian/status") {
       return appKit.sendJson(res, 200, { ok: true, config: { mode: "auto", graceMin: 15 }, state: { lastMood: "healthy", cogs: {} }, latestSnapshot: overviewPayload });
     }
-    if (p === "/api/ideas") {
-      return appKit.sendJson(res, 200, { ok: true, ideas: [] });
-    }
     if (p === "/api/cluster/travel") {
       return appKit.sendJson(res, 200, { ok: true, recommendedNode: "node-android-1", roamingNodes: [] });
     }

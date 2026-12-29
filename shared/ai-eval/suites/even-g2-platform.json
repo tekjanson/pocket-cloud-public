@@ -1,0 +1,200 @@
+{
+  "suite": "even-g2-platform",
+  "surface": "even-g2",
+  "description": "End-to-end live LLM + Knowledge Graph eval suite for voice-first Polly Call & KG Co-Pilot on Even G2",
+  "scenarios": [
+    {
+      "id": "g2-call-scannable",
+      "mode": "call",
+      "title": "Polly Call Scannable Plain Reply",
+      "tags": ["call", "conciseness", "modality"],
+      "turns": [
+        {
+          "user": "Remind me quickly why we switched Zigbee2MQTT to USB-attached failover instead of Wi-Fi?",
+          "expect": "1-2 short plain sentences tailored for 576x288 lenses, zero markdown, zero 'Got it' filler."
+        }
+      ]
+    },
+    {
+      "id": "g2-call-continuity",
+      "mode": "call",
+      "title": "Polly Call Multi-Turn Recall",
+      "tags": ["call", "continuity"],
+      "turns": [
+        {
+          "user": "I'm soldering the ESP32-S3 header onto pin 10 for chip select.",
+          "expect": "Short acknowledgement without repeating back every word."
+        },
+        {
+          "user": "Wait which pin did I just say I soldered chip select onto?",
+          "expect": "Correctly recalls pin 10 concisely."
+        }
+      ]
+    },
+    {
+      "id": "g2-call-pause-resume",
+      "mode": "call",
+      "title": "Voice Pause & Resume Transcript Continuity",
+      "tags": ["call", "voice_control"],
+      "turns": [
+        {
+          "user": "Polly, pause",
+          "expectPause": true,
+          "expect": "Transitions cleanly to paused state without menu/HUD flash."
+        },
+        {
+          "user": "Polly, listen",
+          "expectPause": false,
+          "expect": "Resumes listening cleanly back into call:transcript."
+        }
+      ]
+    },
+    {
+      "id": "g2-call-camera-intent",
+      "mode": "call",
+      "title": "Voice Phone Camera Request",
+      "tags": ["call", "camera"],
+      "turns": [
+        {
+          "user": "Open camera",
+          "expectCameraRequested": true,
+          "expect": "Triggers phone camera_requested event concisely."
+        }
+      ]
+    },
+    {
+      "id": "g2-call-no-filler",
+      "mode": "call",
+      "title": "Direct Technical Question Without Chatbot Padding",
+      "tags": ["call", "voice_authenticity"],
+      "turns": [
+        {
+          "user": "Should an unrooted Termux service sleep in a polling loop or use runit?",
+          "expect": "Direct concise recommendation favoring runit without 'Great question' or 'Sure thing'."
+        }
+      ]
+    },
+    {
+      "id": "g2-copilot-silence-smalltalk",
+      "mode": "copilot",
+      "title": "KG Co-Pilot Silence on Small Talk",
+      "tags": ["copilot", "silence_precision"],
+      "turns": [
+        {
+          "user": "Hey good morning, grabbing some coffee before we head out.",
+          "expectSilent": true,
+          "expect": "MUST stay SILENT — zero false-positive pop-up on casual greetings."
+        }
+      ]
+    },
+    {
+      "id": "g2-copilot-silence-banter",
+      "mode": "copilot",
+      "title": "KG Co-Pilot Silence on Opinions/Banter",
+      "tags": ["copilot", "silence_precision"],
+      "turns": [
+        {
+          "user": "Honestly I think rainy afternoons make everyone want to take a nap.",
+          "expectSilent": true,
+          "expect": "MUST stay SILENT on subjective banter."
+        }
+      ]
+    },
+    {
+      "id": "g2-copilot-silence-filler",
+      "mode": "copilot",
+      "title": "KG Co-Pilot Silence on Short Filler",
+      "tags": ["copilot", "silence_precision"],
+      "turns": [
+        {
+          "user": "Sounds good, yeah okay",
+          "expectSilent": true,
+          "expect": "MUST stay SILENT on conversational backchanneling."
+        }
+      ]
+    },
+    {
+      "id": "g2-copilot-kg-singletons",
+      "mode": "copilot",
+      "title": "KG Co-Pilot Pop-Up on Cluster Singleton Question",
+      "tags": ["copilot", "kg_recall"],
+      "turns": [
+        {
+          "user": "Wait which phone is running Zigbee2MQTT and what port is Mosquitto MQTT on right now?",
+          "expectPopup": true,
+          "expectKgHits": true,
+          "mustMatchRegex": "(poco|1883|8081|mosquitto|zigbee)",
+          "expect": "Surfaces crisp grounded KG pop-up referencing node-1 / 8081 / node-2 / 1883."
+        }
+      ]
+    },
+    {
+      "id": "g2-copilot-kg-room",
+      "mode": "copilot",
+      "title": "KG Co-Pilot Pop-Up on Smart Home Kitchen Context",
+      "tags": ["copilot", "kg_recall"],
+      "turns": [
+        {
+          "user": "Are the kitchen lights controlled through Home Hub and Zigbee2MQTT?",
+          "expectPopup": true,
+          "expectKgHits": true,
+          "expect": "Surfaces grounded KG info about kitchen devices / Zigbee2MQTT / Home Hub cleanly in <=3 lines."
+        }
+      ]
+    },
+    {
+      "id": "g2-copilot-kg-waymark",
+      "mode": "copilot",
+      "title": "KG Co-Pilot Pop-Up on Waymark App & Host",
+      "tags": ["copilot", "kg_recall"],
+      "turns": [
+        {
+          "user": "Which node hosts Waymark on our cluster and what port is it on?",
+          "expectPopup": true,
+          "expectKgHits": true,
+          "mustMatchRegex": "(3000|note9|jellystar|waymark)",
+          "expect": "Surfaces accurate Waymark port/host from live Knowledge Graph in <=3 crisp lines."
+        }
+      ]
+    },
+    {
+      "id": "g2-copilot-antispam-dedupe",
+      "mode": "copilot",
+      "title": "KG Co-Pilot Suppresses Repeat Pop-Up on Same Topic",
+      "tags": ["copilot", "dedupe"],
+      "turns": [
+        {
+          "user": "Wait what port does Zigbee2MQTT run on again?",
+          "expectPopup": true,
+          "expect": "Surfaces initial pop-up with 8081 / node-1."
+        },
+        {
+          "user": "Right, what port was Zigbee2MQTT on?",
+          "expectSilent": true,
+          "expect": "MUST stay silent or suppress duplicate repeat on immediate follow-up."
+        }
+      ]
+    },
+    {
+      "id": "g2-copilot-topic-pivot",
+      "mode": "copilot",
+      "title": "KG Co-Pilot Surfaces Fresh Pop-Up After Topic Pivot",
+      "tags": ["copilot", "kg_recall"],
+      "turns": [
+        {
+          "user": "Wait what port does Paper Caster run on?",
+          "expectPopup": true,
+          "expectKgHits": true,
+          "expect": "Surfaces Paper Caster (:4000) pop-up."
+        },
+        {
+          "user": "And what port is Disc Caster on?",
+          "bypassCooldown": true,
+          "expectPopup": true,
+          "expectKgHits": true,
+          "expect": "Surfaces fresh Disc Caster (:8095) pop-up on topic pivot."
+        }
+      ]
+    }
+  ]
+}

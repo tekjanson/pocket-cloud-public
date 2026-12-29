@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "drive-indexer-crawler",
+      "user_intent": "Crawl 100% of Google Drive metadata across accounts using full listing and incremental Drive Changes API",
+      "trigger": "crawler:crawl_account",
+      "steps": [
+        "fetch:paginated_drive_files_or_changes_delta",
+        "classify:folder_paths_and_ci_example_ignore_rules",
+        "persist:sqlite_catalog_and_rebuild_fts5_index"
+      ],
+      "outcome": "Up-to-date local Drive catalog separated cleanly between real files and CI noise"
+    }
+  ]
+}

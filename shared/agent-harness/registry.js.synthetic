@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "agent-harness-registry",
+      "user_intent": "Register, validate, resolve, and detect available AI agent CLI harness drivers",
+      "trigger": "harness.registry_resolve",
+      "steps": [
+        "validate:verify_driver_interface_contract",
+        "external:probe_installed_cli_binaries_and_versions",
+        "emit:return_active_driver_and_capability_matrix"
+      ],
+      "outcome": "Callers dynamically select or hot-swap between AGY, Claude Code, Codex, or custom drivers"
+    }
+  ]
+}

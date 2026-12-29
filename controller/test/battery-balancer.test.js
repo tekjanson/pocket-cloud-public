@@ -11,7 +11,7 @@ const {
 const { scoreNodeForCompute } = require("../lib/ops");
 const { selectUpstream } = require("../../agent/apps-proxy");
 
-function makeAndroidNode(nodeId, { batteryPct = 100, tempC = 30, status = "FULL", plugged = "PLUGGED", availMB = 3000, cpuPct = 10, runningApps = SHEDDABLE_APPS, disabledApps = [], extraSvcs = [] } = {}) {
+function makeAndroidNode(nodeId, { batteryPct = 100, tempC = 30, status = "FULL", plugged = "PLUGGED", totalMB = 6000, availMB = 3000, swapUsedMB = 0, swapTotalMB, swapUsedPct, cpuPct = 10, runningApps = SHEDDABLE_APPS, disabledApps = [], extraSvcs = [] } = {}) {
   const services = [
     { name: "sshd", state: "run", enabled: true },
     { name: "cluster-agent", state: "run", enabled: true },
@@ -23,6 +23,9 @@ function makeAndroidNode(nodeId, { batteryPct = 100, tempC = 30, status = "FULL"
     const isRunning = runningApps.includes(app) && !disabledApps.includes(app);
     services.push({ name: app, state: isRunning ? "run" : "down", enabled: isRunning });
   }
+  const mem = { totalMB, availableMB: availMB, swapUsedMB };
+  if (typeof swapTotalMB === "number") mem.swapTotalMB = swapTotalMB;
+  if (typeof swapUsedPct === "number") mem.swapUsedPct = swapUsedPct;
   return {
     nodeId,
     online: true,
@@ -31,7 +34,7 @@ function makeAndroidNode(nodeId, { batteryPct = 100, tempC = 30, status = "FULL"
       platform: "android",
       roles: ["worker", "web"],
       cpu: { cores: 8, workloadPct: cpuPct, loadAvg: [cpuPct / 12] },
-      mem: { totalMB: 6000, availableMB: availMB, swapUsedMB: 0 },
+      mem,
       battery: { percentage: batteryPct, temperature: tempC, status, plugged },
       services,
     },
@@ -179,6 +182,115 @@ describe("battery-balancer", () => {
     const s = scorePhoneForCarrier(makeAndroidNode("node-android-3", { batteryPct: 90 }));
     assert.ok(Number.isFinite(s));
   });
+
+  it("sheds a 100%-battery phone under low RAM/high swap in favor of healthy-RAM peers (even lower-battery backfill)", () => {
+    const fleet = {
+      nodes: [
+        makeAndroidNode("node-note", {
+          batteryPct: 100,
+          tempC: 36.9,
+          totalMB: 5577,
+          availMB: 920,
+          swapUsedPct: 75,
+          runningApps: SHEDDABLE_APPS,
+        }),
+        makeAndroidNode("node-jelly", {
+          batteryPct: 100,
+          tempC: 39,
+          totalMB: 7734,
+          availMB: 5400,
+          swapUsedPct: 22,
+          runningApps: SHEDDABLE_APPS,
+        }),
+        makeAndroidNode("node-oneplus", {
+          batteryPct: 74,
+          tempC: 35.6,
+          totalMB: 7452,
+          availMB: 3200,
+          swapUsedPct: 47,
+          runningApps: [],
+        }),
+      ],
+    };
+    const prevState = {
+      nodes: {
+        "node-note": { mode: "active", activeSince: new Date().toISOString() },
+        "node-jelly": { mode: "active", activeSince: new Date().toISOString() },
+        "node-oneplus": { mode: "resting" },
+      },
+    };
+    const plan = planBatteryRotation(fleet, prevState, { ...DEFAULT_POLICY, minActiveCarriers: 2, maxActiveCarriers: 3 });
+    const carrierIds = plan.activeCarriers.map((c) => c.nodeId);
+    assert.ok(carrierIds.includes("node-jelly"));
+    assert.ok(carrierIds.includes("node-oneplus"));
+    assert.equal(carrierIds.includes("node-note"), false);
+    assert.ok(plan.restingNodes.some((r) => r.nodeId === "node-note" && /low RAM/i.test(r.reason) && /swap 75%/i.test(r.reason)));
+    const firstDisableIdx = plan.actions.findIndex((a) => a.phase === "disable");
+    const lastEnableIdx = plan.actions.map((a) => a.phase).lastIndexOf("enable");
+    assert.ok(lastEnableIdx >= 0 && firstDisableIdx > lastEnableIdx);
+  });
+
+  it("enforces RAM/swap hysteresis before allowing a resting phone to rejoin", () => {
+    const basePeers = [
+      makeAndroidNode("node-jelly", { batteryPct: 100, totalMB: 7734, availMB: 5400, swapUsedPct: 22 }),
+      makeAndroidNode("node-poco", { batteryPct: 100, totalMB: 7206, availMB: 2950, swapUsedPct: 55 }),
+    ];
+    const prevState = {
+      nodes: {
+        "node-note": { mode: "resting" },
+      },
+    };
+
+    const stillLowRam = planBatteryRotation(
+      {
+        nodes: [
+          ...basePeers,
+          makeAndroidNode("node-note", { batteryPct: 100, totalMB: 5577, availMB: 1250, swapUsedPct: 55, runningApps: [] }),
+        ],
+      },
+      prevState,
+      { ...DEFAULT_POLICY, maxActiveCarriers: 3 }
+    );
+    assert.equal(stillLowRam.activeCarriers.some((c) => c.nodeId === "node-note"), false);
+    assert.ok(stillLowRam.restingNodes.some((r) => r.nodeId === "node-note" && /RAM recovering/i.test(r.reason)));
+
+    const stillHighSwap = planBatteryRotation(
+      {
+        nodes: [
+          ...basePeers,
+          makeAndroidNode("node-note", { batteryPct: 100, totalMB: 5577, availMB: 1450, swapUsedPct: 70, runningApps: [] }),
+        ],
+      },
+      prevState,
+      { ...DEFAULT_POLICY, maxActiveCarriers: 3 }
+    );
+    assert.equal(stillHighSwap.activeCarriers.some((c) => c.nodeId === "node-note"), false);
+    assert.ok(stillHighSwap.restingNodes.some((r) => r.nodeId === "node-note" && /swap recovering/i.test(r.reason)));
+
+    const recovered = planBatteryRotation(
+      {
+        nodes: [
+          ...basePeers,
+          makeAndroidNode("node-note", { batteryPct: 100, totalMB: 5577, availMB: 1450, swapUsedPct: 60, runningApps: [] }),
+        ],
+      },
+      prevState,
+      { ...DEFAULT_POLICY, maxActiveCarriers: 3 }
+    );
+    assert.ok(recovered.activeCarriers.some((c) => c.nodeId === "node-note"));
+  });
+
+  it("preserves minActiveCarriers even when all phones are memory-pressured", () => {
+    const fleet = {
+      nodes: [
+        makeAndroidNode("android-a", { batteryPct: 100, totalMB: 5577, availMB: 900, swapUsedPct: 80 }),
+        makeAndroidNode("android-b", { batteryPct: 95, totalMB: 5577, availMB: 1000, swapUsedPct: 76 }),
+        makeAndroidNode("android-c", { batteryPct: 90, totalMB: 5577, availMB: 850, swapUsedPct: 82 }),
+      ],
+    };
+    const plan = planBatteryRotation(fleet, {}, { ...DEFAULT_POLICY, minActiveCarriers: 2, maxActiveCarriers: 3 });
+    assert.equal(plan.activeCarriers.length, 2);
+  });
 });
 
 describe("battery-aware compute dispatch & proxy routing", () => {
@@ -205,5 +317,44 @@ describe("battery-aware compute dispatch & proxy routing", () => {
     );
     assert.equal(up.nodeId, "node-android-3");
     assert.equal(up.host, "192.0.2.48");
+  });
+
+  it("appsProxy.selectUpstream prefers lanIp across subnets when local node has no Tailscale", () => {
+    const app = {
+      name: "site-pulse",
+      port: 4200,
+      instances: [
+        {
+          nodeId: "gpu-host-1",
+          online: true,
+          state: "run",
+          lanIp: "192.0.2.187",
+          tailscaleIp: "100.64.0.107",
+          via: "100.64.0.107",
+        },
+      ],
+    };
+    const up = selectUpstream(app, "workstation-1", [], "198.51.100.37", false);
+    assert.equal(up.nodeId, "gpu-host-1");
+    assert.equal(up.host, "192.0.2.187");
+  });
+
+  it("appsProxy.selectUpstream prefers tailscaleIp across subnets when local node has Tailscale", () => {
+    const app = {
+      name: "site-pulse",
+      port: 4200,
+      instances: [
+        {
+          nodeId: "gpu-host-1",
+          online: true,
+          state: "run",
+          lanIp: "192.0.2.187",
+          tailscaleIp: "100.64.0.107",
+        },
+      ],
+    };
+    const up = selectUpstream(app, "node-hdm", [], "198.51.100.38", true);
+    assert.equal(up.nodeId, "gpu-host-1");
+    assert.equal(up.host, "100.64.0.107");
   });
 });

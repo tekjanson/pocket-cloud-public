@@ -1,0 +1,16 @@
+{
+  "workflows": [
+    {
+      "id": "blog-tier1-crosspost-publishers",
+      "user_intent": "Convert Google Docs to canonical Markdown and idempotently cross-post blog articles to Bluesky (persisting AT URI and respecting 950KB blob/429 limits), Dev.to, and Hashnode using Waymark Vault credentials",
+      "trigger": "blog:cross_post_articles",
+      "steps": [
+        "resolve:tier1_credentials_from_waymark_vault_or_env",
+        "convert:google_doc_json_to_markdown_with_permanent_drive_images",
+        "publish:bluesky_atproto_devto_rest_hashnode_graphql_with_rate_limit_guard",
+        "record:idempotent_promotion_ledger_with_bluesky_aturi"
+      ],
+      "outcome": "Published Waymark blog articles syndicate across Tier 1 platforms without duplicates, persist Bluesky AT URIs, and degrade cleanly on HTTP 429 or oversized thumbnails"
+    }
+  ]
+}

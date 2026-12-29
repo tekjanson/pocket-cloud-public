@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "agent-harness-usage-breakdown",
+      "user_intent": "Break down AGY and cluster AI token usage into Manual vs Automation across 5h, 24h, and 7d windows, split by quota pool and source",
+      "trigger": "harness.usage_breakdown",
+      "steps": [
+        "read:scan_recent_brain_transcripts_sessions_and_queue_with_incremental_cache",
+        "transform:classify_manual_vs_automation_and_inherit_subagent_parent_source",
+        "emit:windowed_manual_automation_breakdown_with_pool_and_source_totals"
+      ],
+      "outcome": "Users and audits see accurate Manual vs Automation token shares across time windows and model pools without double counting"
+    }
+  ]
+}

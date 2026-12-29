@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 
+const os = require("os");
 const path = require("path");
 const { execFileSync } = require("child_process");
 const readline = require("readline");
@@ -296,29 +297,6 @@ const TOOLS = [
     },
   },
   {
-    name: "cluster_ideas",
-    description: "Headlessly list, add, comment on, update status, vote, or delete shared cluster brainstorming ideas synced across all nodes & Pocket Cloud Brainstorm tab.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        action: { type: "string", enum: ["list", "add", "comment", "update", "vote", "delete"] },
-        id: { type: "string", description: "Idea ID for comment/update/vote/delete" },
-        title: { type: "string", description: "Idea title (for add/update)" },
-        summary: { type: "string", description: "Idea summary/pitch" },
-        category: { type: "string", enum: ["app", "automation", "ai", "infra", "hardware", "ui"] },
-        status: { type: "string", enum: ["idea", "discussing", "planned", "building", "shipped", "archived"] },
-        priority: { type: "string", enum: ["high", "medium", "low"] },
-        resourceHint: { type: "string", description: "Estimated RAM/nodes note" },
-        tags: { type: "array", items: { type: "string" } },
-        text: { type: "string", description: "Comment text (for action=comment)" },
-        author: { type: "string", enum: ["agent", "user"] },
-        authorName: { type: "string" },
-        delta: { type: "number", description: "Vote delta (1 or -1)" },
-      },
-      required: ["action"],
-    },
-  },
-  {
     name: "cluster_cleanup",
     description: "Safely reap leaked termux-api child processes and prune safe caches (.npm, .cache, stale temp files, rotated svlogd archives) across all nodes or one node.",
     inputSchema: {
@@ -337,16 +315,38 @@ const TOOLS = [
       properties: {
         action: {
           type: "string",
-          enum: ["info", "models", "usage", "workspaces", "sessions", "ask", "queue_list", "queue_add", "queue_cancel"],
+          enum: [
+            "info",
+            "harnesses",
+            "set_harness",
+            "models",
+            "usage",
+            "workspaces",
+            "sessions",
+            "ask",
+            "queue_list",
+            "queue_add",
+            "queue_cancel",
+            "route",
+            "threads",
+            "active_thread",
+            "handoff",
+          ],
         },
+        harness: { type: "string", description: "Target agent harness ID (agy, claude, codex, auto) for action=set_harness or models" },
         refresh: { type: "boolean", description: "Bypass cache and fetch fresh data (for models or usage)" },
-        prompt: { type: "string", description: "Prompt text for action=ask or queue_add" },
+        prompt: { type: "string", description: "Prompt text for action=ask, queue_add, or route" },
         title: { type: "string", description: "Optional title for session or queue job" },
         workspace: { type: "string", description: "Workspace folder name or path inside home directory" },
         model: { type: "string", description: "AGY model ID (e.g. gemini-pro-orchestrator-neon)" },
         mode: { type: "string", enum: ["auto", "plan", "safe"] },
         sessionId: { type: "string", description: "Existing Pocket Cloud AGY session ID to resume" },
-        ideaId: { type: "string", description: "Optional Brainstorm idea ID to auto-comment when queued job finishes" },
+        threadId: { type: "string", description: "Unified AI Context Router thread ID" },
+        surface: { type: "string", description: "Source surface for action=route (default: mcp)" },
+        targetSurface: { type: "string", description: "Target surface for action=handoff (e.g. even-ai, pocket-call, web-agy)" },
+        handoffMode: { type: "string", enum: ["attach", "fork_with_capsule"], description: "Handoff mode for action=handoff" },
+        sessionPolicy: { type: "string", description: "Session routing policy for action=route" },
+        format: { type: "string", description: "Output contract format for action=route or handoff" },
         jobId: { type: "string", description: "Queue job ID for queue_cancel" },
       },
       required: ["action"],
@@ -410,6 +410,12 @@ const TOOLS = [
             "query",
             "neighbors",
             "impact",
+            "code_status",
+            "code_index",
+            "code_search",
+            "code_file",
+            "code_impact",
+            "code_audit",
             "actions",
             "resolve",
             "record",
@@ -421,11 +427,15 @@ const TOOLS = [
             "curate",
             "versions",
             "growth",
+            "context_sync",
+            "context_sync_status",
           ],
           description: "Graph operation (default: summary)",
         },
         limit: { type: "number", description: "Max items for action=query or action=growth" },
         nodeId: { type: "string", description: "Node ID or label for neighbors/impact/curate (e.g. 'host:node-android-1', 'device:cluster_power', 'kodi:media-box-1')" },
+        filePath: { type: "string", description: "Repo-relative file path for action=code_file" },
+        target: { type: "string", description: "File, symbol, route, SQLite table, or owner ID for action=code_impact" },
         type: { type: "string", description: "Optional node type filter for action=query" },
         query: { type: "string", description: "Search query for action=query or action=actions" },
         room: { type: "string", description: "Optional room ID filter for action=query" },
@@ -441,6 +451,9 @@ const TOOLS = [
         edge: { type: "object", description: "Custom edge { from, to, type } for action=curate" },
         live: { type: "boolean", description: "Whether action=sync fetches live fleet/home/disc/profiler state (default true)" },
         dryRun: { type: "boolean", description: "Resolve & preview steps without executing for action=run" },
+        force: { type: "boolean", description: "Force rewrite of unchanged Drive docs/sheets for action=context_sync" },
+        includeDocs: { type: "boolean", description: "Sync the 5 compact Google Docs for action=context_sync (default true)" },
+        includeSheets: { type: "boolean", description: "Sync the 3 Waymark sheets for action=context_sync (default true)" },
         confirmCritical: { type: "boolean", description: "Explicitly confirm critical-plug actions (cluster-power, freezer, EV charger, workstation power)" },
       },
     },
@@ -504,20 +517,30 @@ const TOOLS = [
   {
     name: "cluster_home",
     description:
-      "Inspect and control Home Hub smart home rooms, Zigbee2MQTT lights/switches/locks, Google Mesh WiFi & network optimization, Home Assistant entities, and Frigate cameras (enforces confirmation guard on critical power plugs).",
+      "Inspect and control Home Hub smart home rooms, Zigbee2MQTT lights/switches/locks, Google Mesh WiFi & network optimization, Home Assistant devices/entities (Govee strips, climate, water heaters, appliances), and Frigate cameras (enforces confirmation guard on critical power plugs).",
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["overview", "rooms", "room", "devices", "control", "lock_all", "media", "wifi", "wifi_refresh", "wifi_discover"],
+          enum: ["overview", "rooms", "room", "devices", "ha_devices", "control", "ha_service", "lock_all", "media", "wifi", "wifi_refresh", "wifi_discover"],
           description: "Home Hub operation (default: overview)",
         },
-        room: { type: "string", description: "Room ID or name (e.g. kitchen, sitting_room, bedroom, office, foyer)" },
-        device: { type: "string", description: "Device friendly name or entity ID for control/devices filter" },
-        state: { type: "string", description: "Target state for action=control (ON, OFF, TOGGLE, LOCK, UNLOCK)" },
+        room: { type: "string", description: "Room ID or name (e.g. kitchen, sitting_room, bedroom, office, foyer, basement, hot_tub)" },
+        device: { type: "string", description: "Device friendly name or HA entity ID for control/devices filter" },
+        state: { type: "string", description: "Target state for action=control (ON, OFF, TOGGLE, LOCK, UNLOCK, OPEN, CLOSE, etc.)" },
         brightness: { type: "number", description: "Optional brightness (1-254) for lights" },
         colorTemp: { type: "number", description: "Optional mired color_temp for lights" },
+        color: { type: "string", description: "Optional light color name (e.g. green, red, blue) or #rrggbb hex" },
+        rgbColor: { type: "array", items: { type: "number" }, description: "Optional [r, g, b] color array (0-255)" },
+        temperature: { type: "number", description: "Optional target temperature for climate or water_heater" },
+        hvacMode: { type: "string", description: "Optional HVAC mode for climate (heat, cool, heat_cool, off)" },
+        operationMode: { type: "string", description: "Optional operation mode for water_heater (heat_pump, hybrid, electric, eco, off)" },
+        source: { type: "string", enum: ["z2m", "ha"], description: "Optional explicit device source filter or routing override" },
+        integration: { type: "string", description: "Optional HA integration domain filter (e.g. govee_light_local, yolink, nest, aosmith)" },
+        domain: { type: "string", description: "Optional entity domain filter or HA service domain for action=ha_service" },
+        service: { type: "string", description: "HA service name for action=ha_service (e.g. turn_on, set_temperature)" },
+        serviceData: { type: "object", description: "Optional service payload for action=ha_service" },
         confirmCritical: { type: "boolean", description: "Must be true to turn OFF or TOGGLE critical power plugs (cluster-power, freezer, EV charger, workstation power)" },
       },
     },
@@ -542,6 +565,41 @@ const TOOLS = [
     },
   },
   {
+    name: "cluster_agents",
+    description:
+      "Manage Pocket Cloud Agent Studio triggers (schedule, http-poll, webhook), MQTT-driven autonomous agents (agy/http/mqtt/pipeline), blueprint packs (e.g. slop-ai-channel-pack), run logs, and cadence metrics.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: [
+            "status",
+            "list_triggers",
+            "create_trigger",
+            "fire_trigger",
+            "list_agents",
+            "create_agent",
+            "run_agent",
+            "publish_event",
+            "list_runs",
+            "metrics",
+            "install_blueprint",
+          ],
+          description: "Agent Studio operation (default: status)",
+        },
+        id: { type: "string", description: "Trigger, agent, or blueprint ID" },
+        topic: { type: "string", description: "MQTT topic for publish_event" },
+        payload: { type: "object", description: "JSON payload for trigger, agent, or publish_event" },
+        channel: { type: "string", description: "Metrics channel filter (default: all)" },
+        windowHours: { type: "number", description: "Metrics time window in hours" },
+        limit: { type: "number", description: "Result limit for list_runs/metrics" },
+        enableImmediately: { type: "boolean", description: "Enable blueprint triggers/agents on install (default: false)" },
+        accountId: { type: "string", description: "YouTube account ID for slop-ai-channel-pack" },
+      },
+    },
+  },
+  {
     name: "cluster_cad",
     description:
       "List, inspect, create, edit, and build parametric 3D CAD models in Pocket Cloud CAD Studio (build123d -> STL/STEP/GLB + 4-view preview.png).",
@@ -559,6 +617,194 @@ const TOOLS = [
         params: { type: "object", description: "Parametric dimensions/settings dictionary" },
         code: { type: "string", description: "Python build123d script (model.py)" },
         note: { type: "string", description: "Revision note for action=build" },
+      },
+    },
+  },
+  {
+    name: "cluster_video",
+    description:
+      "Create, inspect, render, collect watch feedback, re-roll voice takes, and publish YouTube drafts in Pocket Cloud Video Studio (with local GPU voice cloning).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: [
+            "status",
+            "list",
+            "get",
+            "create",
+            "update_storyboard",
+            "build",
+            "audit",
+            "qa",
+            "reroll_scene",
+            "add_feedback",
+            "revise",
+            "voices",
+            "packaging",
+            "truth",
+            "render_thumbnail",
+            "publish_youtube",
+            "update_youtube",
+            "sync_workbench",
+            "daily_config",
+            "daily_research",
+            "daily_run",
+            "benchmark_status",
+            "benchmark_config",
+            "benchmark_run",
+            "benchmark_report",
+            "benchmark_rules",
+            "benchmark_graph",
+            "github_config",
+            "github_inspect",
+            "github_run",
+            "github_watch_add",
+            "github_watch_remove",
+            "github_watch_check",
+            "colab_status",
+            "colab_connect",
+            "colab_exchange_code",
+            "colab_render",
+            "colab_stop",
+            "series_status",
+            "series_create",
+            "burner_status",
+            "burner_config",
+            "burner_start",
+            "burner_stop",
+            "burner_spin",
+            "burner_queue_add",
+            "burner_queue_remove",
+          ],
+          description: "Video Studio operation (default: list)",
+        },
+        projectId: { type: "string", description: "Project ID" },
+        title: { type: "string", description: "Video title / topic for create or daily_research/daily_run" },
+        ramble: { type: "string", description: "Raw ramble / talking points for create" },
+        format: { type: "string", enum: ["16:9", "9:16"], description: "Video aspect ratio" },
+        formats: { type: "array", items: { type: "string", enum: ["9:16", "16:9"] }, description: "Target formats for daily_config / daily_run" },
+        voiceId: { type: "string", description: "Cloned or Kokoro voice ID" },
+        voiceMode: { type: "string", enum: ["cloned", "kokoro"], description: "Voice synthesis backend" },
+        accountId: { type: "string", description: "Target YouTube account ID (defaults to Video Studio default account)" },
+        dailyConfig: { type: "object", description: "Config patch for daily_config / benchmark_config" },
+        burnerConfig: { type: "object", description: "Config patch for burner_config" },
+        queries: { type: "array", items: { type: "string" }, description: "Search queries for benchmark_run" },
+        githubConfig: { type: "object", description: "Config patch for github_config (mode, formats, accountId, privacyStatus, autoPublish, watchlist)" },
+        repo: { type: "string", description: "GitHub repository slug or URL (owner/repo or https://github.com/owner/repo) for github_*" },
+        repos: { type: "array", items: { type: "string" }, description: "Multiple GitHub repos for github_inspect / github_run (digest mode)" },
+        mode: { type: "string", enum: ["overview", "changelog", "coach", "digest"], description: "GitHub video mode" },
+        fromRef: { type: "string", description: "Base tag/commit ref for GitHub changelog compare" },
+        toRef: { type: "string", description: "Head tag/branch ref for GitHub changelog compare" },
+        focus: { type: "string", description: "Optional learning/coaching focus for GitHub video" },
+        dryRun: { type: "boolean", description: "Run internet/GitHub inspection only without creating/building videos (for daily_run/github_run)" },
+        storyboard: { type: "object", description: "Full storyboard.json payload for update_storyboard" },
+        quality: { type: "string", enum: ["draft", "final"], description: "Render preset (draft=720p, final=1080p)" },
+        revision: { type: "string", description: "Target build revision (e.g. v14) for action=audit or action=qa" },
+        sampleCount: { type: "integer", description: "Number of stratified random timestamps to sample (1-24) for action=qa" },
+        seed: { type: "string", description: "Optional deterministic PRNG seed for action=qa" },
+        pipeFeedback: { type: "boolean", description: "Pipe QA failures into project feedback queue (default true for action=qa)" },
+        includeWarnings: { type: "boolean", description: "Also pipe QA warnings into feedback queue for action=qa" },
+        launchAgent: { type: "boolean", description: "Launch multimodal AGY visual QA agent ('bullshit detector') for action=qa" },
+        autoRevise: { type: "boolean", description: "Automatically trigger AGY revision if QA finds open issues" },
+        sceneId: { type: "string", description: "Target scene ID for reroll_scene or add_feedback" },
+        timestampSec: { type: "number", description: "Video timestamp in seconds for add_feedback" },
+        note: { type: "string", description: "Feedback text or build note" },
+        description: { type: "string", description: "Video description override for update_youtube" },
+        tags: { type: "array", items: { type: "string" }, description: "YouTube tags for update_youtube" },
+        hashtags: { type: "array", items: { type: "string" }, description: "YouTube hashtags for update_youtube" },
+        blogUrl: { type: "string", description: "Canonical public blog URL for update_youtube" },
+        repoUrl: { type: "string", description: "Canonical public GitHub repo URL for update_youtube" },
+        relatedVideoUrl: { type: "string", description: "Related YouTube video/Short URL for update_youtube" },
+        rerenderThumbnail: { type: "boolean", description: "Re-render thumbnail.png before updating YouTube metadata" },
+        force: { type: "boolean", description: "Override pre-publish packaging hard gate on publish_youtube or force re-render on colab_render" },
+        gpu: { type: "string", enum: ["G4", "H100", "A100", "L4", "T4"], description: "Colab GPU accelerator for colab_render" },
+        engine: { type: "string", enum: ["ltx2-i2v", "ltx2-t2v", "wan22-i2v", "ltx-i2v", "wan-i2v", "ltx-t2v", "wan-t2v"], description: "Colab video generation engine for colab_render" },
+        codeOrUrl: { type: "string", description: "Google OAuth code or callback URL for colab_exchange_code" },
+        keepSession: { type: "boolean", description: "Keep Colab VM running after colab_render completes" },
+        privacyStatus: { type: "string", enum: ["public", "unlisted", "private"], description: "YouTube upload privacy (daily_run defaults to public; regular publish defaults to unlisted)" },
+      },
+    },
+  },
+  {
+    name: "cluster_hud",
+    description:
+      "Render, update, toast-overlay, clear, or control the Even Realities G2 smart glasses HUD (apps/even-caster).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["status", "display", "workflows", "activate_workflow", "create_workflow", "delete_workflow", "push", "channels", "render", "toast", "clear", "back", "profile", "preset", "ask", "pairing", "palace", "remember", "recap", "scribe", "comms"],
+          description: "HUD / Display / Workflow / Mental Palace / AGY Comms operation (default: status)",
+        },
+        workflowId: { type: "string", description: "Workflow id for activate_workflow or delete_workflow (e.g. call, copilot, canvas)" },
+        name: { type: "string", description: "Workflow name for create_workflow" },
+        mode: { type: "string", enum: ["direct", "ambient", "passive"], description: "Workflow mode for create_workflow" },
+        systemPrompt: { type: "string", description: "System prompt for create_workflow" },
+        triggerPhrases: { type: "array", items: { type: "string" }, description: "Voice trigger phrases for create_workflow" },
+        ttlSec: { type: "number", description: "Auto-clear TTL in seconds for display or create_workflow" },
+        kind: {
+          type: "string",
+          enum: ["scene", "dashboard", "toast", "clear", "back", "preset", "channel", "wake", "sleep"],
+          description: "Universal push kind for action=push (default: scene)",
+        },
+        channel: { type: "string", description: "Optional live HUD channel id (e.g. pocket-call, vision-lab)" },
+        replace: { type: "boolean", description: "Replace active scene in-place without pushing history (action=push)" },
+        activate: { type: "boolean", description: "Activate scene immediately on lenses (action=push)" },
+        ifActiveChannel: { type: "boolean", description: "Only activate scene on lenses if channel is currently viewed" },
+        wake: { type: "boolean", description: "Wake glasses display if Screen Off (action=push)" },
+        alsoToast: { type: "object", description: "Optional toast overlay { title, body, priority, ttlMs } alongside scene push" },
+        type: {
+          type: "string",
+          enum: ["card", "list", "stepper", "table", "visual", "blank"],
+          description: "Scene type for action=render",
+        },
+        title: { type: "string", description: "Scene or toast title" },
+        lines: { type: "array", items: { type: "string" }, description: "Short scannable lines (<=40 chars each)" },
+        items: { type: "array", items: { type: "object" }, description: "List items [{ id, label, value, checked, confirm, action }]" },
+        steps: { type: "array", items: { type: "object" }, description: "Stepper steps [{ title, text, timerSec }]" },
+        columns: { type: "array", items: { type: "string" }, description: "Table column headers" },
+        rows: { type: "array", items: { type: "array" }, description: "Table rows" },
+        footer: { type: "string", description: "Optional footer hint" },
+        pin: { type: "boolean", description: "Pin scene on lenses" },
+        body: { type: "string", description: "Toast body or card text" },
+        ttlMs: { type: "number", description: "Optional auto-expiry TTL in milliseconds" },
+        priority: { type: "string", enum: ["normal", "high", "critical"], description: "Toast priority" },
+        profile: { type: "string", enum: ["personal", "work", "home"], description: "Context profile for action=profile" },
+        preset: { type: "string", description: "Preset name for action=preset (home-menu, palace, waymark, comms, status, home, checklist-demo, stepper-demo, pinout-demo, blank)" },
+        prompt: { type: "string", description: "Natural language prompt for action=ask" },
+        category: { type: "string", description: "Memory category for action=remember (Highlight, Commitment, Idea, Memory)" },
+        tags: { type: "array", items: { type: "string" }, description: "Tags for action=remember" },
+        active: { type: "boolean", description: "Scribe on/off state for action=scribe" },
+        micSource: { type: "string", enum: ["glasses", "phone"], description: "Microphone source for action=scribe (default: glasses)" },
+      },
+    },
+  },
+  {
+    name: "cluster_cmd",
+    description:
+      "Discover, resolve, dispatch, and inspect capabilities across the Universal Pocket Cloud Command Bus (Home Hub, BLE lights, Sound Caster, Disc Caster, Even Caster, Game Caster, Pocket Call, and cluster actions).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["catalog", "resolve", "dispatch", "history"],
+          description: "Command bus operation (default: catalog)",
+        },
+        actionId: { type: "string", description: "Canonical action ID (e.g. home.group.control, lights.ble.set, sound.announce)" },
+        intent: { type: "string", description: "Natural-language intent to resolve/dispatch" },
+        params: { type: "object", description: "Action parameters object" },
+        domain: { type: "string", description: "Filter catalog/history by domain (home, lights, sound, media, hud, gamepad, cluster)" },
+        surface: { type: "string", description: "Source or filter surface (default: mcp)" },
+        q: { type: "string", description: "Search query for action=catalog" },
+        dryRun: { type: "boolean", description: "Validate/resolve without executing side effects" },
+        confirmCritical: { type: "boolean", description: "Confirm execution of critical power/safety actions" },
+        batch: { type: "array", items: { type: "object" }, description: "Optional batch of command payloads" },
+        sequential: { type: "boolean", description: "Run batch sequentially instead of in parallel" },
+        limit: { type: "number", description: "History limit for action=history (default: 30)" },
       },
     },
   },
@@ -802,58 +1048,6 @@ async function runTool(name, args = {}) {
     const res = await fetch("http://pocket-cloud.local:8080/api/energy", { signal: AbortSignal.timeout(5000) });
     return await res.json();
   }
-  if (name === "cluster_ideas") {
-    const act = args.action || "list";
-    const callIdeas = async (apiPath, method = "GET", body = null) => {
-      try {
-        const res = await fetch(`http://pocket-cloud.local:8080${apiPath}`, {
-          method,
-          headers: body !== null ? { "Content-Type": "application/json" } : undefined,
-          body: body !== null ? JSON.stringify(body) : undefined,
-          signal: AbortSignal.timeout(5000),
-        });
-        if (res.ok || res.status < 500) return await res.json();
-      } catch {}
-      const { loadInventory } = require("./lib/cluster");
-      const first = (loadInventory().nodes || [])[0];
-      if (!first) throw new Error("No nodes available");
-      return (await nodeRequest(first, method, apiPath, body)).data;
-    };
-    if (act === "add") {
-      return await callIdeas("/api/ideas", "POST", {
-        title: args.title,
-        summary: args.summary || "",
-        category: args.category || "app",
-        status: args.status || "idea",
-        priority: args.priority || "medium",
-        resourceHint: args.resourceHint || "",
-        tags: args.tags || [],
-        author: args.author || "agent",
-        authorName: args.authorName || "Antigravity",
-      });
-    }
-    if (act === "comment") {
-      return await callIdeas(`/api/ideas/${encodeURIComponent(args.id)}/comments`, "POST", {
-        text: args.text,
-        author: args.author || "agent",
-        authorName: args.authorName || "Antigravity",
-      });
-    }
-    if (act === "update") {
-      const patch = {};
-      for (const k of ["title", "summary", "category", "status", "priority", "resourceHint", "tags"]) {
-        if (args[k] !== undefined) patch[k] = args[k];
-      }
-      return await callIdeas(`/api/ideas/${encodeURIComponent(args.id)}`, "PATCH", patch);
-    }
-    if (act === "vote") {
-      return await callIdeas(`/api/ideas/${encodeURIComponent(args.id)}/vote`, "POST", { delta: args.delta ?? 1 });
-    }
-    if (act === "delete") {
-      return await callIdeas(`/api/ideas/${encodeURIComponent(args.id)}`, "DELETE");
-    }
-    return await callIdeas("/api/ideas", "GET");
-  }
   if (name === "cluster_cleanup") {
     return await cleanupCluster({
       nodeId: args.nodeId || "all",
@@ -863,15 +1057,29 @@ async function runTool(name, args = {}) {
   if (name === "cluster_agy") {
     const { loadInventory, getNode, getClusterConfig } = require("./lib/cluster");
     const invNodes = loadInventory().nodes || [];
+    const localHost = os.hostname();
+    const hasAgyCap = (n) => Array.isArray(n.capabilities) && n.capabilities.includes("agy");
     const target =
-      invNodes.find((n) => Array.isArray(n.capabilities) && n.capabilities.includes("agy")) ||
+      invNodes.find((n) => n.id === localHost && hasAgyCap(n)) ||
+      invNodes.find((n) => n.platform !== "android" && hasAgyCap(n)) ||
+      invNodes.find((n) => hasAgyCap(n)) ||
       invNodes.find((n) => Array.isArray(n.roles) && n.roles.includes("agy")) ||
       invNodes[0];
     if (!target) throw new Error("No cluster nodes found in inventory");
 
     const act = args.action || "info";
     if (act === "info") return (await nodeRequest(target, "GET", "/api/agy/info")).data;
-    if (act === "models") return (await nodeRequest(target, "GET", "/api/agy/models" + (args.refresh ? "?refresh=1" : ""))).data;
+    if (act === "harnesses") return (await nodeRequest(target, "GET", "/api/agy/harnesses")).data;
+    if (act === "set_harness") {
+      if (!args.harness) throw new Error("harness required for set_harness");
+      return (await nodeRequest(target, "POST", "/api/agy/harness", { harness: args.harness })).data;
+    }
+    if (act === "models") {
+      const qs = [];
+      if (args.refresh) qs.push("refresh=1");
+      if (args.harness) qs.push("harness=" + encodeURIComponent(args.harness));
+      return (await nodeRequest(target, "GET", "/api/agy/models" + (qs.length ? "?" + qs.join("&") : ""))).data;
+    }
     if (act === "usage") return (await nodeRequest(target, "GET", "/api/agy/usage" + (args.refresh ? "?refresh=1" : ""))).data;
     if (act === "workspaces") return (await nodeRequest(target, "GET", "/api/agy/workspaces")).data;
     if (act === "sessions") {
@@ -892,8 +1100,6 @@ async function runTool(name, args = {}) {
           workspace: args.workspace,
           model: args.model,
           mode: args.mode || "plan",
-          ideaId: args.ideaId || null,
-          autoCommentIdea: true,
           source: "mcp",
         })
       ).data;
@@ -956,13 +1162,110 @@ async function runTool(name, args = {}) {
         error: (finalPayload && finalPayload.error) || msg.error || null,
       };
     }
+    if (act === "threads") {
+      const p = args.threadId ? `/api/ai/threads/${encodeURIComponent(args.threadId)}` : "/api/ai/threads";
+      return (await nodeRequest(target, "GET", p)).data;
+    }
+    if (act === "active_thread") {
+      if (args.threadId !== undefined) {
+        return (await nodeRequest(target, "POST", "/api/ai/active-thread", { threadId: args.threadId || null })).data;
+      }
+      return (await nodeRequest(target, "GET", "/api/ai/active-thread")).data;
+    }
+    if (act === "handoff") {
+      if (!args.threadId) throw new Error("threadId required for handoff");
+      return (
+        await nodeRequest(target, "POST", `/api/ai/threads/${encodeURIComponent(args.threadId)}/handoff`, {
+          mode: args.handoffMode || "attach",
+          targetSurface: args.targetSurface || "even-ai",
+          ...(args.format ? { format: args.format } : {}),
+          ...(args.prompt ? { prompt: args.prompt } : {}),
+          ...(args.title ? { title: args.title } : {}),
+          ...(args.workspace ? { workspace: args.workspace } : {}),
+          ...(args.model ? { model: args.model } : {}),
+          ...(args.mode ? { workerMode: args.mode } : {}),
+        })
+      ).data;
+    }
+    if (act === "route") {
+      if (!args.prompt) throw new Error("prompt required for route");
+      const routed = await nodeRequest(target, "POST", "/api/ai/route", {
+        source: { surface: args.surface || "mcp", app: "mcp" },
+        routing: {
+          threadId: args.threadId || null,
+          sessionPolicy: args.sessionPolicy || (args.threadId ? "thread_bound" : "follow_active"),
+          targetAgySessionId: args.sessionId || null,
+          workspace: args.workspace || null,
+          model: args.model || "auto",
+          mode: args.mode || "auto",
+        },
+        input: { modality: "text", text: args.prompt },
+        ...(args.format ? { outputContract: { format: args.format } } : {}),
+      });
+      if (!routed.ok) {
+        throw new Error(`Failed routing AI turn: ${JSON.stringify(routed.data)}`);
+      }
+      if (routed.data && routed.data.fastPath) {
+        return routed.data;
+      }
+      const { runId, threadId, sessionId, hostNodeId } = routed.data || {};
+      if (!runId) return routed.data;
+      const streamNode = (hostNodeId && getNode(hostNodeId)) || target;
+      const streamHost = streamNode.lanIp || streamNode.mdnsHost || streamNode.tailscaleIp || "127.0.0.1";
+      const streamPort = streamNode.agentPort || 8080;
+      const { clusterToken } = getClusterConfig();
+      const sRes = await fetch(`http://${streamHost}:${streamPort}/api/ai/stream/${encodeURIComponent(runId)}`, {
+        headers: { "X-Cluster-Token": clusterToken },
+        signal: AbortSignal.timeout(900000),
+      });
+      if (!sRes.ok || !sRes.body) throw new Error(`AI router stream failed (HTTP ${sRes.status})`);
+
+      const reader = sRes.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      let deltaText = "";
+      let finalPayload = null;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let sep;
+        while ((sep = buf.indexOf("\n\n")) >= 0) {
+          const rawBlock = buf.slice(0, sep);
+          buf = buf.slice(sep + 2);
+          for (const line of rawBlock.split(/\r?\n/)) {
+            if (!line.startsWith("data:")) continue;
+            try {
+              const ev = JSON.parse(line.slice(5).trim());
+              if (ev.type === "delta" && typeof ev.text === "string") deltaText += ev.text;
+              if (ev.type === "done" || ev.type === "error" || ev.type === "cancelled") {
+                finalPayload = ev;
+              }
+            } catch {}
+          }
+        }
+      }
+      const msg = (finalPayload && finalPayload.message) || {};
+      return {
+        ok: Boolean(finalPayload && finalPayload.type === "done"),
+        threadId: threadId || (finalPayload && finalPayload.threadId) || null,
+        sessionId: sessionId || (finalPayload && finalPayload.sessionId) || null,
+        runId,
+        response: (finalPayload && finalPayload.reply) || msg.text || deltaText || "",
+        error: (finalPayload && finalPayload.error) || msg.error || null,
+      };
+    }
     throw new Error(`Unsupported cluster_agy action '${act}'`);
   }
   if (name === "cluster_guardian") {
     const { loadInventory } = require("./lib/cluster");
     const invNodes = loadInventory().nodes || [];
+    const localHost = os.hostname();
+    const hasAgyCap = (n) => Array.isArray(n.capabilities) && n.capabilities.includes("agy");
     const target =
-      invNodes.find((n) => Array.isArray(n.capabilities) && n.capabilities.includes("agy")) ||
+      invNodes.find((n) => n.id === localHost && hasAgyCap(n)) ||
+      invNodes.find((n) => n.platform !== "android" && hasAgyCap(n)) ||
+      invNodes.find((n) => hasAgyCap(n)) ||
       invNodes.find((n) => Array.isArray(n.roles) && n.roles.includes("agy")) ||
       invNodes[0];
     if (!target) throw new Error("No nodes found in inventory");
@@ -1137,6 +1440,60 @@ async function runTool(name, args = {}) {
       if (!args.nodeId) throw new Error("Missing nodeId for cluster_graph action=impact");
       return store.impactAnalysis(args.nodeId, { maxDepth: args.depth || 4 });
     }
+    if (act === "code_status") {
+      const { standards } = require("../shared/knowledge-graph");
+      const cStore = standards.createCodeStore();
+      return {
+        ok: true,
+        stats: cStore.getStats(),
+        federation: cStore.federatedJoinWithCore(store.dbPath, { limit: 30 }),
+      };
+    }
+    if (act === "code_index") {
+      const { standards } = require("../shared/knowledge-graph");
+      const cStore = standards.createCodeStore();
+      const dStore = standards.createDiscourseStore();
+      const indexed = standards.codeBridge.indexCodebase({
+        rootDir: REPO_ROOT,
+        discourseStore: dStore.isAvailable() ? dStore : null,
+      });
+      const saved = cStore.replaceIndex(indexed);
+      return { ok: saved.ok, durationMs: indexed.meta.durationMs, stats: saved.stats };
+    }
+    if (act === "code_search") {
+      const { standards } = require("../shared/knowledge-graph");
+      const cStore = standards.createCodeStore();
+      const hits = cStore.searchCode(args.query || "", { limit: args.limit || 20 });
+      return { ok: true, count: hits.length, hits };
+    }
+    if (act === "code_file") {
+      const { standards } = require("../shared/knowledge-graph");
+      const cStore = standards.createCodeStore();
+      const detail = cStore.getFileDetail(args.filePath || args.query || args.nodeId || "");
+      return detail ? { ok: true, ...detail } : { ok: false, error: "File not indexed" };
+    }
+    if (act === "code_impact") {
+      const { standards } = require("../shared/knowledge-graph");
+      const cStore = standards.createCodeStore();
+      const target = args.target || args.nodeId || args.query || "";
+      if (!target) throw new Error("Missing target/nodeId/query for cluster_graph action=code_impact");
+      return { ok: true, ...cStore.traceCodeImpact(target, { maxDepth: args.depth || 4, limit: args.limit || 80 }) };
+    }
+    if (act === "code_audit") {
+      const { standards } = require("../shared/knowledge-graph");
+      const cStore = standards.createCodeStore();
+      const dStore = standards.createDiscourseStore();
+      let audit = args.refresh ? null : cStore.getContractAudit();
+      if (!audit) {
+        const indexed = standards.codeBridge.indexCodebase({
+          rootDir: REPO_ROOT,
+          discourseStore: dStore.isAvailable() ? dStore : null,
+        });
+        audit = indexed.contractAudit || null;
+        if (audit) cStore.saveContractAudit(audit);
+      }
+      return { ok: true, audit };
+    }
     if (act === "actions") {
       const actions = store.listActions({ query: args.query || null });
       return { ok: true, count: actions.length, actions };
@@ -1157,6 +1514,38 @@ async function runTool(name, args = {}) {
         dryRun: Boolean(args.dryRun),
         confirmCritical: Boolean(args.confirmCritical),
         toolExecutor: runTool,
+      });
+    }
+    if (act === "context_sync_status") {
+      const { standards } = require("../shared/knowledge-graph");
+      return standards.waymarkContextSync.getContextSyncStatus();
+    }
+    if (act === "context_sync") {
+      const { standards } = require("../shared/knowledge-graph");
+      const wcs = standards.waymarkContextSync;
+      const cStore = standards.createCodeStore();
+      const repoRoot = path.resolve(__dirname, "..");
+      const compile = (knownIds = {}) =>
+        wcs.compileContextBundle({
+          store,
+          codeStore: cStore && cStore.isAvailable() ? cStore : null,
+          repoDir: repoRoot,
+          privacyMax: "private",
+          knownIds,
+        });
+      const prev = wcs.loadSyncState();
+      const bundle = compile({
+        folderId: prev.folderId,
+        sheets: Object.fromEntries(Object.entries(prev.sheets || {}).map(([k, v]) => [k, v && v.sheetId])),
+        docs: Object.fromEntries(Object.entries(prev.docs || {}).map(([k, v]) => [k, v && v.fileId])),
+      });
+      return await wcs.publishContextBundle({
+        bundle,
+        recompileWithIds: (ids) => compile(ids),
+        dryRun: Boolean(args.dryRun),
+        force: Boolean(args.force),
+        includeDocs: args.includeDocs !== false,
+        includeSheets: args.includeSheets !== false,
       });
     }
     if (act === "audit") {
@@ -1244,6 +1633,16 @@ async function runTool(name, args = {}) {
       state: args.state || null,
       brightness: typeof args.brightness === "number" ? args.brightness : null,
       colorTemp: typeof args.colorTemp === "number" ? args.colorTemp : null,
+      color: args.color || null,
+      rgbColor: Array.isArray(args.rgbColor) ? args.rgbColor : null,
+      temperature: typeof args.temperature === "number" ? args.temperature : null,
+      hvacMode: args.hvacMode || null,
+      operationMode: args.operationMode || null,
+      source: args.source || null,
+      domain: args.domain || null,
+      service: args.service || null,
+      serviceData: args.serviceData && typeof args.serviceData === "object" ? args.serviceData : null,
+      integration: args.integration || null,
       confirmCritical: Boolean(args.confirmCritical),
     });
   }
@@ -1268,6 +1667,70 @@ async function runTool(name, args = {}) {
       return await deployGamepad({ nodeIds: args.node ? [args.node] : null });
     }
     return await getGamepadStatus();
+  }
+  if (name === "cluster_agents") {
+    const act = args.action || "status";
+    let baseUrl = "http://127.0.0.1:5100/agent-studio";
+    try {
+      const h = await fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(1500) });
+      if (!h.ok) throw new Error("not ok");
+    } catch {
+      const site = loadSiteConfig();
+      const wsId = (site.nodes && site.nodes.workstation) || "";
+      const invNodes = (loadInventory() && loadInventory().nodes) || [];
+      const hostNode = (wsId && getNode(wsId)) || invNodes.find((n) => (n.roles || []).includes("controller") || n.platform === "linux");
+      const ip = (hostNode && (hostNode.lanIp || hostNode.tailscaleIp)) || (site.endpoints && site.endpoints.workstationIp) || "127.0.0.1";
+      baseUrl = `http://${ip}:5100/agent-studio`;
+    }
+    const callAgents = async (method, p, body) => {
+      const r = await fetch(`${baseUrl}${p}`, {
+        method,
+        headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(30000),
+      });
+      const json = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(json.error || `Agent Studio HTTP ${r.status}`);
+      return json;
+    };
+    if (act === "status") return await callAgents("GET", "/api/overview");
+    if (act === "list_triggers") return await callAgents("GET", "/api/triggers");
+    if (act === "create_trigger") return await callAgents("POST", "/api/triggers", args.payload || {});
+    if (act === "fire_trigger") {
+      if (!args.id) throw new Error("id is required for fire_trigger");
+      return await callAgents("POST", `/api/triggers/${encodeURIComponent(args.id)}/fire`, { data: args.payload });
+    }
+    if (act === "list_agents") return await callAgents("GET", "/api/agents");
+    if (act === "create_agent") return await callAgents("POST", "/api/agents", args.payload || {});
+    if (act === "run_agent") {
+      if (!args.id) throw new Error("id is required for run_agent");
+      return await callAgents("POST", `/api/agents/${encodeURIComponent(args.id)}/run`, { data: args.payload || {} });
+    }
+    if (act === "publish_event") {
+      if (!args.topic) throw new Error("topic is required for publish_event");
+      return await callAgents("POST", "/api/bus/publish", { topic: args.topic, payload: args.payload || {} });
+    }
+    if (act === "list_runs") {
+      const q = new URLSearchParams();
+      if (args.id) q.set("agentId", args.id);
+      if (args.limit) q.set("limit", String(args.limit));
+      return await callAgents("GET", `/api/runs${q.toString() ? `?${q.toString()}` : ""}`);
+    }
+    if (act === "metrics") {
+      const q = new URLSearchParams();
+      if (args.channel) q.set("channel", args.channel);
+      if (args.windowHours !== undefined) q.set("windowHours", String(args.windowHours));
+      if (args.limit) q.set("limit", String(args.limit));
+      return await callAgents("GET", `/api/metrics${q.toString() ? `?${q.toString()}` : ""}`);
+    }
+    if (act === "install_blueprint") {
+      if (!args.id) throw new Error("id is required for install_blueprint");
+      return await callAgents("POST", `/api/blueprints/${encodeURIComponent(args.id)}/install`, {
+        enableImmediately: Boolean(args.enableImmediately),
+        accountId: args.accountId || "slopaioftheday",
+      });
+    }
+    throw new Error(`Unsupported cluster_agents action '${act}'`);
   }
   if (name === "cluster_cad") {
     const act = args.action || "list";
@@ -1323,6 +1786,529 @@ async function runTool(name, args = {}) {
       });
     }
     throw new Error(`Unsupported cluster_cad action '${act}'`);
+  }
+  if (name === "cluster_video") {
+    const { callVideoStudio } = require("./lib/video");
+    const act = args.action || "list";
+    if (act === "status") {
+      const [studio, voice, yt] = await Promise.all([
+        callVideoStudio("GET", "/api/health"),
+        callVideoStudio("GET", "/api/voices/health").catch((e) => ({ ok: false, error: e.message })),
+        callVideoStudio("GET", "/api/youtube/status").catch((e) => ({ ok: false, error: e.message })),
+      ]);
+      return { ok: true, studio, voice, youtube: yt.youtube || yt };
+    }
+    if (act === "voices") return await callVideoStudio("GET", "/api/voices");
+    if (act === "list") return await callVideoStudio("GET", "/api/projects");
+    if (act === "sync_workbench") return await callVideoStudio("POST", "/api/workbench/sync", {});
+    if (act === "daily_config") {
+      if (args.dailyConfig && typeof args.dailyConfig === "object") {
+        return await callVideoStudio("PUT", "/api/daily/config", args.dailyConfig);
+      }
+      return await callVideoStudio("GET", "/api/daily/config");
+    }
+    if (act === "daily_research") {
+      return await callVideoStudio("POST", "/api/daily/research", {
+        topic: args.title || undefined,
+      });
+    }
+    if (act === "daily_run") {
+      return await callVideoStudio("POST", "/api/daily/run", {
+        topic: args.title || undefined,
+        formats: args.formats || (args.format ? [args.format] : undefined),
+        accountId: args.accountId || undefined,
+        privacyStatus: args.privacyStatus || undefined,
+        allowPublic: args.privacyStatus === "public" || undefined,
+        dryRun: Boolean(args.dryRun),
+      });
+    }
+    if (act === "benchmark_status") return await callVideoStudio("GET", "/api/benchmark/status");
+    if (act === "benchmark_config") {
+      if (args.dailyConfig && typeof args.dailyConfig === "object") {
+        return await callVideoStudio("PUT", "/api/benchmark/config", args.dailyConfig);
+      }
+      return await callVideoStudio("GET", "/api/benchmark/config");
+    }
+    if (act === "benchmark_run") {
+      return await callVideoStudio("POST", "/api/benchmark/run", {
+        accountId: args.accountId || undefined,
+        queries: Array.isArray(args.queries) ? args.queries : undefined,
+        sampleSize: args.sampleCount || undefined,
+      });
+    }
+    if (act === "benchmark_report") return await callVideoStudio("GET", "/api/benchmark/report");
+    if (act === "benchmark_rules") return await callVideoStudio("GET", "/api/benchmark/rules");
+    if (act === "benchmark_graph") {
+      if (args.force) return await callVideoStudio("POST", "/api/benchmark/graph/rebuild", {});
+      return await callVideoStudio("GET", "/api/benchmark/graph");
+    }
+    if (act === "github_config") {
+      if (args.githubConfig && typeof args.githubConfig === "object") {
+        return await callVideoStudio("PUT", "/api/github/config", args.githubConfig);
+      }
+      return await callVideoStudio("GET", "/api/github/config");
+    }
+    if (act === "github_inspect") {
+      return await callVideoStudio("POST", "/api/github/inspect", {
+        repo: args.repo || undefined,
+        repos: args.repos || undefined,
+        mode: args.mode || "overview",
+        fromRef: args.fromRef || undefined,
+        toRef: args.toRef || undefined,
+        focus: args.focus || undefined,
+      });
+    }
+    if (act === "github_run") {
+      return await callVideoStudio("POST", "/api/github/run", {
+        repo: args.repo || undefined,
+        repos: args.repos || undefined,
+        mode: args.mode || undefined,
+        fromRef: args.fromRef || undefined,
+        toRef: args.toRef || undefined,
+        focus: args.focus || undefined,
+        formats: args.formats || (args.format ? [args.format] : undefined),
+        voiceMode: args.voiceMode || undefined,
+        voiceId: args.voiceId || undefined,
+        accountId: args.accountId || undefined,
+        privacyStatus: args.privacyStatus || undefined,
+        allowPublic: args.privacyStatus === "public" || undefined,
+        dryRun: Boolean(args.dryRun),
+      });
+    }
+    if (act === "github_watch_add") {
+      if (!args.repo) throw new Error("repo is required for github_watch_add");
+      return await callVideoStudio("POST", "/api/github/watchlist", {
+        repo: args.repo,
+        mode: args.mode || "changelog",
+        focus: args.focus || "",
+      });
+    }
+    if (act === "github_watch_remove") {
+      if (!args.repo) throw new Error("repo is required for github_watch_remove");
+      return await callVideoStudio("DELETE", `/api/github/watchlist?slug=${encodeURIComponent(args.repo)}`);
+    }
+    if (act === "github_watch_check") {
+      return await callVideoStudio("POST", "/api/github/watchlist/check", {});
+    }
+    if (act === "colab_status") return await callVideoStudio("GET", "/api/colab/status");
+    if (act === "colab_connect") return await callVideoStudio("POST", "/api/colab/connect", {});
+    if (act === "colab_exchange_code") {
+      return await callVideoStudio("POST", "/api/colab/exchange-code", { codeOrUrl: args.codeOrUrl || args.note || "" });
+    }
+    if (act === "colab_stop") {
+      return await callVideoStudio("POST", "/api/colab/stop", { all: true });
+    }
+    if (act === "series_status") {
+      return await callVideoStudio("GET", "/api/series/aquarium");
+    }
+    if (act === "series_create") {
+      return await callVideoStudio("POST", "/api/series/aquarium/episodes", {
+        ...(args.projectId ? { projectId: args.projectId } : {}),
+        ...(args.title ? { title: args.title } : {}),
+        ...(args.format ? { format: args.format } : {}),
+        ...(args.voiceId ? { voice: { voiceId: args.voiceId, mode: args.voiceMode || "cloned" } } : {}),
+      });
+    }
+    if (act === "burner_status") {
+      return await callVideoStudio("GET", `/api/burner/status${args.force ? "?refresh=1" : ""}`);
+    }
+    if (act === "burner_config") {
+      if (args.burnerConfig && typeof args.burnerConfig === "object") {
+        return await callVideoStudio("PUT", "/api/burner/config", args.burnerConfig);
+      }
+      return await callVideoStudio("GET", "/api/burner/config");
+    }
+    if (act === "burner_start") {
+      return await callVideoStudio("POST", "/api/burner/start", {
+        ...(args.projectId ? { projectId: args.projectId } : {}),
+        spinNow: args.dryRun ? false : true,
+      });
+    }
+    if (act === "burner_stop") {
+      return await callVideoStudio("POST", "/api/burner/stop", { cancelActive: Boolean(args.force) });
+    }
+    if (act === "burner_spin") {
+      return await callVideoStudio("POST", "/api/burner/tick", {
+        force: !args.dryRun,
+        dryRun: Boolean(args.dryRun),
+        ...(args.projectId ? { projectId: args.projectId } : {}),
+      });
+    }
+    if (act === "burner_queue_add") {
+      return await callVideoStudio("POST", "/api/burner/queue", {
+        title: args.title || "",
+        ramble: args.ramble || "",
+        format: args.format || "9:16",
+      });
+    }
+    if (act === "burner_queue_remove") {
+      const tid = args.projectId || args.note || "";
+      return await callVideoStudio("DELETE", `/api/burner/queue/${encodeURIComponent(tid)}`);
+    }
+    if (act === "colab_render") {
+      if (!args.projectId) throw new Error("projectId is required for colab_render");
+      return await callVideoStudio(
+        "POST",
+        `/api/projects/${encodeURIComponent(args.projectId)}/colab/render`,
+        {
+          gpu: args.gpu || undefined,
+          engine: args.engine || undefined,
+          quality: args.quality || "draft",
+          force: Boolean(args.force),
+          keepSession: Boolean(args.keepSession),
+        },
+        { timeoutMs: 1800000 }
+      );
+    }
+    if (act === "create") {
+      return await callVideoStudio("POST", "/api/projects", {
+        id: args.projectId,
+        title: args.title,
+        topic: args.title,
+        ramble: args.ramble || "",
+        format: args.format || "16:9",
+        voiceId: args.voiceId || "",
+        voiceMode: args.voiceMode || (args.voiceId ? "cloned" : "kokoro"),
+      });
+    }
+    if (!args.projectId) throw new Error("projectId is required");
+    const pid = encodeURIComponent(args.projectId);
+    if (act === "get") return await callVideoStudio("GET", `/api/projects/${pid}`);
+    if (act === "update_storyboard") {
+      return await callVideoStudio("PUT", `/api/projects/${pid}/storyboard`, { storyboard: args.storyboard });
+    }
+    if (act === "build") {
+      return await callVideoStudio(
+        "POST",
+        `/api/projects/${pid}/build`,
+        {
+          quality: args.quality || "draft",
+          voiceMode: args.voiceMode,
+          voiceId: args.voiceId,
+          note: args.note || "MCP build",
+        },
+        { timeoutMs: 900000 }
+      );
+    }
+    if (act === "context_sync_status") {
+      const { standards } = require("../shared/knowledge-graph");
+      return standards.waymarkContextSync.getContextSyncStatus();
+    }
+    if (act === "context_sync") {
+      const { standards } = require("../shared/knowledge-graph");
+      const wcs = standards.waymarkContextSync;
+      const cStore = standards.createCodeStore();
+      const repoRoot = path.resolve(__dirname, "..");
+      const compile = (knownIds = {}) =>
+        wcs.compileContextBundle({
+          store,
+          codeStore: cStore && cStore.isAvailable() ? cStore : null,
+          repoDir: repoRoot,
+          privacyMax: "private",
+          knownIds,
+        });
+      const prev = wcs.loadSyncState();
+      const bundle = compile({
+        folderId: prev.folderId,
+        sheets: Object.fromEntries(Object.entries(prev.sheets || {}).map(([k, v]) => [k, v && v.sheetId])),
+        docs: Object.fromEntries(Object.entries(prev.docs || {}).map(([k, v]) => [k, v && v.fileId])),
+      });
+      return await wcs.publishContextBundle({
+        bundle,
+        recompileWithIds: (ids) => compile(ids),
+        dryRun: Boolean(args.dryRun),
+        force: Boolean(args.force),
+        includeDocs: args.includeDocs !== false,
+        includeSheets: args.includeSheets !== false,
+      });
+    }
+    if (act === "audit") {
+      return await callVideoStudio("POST", `/api/projects/${pid}/audit`, {
+        revision: args.revision || undefined,
+      });
+    }
+    if (act === "qa") {
+      return await callVideoStudio("POST", `/api/projects/${pid}/qa`, {
+        revision: args.revision || undefined,
+        sampleCount: args.sampleCount !== undefined ? args.sampleCount : undefined,
+        seed: args.seed || undefined,
+        pipeFeedback: args.pipeFeedback !== undefined ? Boolean(args.pipeFeedback) : true,
+        includeWarnings: Boolean(args.includeWarnings),
+        launchAgent: Boolean(args.launchAgent),
+        autoRevise: Boolean(args.autoRevise),
+      });
+    }
+    if (act === "packaging") {
+      const q = args.revision ? `?revision=${encodeURIComponent(args.revision)}` : "";
+      return await callVideoStudio("GET", `/api/projects/${pid}/packaging${q}`);
+    }
+    if (act === "truth") {
+      return await callVideoStudio("GET", `/api/projects/${pid}/truth`);
+    }
+    if (act === "render_thumbnail") {
+      return await callVideoStudio("POST", `/api/projects/${pid}/thumbnail`, {
+        revision: args.revision || undefined,
+      });
+    }
+    if (act === "reroll_scene") {
+      if (!args.sceneId) throw new Error("sceneId is required");
+      return await callVideoStudio(
+        "POST",
+        `/api/projects/${pid}/scenes/${encodeURIComponent(args.sceneId)}/reroll`,
+        {
+          quality: args.quality || "draft",
+          rebuild: true,
+        },
+        { timeoutMs: 900000 }
+      );
+    }
+    if (act === "add_feedback") {
+      return await callVideoStudio("POST", `/api/projects/${pid}/feedback`, {
+        timestampSec: args.timestampSec || 0,
+        sceneId: args.sceneId || "",
+        text: args.note || "",
+      });
+    }
+    if (act === "revise") {
+      return await callVideoStudio("POST", `/api/projects/${pid}/agy/revise`, {});
+    }
+    if (act === "publish_youtube") {
+      return await callVideoStudio("POST", `/api/projects/${pid}/publish/youtube`, {
+        privacyStatus: args.privacyStatus || "unlisted",
+        accountId: args.accountId || undefined,
+        force: Boolean(args.force) || undefined,
+      });
+    }
+    if (act === "update_youtube") {
+      return await callVideoStudio("PATCH", `/api/projects/${pid}/publish/youtube`, {
+        title: args.title || undefined,
+        description: args.description || undefined,
+        tags: args.tags || undefined,
+        hashtags: args.hashtags || undefined,
+        blogUrl: args.blogUrl || undefined,
+        repoUrl: args.repoUrl || undefined,
+        relatedVideoUrl: args.relatedVideoUrl || undefined,
+        revision: args.revision || undefined,
+        accountId: args.accountId || undefined,
+        privacyStatus: args.privacyStatus || undefined,
+        rerenderThumbnail: Boolean(args.rerenderThumbnail),
+      });
+    }
+    throw new Error(`Unsupported cluster_video action '${act}'`);
+  }
+  if (name === "cluster_hud") {
+    const act = args.action || "status";
+    let baseUrl = "http://127.0.0.1:4100/even-caster";
+    try {
+      const h = await fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(1500) });
+      if (!h.ok) throw new Error("not ok");
+    } catch {
+      const site = loadSiteConfig();
+      const wsId = (site.nodes && site.nodes.workstation) || "";
+      const invNodes = (loadInventory() && loadInventory().nodes) || [];
+      const hostNode = (wsId && getNode(wsId)) || invNodes.find((n) => (n.roles || []).includes("controller") || n.platform === "linux");
+      const ip = (hostNode && (hostNode.lanIp || hostNode.tailscaleIp)) || (site.endpoints && site.endpoints.workstationIp) || "127.0.0.1";
+      baseUrl = `http://${ip}:4100/even-caster`;
+    }
+    const callHud = async (method, p, body) => {
+      const r = await fetch(`${baseUrl}${p}`, {
+        method,
+        headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(15000),
+      });
+      const json = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(json.error || `Even Caster HTTP ${r.status}`);
+      return json;
+    };
+    if (act === "status") return await callHud("GET", "/api/state");
+    if (act === "display") {
+      return await callHud("POST", "/api/display", {
+        title: args.title,
+        text: args.body || args.prompt,
+        lines: args.lines,
+        ttlSec: args.ttlSec,
+        ttlMs: args.ttlMs,
+        clear: Boolean(args.clear),
+        wake: args.wake !== false,
+        source: "mcp:cluster_hud",
+      });
+    }
+    if (act === "workflows") return await callHud("GET", "/api/workflows");
+    if (act === "activate_workflow") {
+      return await callHud("POST", "/api/workflows/activate", { id: args.workflowId || args.id || "call" });
+    }
+    if (act === "create_workflow") {
+      return await callHud("POST", "/api/workflows", {
+        id: args.workflowId || args.id,
+        name: args.name || args.title,
+        description: args.description || args.body || "",
+        mode: args.mode || "direct",
+        systemPrompt: args.systemPrompt || args.prompt || "",
+        triggerPhrases: args.triggerPhrases,
+        ttlSec: args.ttlSec || 0,
+        activate: args.activate === true,
+      });
+    }
+    if (act === "delete_workflow") {
+      const wfId = args.workflowId || args.id;
+      if (!wfId) throw new Error("workflowId is required for delete_workflow");
+      return await callHud("DELETE", `/api/workflows/${encodeURIComponent(wfId)}`);
+    }
+    if (act === "channels") return await callHud("GET", "/api/hud/channels");
+    if (act === "pairing") return await callHud("GET", "/api/pairing");
+    if (act === "push") {
+      return await callHud("POST", "/api/hud/push", {
+        kind: args.kind || "scene",
+        channel: args.channel,
+        type: args.type || "card",
+        title: args.title,
+        lines: args.lines,
+        items: args.items,
+        steps: args.steps,
+        columns: args.columns,
+        rows: args.rows,
+        footer: args.footer,
+        pin: args.pin,
+        body: args.body,
+        ttlMs: args.ttlMs,
+        priority: args.priority,
+        preset: args.preset,
+        replace: args.replace,
+        activate: args.activate,
+        ifActiveChannel: args.ifActiveChannel,
+        wake: args.wake,
+        alsoToast: args.alsoToast,
+        source: "mcp:cluster_hud",
+      });
+    }
+    if (act === "render") {
+      return await callHud("POST", "/api/hud/scene", {
+        type: args.type || "card",
+        title: args.title,
+        lines: args.lines,
+        items: args.items,
+        steps: args.steps,
+        columns: args.columns,
+        rows: args.rows,
+        footer: args.footer,
+        pin: args.pin,
+        body: args.body,
+        ttlMs: args.ttlMs,
+        source: "mcp:cluster_hud",
+      });
+    }
+    if (act === "toast") {
+      return await callHud("POST", "/api/hud/toast", {
+        title: args.title || "Pocket Cloud",
+        body: args.body || "",
+        ttlMs: args.ttlMs,
+        priority: args.priority || "normal",
+        source: "mcp:cluster_hud",
+      });
+    }
+    if (act === "clear") return await callHud("POST", "/api/hud/clear", { force: true });
+    if (act === "back") return await callHud("POST", "/api/hud/back", {});
+    if (act === "profile") return await callHud("POST", "/api/hud/profile", { profile: args.profile });
+    if (act === "preset") return await callHud("POST", "/api/hud/preset", { preset: args.preset || "status" });
+    if (act === "ask") return await callHud("POST", "/api/hud/ask", { prompt: args.prompt });
+    if (act === "palace") return await callHud("GET", "/api/palace");
+    if (act === "remember") {
+      return await callHud("POST", "/api/palace/memory", {
+        title: args.title,
+        content: args.body || args.prompt || args.title,
+        category: args.category || "Highlight",
+        tags: args.tags || [],
+        source: "mcp:cluster_hud",
+      });
+    }
+    if (act === "recap") return await callHud("POST", "/api/palace/recap", {});
+    if (act === "scribe") {
+      return await callHud("POST", "/api/scribe/toggle", {
+        active: args.active,
+        micSource: args.micSource,
+      });
+    }
+    if (act === "comms") return await callHud("GET", "/api/comms/sessions");
+    throw new Error(`Unsupported cluster_hud action '${act}'`);
+  }
+  if (name === "cluster_cmd") {
+    const { getClusterConfig } = require("./lib/cluster");
+    const { clusterToken } = getClusterConfig();
+    const act = String(args.action || "catalog").trim().toLowerCase();
+    const callBus = async (apiPath, { method = "GET", body = null, timeoutMs = 10000 } = {}) => {
+      const headers = { Accept: "application/json" };
+      if (clusterToken) headers["X-Cluster-Token"] = clusterToken;
+      if (body !== null) headers["Content-Type"] = "application/json";
+      const baseUrls = [
+        process.env.CLUSTER_AGENT_URL ? process.env.CLUSTER_AGENT_URL.replace(/\/+$/, "") : null,
+        "http://127.0.0.1:8080",
+        "http://pocket-cloud.local:8080",
+      ].filter(Boolean);
+      let lastErr = null;
+      for (const base of baseUrls) {
+        try {
+          const res = await fetch(`${base}${apiPath}`, {
+            method,
+            headers,
+            body: body !== null ? JSON.stringify(body) : undefined,
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          const data = await res.json().catch(() => ({ ok: res.ok, status: res.status }));
+          return { ...data, httpStatus: res.status };
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      throw lastErr || new Error("Unable to reach cluster-agent command bus");
+    };
+
+    if (act === "catalog") {
+      const qs = new URLSearchParams();
+      if (args.domain) qs.set("domain", args.domain);
+      if (args.surface) qs.set("surface", args.surface);
+      if (args.q) qs.set("q", args.q);
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      return await callBus(`/api/cmd/catalog${suffix}`, { method: "GET" });
+    }
+    if (act === "history") {
+      const qs = new URLSearchParams();
+      if (args.limit) qs.set("limit", String(args.limit));
+      if (args.domain) qs.set("domain", args.domain);
+      if (args.surface) qs.set("surface", args.surface);
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      return await callBus(`/api/cmd/history${suffix}`, { method: "GET" });
+    }
+    if (act === "resolve") {
+      return await callBus("/api/cmd/resolve", {
+        method: "POST",
+        body: {
+          actionId: args.actionId || null,
+          intent: args.intent || null,
+          params: args.params || {},
+          source: { surface: args.surface || "mcp", actor: "agent" },
+          options: { dryRun: Boolean(args.dryRun), confirmCritical: Boolean(args.confirmCritical) },
+        },
+      });
+    }
+    if (act === "dispatch") {
+      const payload = Array.isArray(args.batch)
+        ? {
+            batch: args.batch,
+            sequential: Boolean(args.sequential),
+            source: { surface: args.surface || "mcp", actor: "agent" },
+            options: { dryRun: Boolean(args.dryRun), confirmCritical: Boolean(args.confirmCritical) },
+          }
+        : {
+            actionId: args.actionId || null,
+            intent: args.intent || null,
+            params: args.params || {},
+            source: { surface: args.surface || "mcp", actor: "agent" },
+            options: { dryRun: Boolean(args.dryRun), confirmCritical: Boolean(args.confirmCritical) },
+          };
+      return await callBus("/api/cmd/dispatch", { method: "POST", body: payload });
+    }
+    throw new Error(`Unsupported cluster_cmd action '${act}'`);
   }
   throw new Error(`Unknown tool: ${name}`);
 }

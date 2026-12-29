@@ -1,0 +1,16 @@
+{
+  "workflows": [
+    {
+      "id": "agent-command-router",
+      "user_intent": "Aggregate live MQTT capability manifests and KG groups, resolve intents, enforce policy, and dispatch commands over local, MQTT RPC, or HTTP fallback",
+      "trigger": "command_router.dispatch",
+      "steps": [
+        "setup:subscribe_capability_manifests_and_register_local_actions",
+        "validate:resolve_target_validate_params_and_evaluate_policy",
+        "transform:deduplicate_idempotency_and_cascade_local_mqtt_http",
+        "emit:record_history_emit_sse_and_return_reply"
+      ],
+      "outcome": "All Pocket Cloud surfaces discover and invoke capabilities through one cluster-agent contract"
+    }
+  ]
+}

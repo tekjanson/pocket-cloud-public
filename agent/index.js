@@ -139,9 +139,32 @@ if (typeof globalThis.fetch !== "function") {
 }
 const { createEnergyMonitor } = require("./mqtt-energy");
 const { createSensorPublisher } = require("./mqtt-sensors");
-const { createIdeasStore } = require("./ideas-store");
+const { createAppDrawerStore } = require("./app-drawer-store");
 const { createAuthStore } = require("./auth-store");
 const { createAgyCore, pcm16ToWavBuffer, computePcm16Stats, cleanWhisperTranscript } = require("./agy-core");
+const { createContextStore } = require("./context-store");
+const { createAgyWarmPool } = require("./agy-warm-pool");
+const { createContextRouter } = require("./context-router");
+const { createCommandRouter } = require("./command-router");
+const { loadShared } = require("./shared-loader");
+const { AI_MQTT_TOPICS } = loadShared("context-router");
+const agentHarness = loadShared("agent-harness");
+
+let eventBusMod = null;
+try {
+  eventBusMod = loadShared("event-bus");
+} catch {}
+let createLocalAiClient = null;
+let appKitNodeClass = null;
+try {
+  const appKit = loadShared("app-kit");
+  createLocalAiClient = appKit.createLocalAiClient;
+  appKitNodeClass = appKit;
+} catch {}
+const getNodeClass = (node) => (appKitNodeClass && appKitNodeClass.getNodeClass ? appKitNodeClass.getNodeClass(node) : (Array.isArray(node && node.roles) && node.roles.includes("endpoint") ? "endpoint" : "worker"));
+const isUserEndpoint = (node) => (appKitNodeClass && appKitNodeClass.isUserEndpoint ? appKitNodeClass.isUserEndpoint(node) : getNodeClass(node) === "endpoint");
+const getPowerMode = (node) => (appKitNodeClass && appKitNodeClass.getPowerMode ? appKitNodeClass.getPowerMode(node) : (isUserEndpoint(node) ? "battery-mobile" : "always-on"));
+const getNodePresence = (node) => (appKitNodeClass && appKitNodeClass.getNodePresence ? appKitNodeClass.getNodePresence(node) : (isUserEndpoint(node) ? (node && node.online ? { state: "active", label: "Active", isExpectedOffline: false } : { state: "asleep", label: "Asleep", isExpectedOffline: true }) : (node && node.online ? { state: "online", label: "Online", isExpectedOffline: false } : { state: "offline", label: "Offline", isExpectedOffline: false })));
 
 const WHISPER_URL = process.env.WHISPER_URL || "http://127.0.0.1:8787/inference";
 
@@ -187,10 +210,22 @@ async function transcribeWithWhisper(wavBuf, { whisperUrl = WHISPER_URL, rms } =
     durationMs: Date.now() - startedAt,
   };
 }
-const { createGuardian } = require("./guardian");
+const {
+  createGuardian,
+  shouldRunGuardianHost,
+  isEligibleGuardianPeer,
+  parseProcStatPpid,
+  isLeakedTermuxApiProcess,
+  isLeakedTermuxDbusProcess,
+  parseLinuxBatteryReading,
+  computeHealthAlerts,
+} = require("./guardian");
 const { createDockerDiscovery } = require("./docker-apps");
 const appsProxy = require("./apps-proxy");
 const voiceLights = require("./voice-lights");
+const googleSmartHome = require("./google-smarthome");
+const { createGoogleOAuthStore } = require("./remote-auth");
+const { createHomeGraphClient, DEFAULT_HOMEGRAPH_SA_FILENAME } = require("./google-homegraph");
 
 const IS_TERMUX =
   process.platform === "android" ||
@@ -213,6 +248,192 @@ const SERVICE_MANAGER = (
 const BRIDGE_ENABLED =
   process.env.BRIDGE_ENABLED === "1" || (IS_TERMUX && process.env.BRIDGE_ENABLED !== "0");
 const CLUSTER_DIR = path.join(HOME, ".cluster");
+const googleOAuth = createGoogleOAuthStore({ clusterDir: CLUSTER_DIR });
+const googleHomeGraph = createHomeGraphClient({
+  clusterDir: CLUSTER_DIR,
+  resolveServiceAccountPath: () =>
+    googleOAuth.getStatus().homeGraphServiceAccountPath ||
+    path.join(CLUSTER_DIR, DEFAULT_HOMEGRAPH_SA_FILENAME),
+});
+
+const GOOGLE_KEEPALIVE_INITIAL_DELAY_MS = 60 * 1000;
+const GOOGLE_KEEPALIVE_TICK_MS = 15 * 60 * 1000;
+const GOOGLE_REQUEST_SYNC_COOLDOWN_MS = 5 * 60 * 1000;
+const GOOGLE_POST_EXEC_REPORT_DEBOUNCE_MS = 600;
+const googleHomeKeepalive = {
+  lastSyncAt: null,
+  lastExecuteAt: null,
+  lastSyncedFingerprint: null,
+  lastRequestSyncAt: null,
+  lastRequestSyncOk: null,
+  lastRequestSyncError: null,
+  lastReportStateAt: null,
+  lastReportStateOk: null,
+  lastReportStateError: null,
+  consecutiveHomeGraph404s: 0,
+};
+let googleKeepaliveInitialTimer = null;
+let googleKeepaliveIntervalTimer = null;
+let googlePostExecReportTimer = null;
+
+function isGoogleReportStateActive() {
+  const st = googleOAuth.getStatus();
+  const hg = googleHomeGraph.getConfigStatus();
+  return Boolean(st.enabled && st.linked !== false && st.reportStateEnabled !== false && hg.configured);
+}
+
+async function triggerGoogleRequestSync({ reason = "manual", async = true } = {}) {
+  const st = googleOAuth.getStatus();
+  const hg = googleHomeGraph.getConfigStatus();
+  if (!st.configured || !st.enabled) {
+    return { ok: false, status: 400, error: "Google Smart Home OAuth bridge is not configured or disabled" };
+  }
+  if (!hg.configured) {
+    return {
+      ok: false,
+      status: 400,
+      error: hg.error || `HomeGraph service account key not configured at ${hg.serviceAccountPath}`,
+    };
+  }
+  const agentUserId = st.agentUserId || "pocket-cloud-home";
+  const res = await googleHomeGraph.requestSync({ agentUserId, async });
+  const ts = new Date().toISOString();
+  googleHomeKeepalive.lastRequestSyncAt = ts;
+  googleHomeKeepalive.lastRequestSyncOk = Boolean(res.ok);
+  googleHomeKeepalive.lastRequestSyncError = res.ok ? null : res.error || `HTTP ${res.status}`;
+  if (res.ok) {
+    googleHomeKeepalive.consecutiveHomeGraph404s = 0;
+    googleHomeKeepalive.lastSyncedFingerprint = googleSmartHome.computeTargetsFingerprint();
+  } else if (res.status === 404) {
+    googleHomeKeepalive.consecutiveHomeGraph404s += 1;
+  }
+  console.log(
+    `[google-smarthome] ${ts} homegraph requestSync reason=${reason} ok=${res.ok} status=${res.status}${res.error ? ` err=${res.error}` : ""}`
+  );
+  return res;
+}
+
+async function triggerGoogleReportState({ reason = "manual" } = {}) {
+  const st = googleOAuth.getStatus();
+  const hg = googleHomeGraph.getConfigStatus();
+  if (!st.configured || !st.enabled) {
+    return { ok: false, status: 400, error: "Google Smart Home OAuth bridge is not configured or disabled" };
+  }
+  if (!hg.configured) {
+    return {
+      ok: false,
+      status: 400,
+      error: hg.error || `HomeGraph service account key not configured at ${hg.serviceAccountPath}`,
+    };
+  }
+  let overview = null;
+  try {
+    const headers = { "Accept-Encoding": "gzip" };
+    if (CLUSTER_TOKEN) headers["X-Cluster-Token"] = CLUSTER_TOKEN;
+    const ovRes = await fetch(`http://127.0.0.1:${PORT}/home-hub/api/overview`, {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(5000),
+    });
+    if (ovRes.ok) {
+      overview = await ovRes.json().catch(() => null);
+    }
+  } catch {}
+  const built = googleSmartHome.buildReportStatePayload({ overview });
+  if (!built.hasOverview || built.deviceCount === 0) {
+    return { ok: true, skipped: true, reason: "overview_unavailable", deviceCount: 0 };
+  }
+  const agentUserId = st.agentUserId || "pocket-cloud-home";
+  const res = await googleHomeGraph.reportState({ agentUserId, states: built.states });
+  const ts = new Date().toISOString();
+  googleHomeKeepalive.lastReportStateAt = ts;
+  googleHomeKeepalive.lastReportStateOk = Boolean(res.ok);
+  googleHomeKeepalive.lastReportStateError = res.ok ? null : res.error || `HTTP ${res.status}`;
+  if (res.ok) {
+    googleHomeKeepalive.consecutiveHomeGraph404s = 0;
+  } else if (res.status === 404) {
+    googleHomeKeepalive.consecutiveHomeGraph404s += 1;
+  }
+  console.log(
+    `[google-smarthome] ${ts} homegraph reportState reason=${reason} devices=${built.deviceCount} ok=${res.ok} status=${res.status}${res.error ? ` err=${res.error}` : ""}`
+  );
+  return { ...res, deviceCount: built.deviceCount };
+}
+
+function schedulePostExecuteReportState() {
+  if (!isGoogleReportStateActive()) return;
+  if (googlePostExecReportTimer) {
+    clearTimeout(googlePostExecReportTimer);
+  }
+  googlePostExecReportTimer = setTimeout(() => {
+    googlePostExecReportTimer = null;
+    triggerGoogleReportState({ reason: "post_execute" }).catch(() => {});
+  }, GOOGLE_POST_EXEC_REPORT_DEBOUNCE_MS);
+  if (googlePostExecReportTimer.unref) googlePostExecReportTimer.unref();
+}
+
+async function runGoogleKeepaliveTick() {
+  try {
+    const st = googleOAuth.getStatus();
+    const hg = googleHomeGraph.getConfigStatus();
+    if (!st.enabled || st.linked === false || !hg.configured) return;
+    if (googleHomeKeepalive.consecutiveHomeGraph404s >= 3) return;
+
+    const now = Date.now();
+    const lastReqMs = googleHomeKeepalive.lastRequestSyncAt ? Date.parse(googleHomeKeepalive.lastRequestSyncAt) : 0;
+    const lastSyncMs = googleHomeKeepalive.lastSyncAt ? Date.parse(googleHomeKeepalive.lastSyncAt) : 0;
+    const lastSyncOrReqMs = Math.max(lastReqMs || 0, lastSyncMs || 0);
+    const intervalHours = Number(st.autoSyncIntervalHours);
+    const currentFingerprint = googleSmartHome.computeTargetsFingerprint();
+    const fingerprintChanged =
+      googleHomeKeepalive.lastSyncedFingerprint !== null &&
+      currentFingerprint !== googleHomeKeepalive.lastSyncedFingerprint;
+    const cooldownOk = !lastReqMs || now - lastReqMs >= GOOGLE_REQUEST_SYNC_COOLDOWN_MS;
+
+    if (fingerprintChanged && cooldownOk) {
+      await triggerGoogleRequestSync({ reason: "targets_changed" });
+    } else if (Number.isFinite(intervalHours) && intervalHours > 0 && now - lastSyncOrReqMs >= intervalHours * 3600 * 1000) {
+      await triggerGoogleRequestSync({ reason: "scheduled" });
+    }
+
+    if (st.reportStateEnabled !== false) {
+      await triggerGoogleReportState({ reason: "heartbeat" });
+    }
+  } catch (err) {
+    console.log(
+      `[google-smarthome] ${new Date().toISOString()} homegraph keepalive error=${String((err && err.message) || err)}`
+    );
+  }
+}
+
+function startGoogleHomeKeepalive() {
+  stopGoogleHomeKeepalive();
+  googleKeepaliveInitialTimer = setTimeout(() => {
+    googleKeepaliveInitialTimer = null;
+    runGoogleKeepaliveTick().catch(() => {});
+  }, GOOGLE_KEEPALIVE_INITIAL_DELAY_MS);
+  if (googleKeepaliveInitialTimer.unref) googleKeepaliveInitialTimer.unref();
+
+  googleKeepaliveIntervalTimer = setInterval(() => {
+    runGoogleKeepaliveTick().catch(() => {});
+  }, GOOGLE_KEEPALIVE_TICK_MS);
+  if (googleKeepaliveIntervalTimer.unref) googleKeepaliveIntervalTimer.unref();
+}
+
+function stopGoogleHomeKeepalive() {
+  if (googleKeepaliveInitialTimer) {
+    clearTimeout(googleKeepaliveInitialTimer);
+    googleKeepaliveInitialTimer = null;
+  }
+  if (googleKeepaliveIntervalTimer) {
+    clearInterval(googleKeepaliveIntervalTimer);
+    googleKeepaliveIntervalTimer = null;
+  }
+  if (googlePostExecReportTimer) {
+    clearTimeout(googlePostExecReportTimer);
+    googlePostExecReportTimer = null;
+  }
+}
 const PEERS_FILE = path.join(CLUSTER_DIR, "peers.json");
 const HA_STATE_FILE = path.join(CLUSTER_DIR, "ha-state.json");
 
@@ -241,6 +462,8 @@ const ROLES = (process.env.ROLES || "worker")
   .split(",")
   .map((r) => r.trim())
   .filter(Boolean);
+const NODE_CLASS = (process.env.NODE_CLASS || "").trim() || getNodeClass({ roles: ROLES });
+const POWER_MODE = (process.env.POWER_MODE || "").trim() || getPowerMode({ nodeClass: NODE_CLASS, roles: ROLES });
 
 const VERSION = (() => {
   try {
@@ -252,9 +475,46 @@ const VERSION = (() => {
 
 const STARTED_AT = new Date().toISOString();
 const MAX_BODY_BYTES = 25 * 1024 * 1024;
+const watchTelemetryPath = path.join(CLUSTER_DIR, "watch-telemetry.json");
+let watchTelemetryState = {
+  watchName: null,
+  battery: null,
+  charging: false,
+  battMv: null,
+  steps: 0,
+  wifi: false,
+  firmware: null,
+  bridgeReady: false,
+  zigbeeEventsRelayed: 0,
+  lastZigbeeEvent: null,
+  via: null,
+  updatedAt: null,
+};
+try {
+  if (fs.existsSync(watchTelemetryPath)) {
+    const savedWatch = JSON.parse(fs.readFileSync(watchTelemetryPath, "utf8"));
+    if (savedWatch && typeof savedWatch === "object") {
+      watchTelemetryState = { ...watchTelemetryState, ...savedWatch };
+    }
+  }
+} catch {}
+
+function persistWatchTelemetry() {
+  try {
+    fs.mkdirSync(CLUSTER_DIR, { recursive: true });
+    fs.writeFileSync(watchTelemetryPath, JSON.stringify(watchTelemetryState, null, 2) + "\n", "utf8");
+  } catch {}
+}
 const MAX_JOBS = 100;
 const NAME_RE = /^[a-zA-Z0-9._-]+$/;
-const PROTECTED_SERVICES = new Set(["sshd", "cluster-agent", "mdns-responder", "cluster-watchdog"]);
+const PROTECTED_SERVICES = new Set([
+  "sshd",
+  "cluster-agent",
+  "mdns-responder",
+  "cluster-watchdog",
+  "watchdog",
+  "pocket-cloud-watchdog",
+]);
 
 const jobs = new Map();
 let cachedClusterApps = [];
@@ -272,6 +532,7 @@ let cachedTelemetry = {
   bridge: { available: false },
   sensors: null,
   btPeers: [],
+  watchdog: null,
 };
 let prevProcTicks = new Map();
 let prevProcSampleMs = 0;
@@ -310,9 +571,9 @@ const sensorPublisher = createSensorPublisher({
   log: (msg) => console.log(msg),
 });
 
-const ideasStore = createIdeasStore({
+const appDrawerStore = createAppDrawerStore({
   clusterDir: CLUSTER_DIR,
-  nodeId: NODE_ID,
+  log: (msg) => console.log(msg),
 });
 
 const authStore = createAuthStore({
@@ -344,24 +605,29 @@ function buildAgyClusterContextSummary() {
   const onlineCount = snap && snap.summary ? snap.summary.onlineNodes : peers.length;
   const totalCount = snap && snap.summary ? snap.summary.totalNodes : peers.length;
   const powerPart = snap && snap.summary && typeof snap.summary.powerWatts === "number" ? ` | Power=${snap.summary.powerWatts}W` : "";
-  const lines = [
-    `Repo: ${CLUSTER_REPO_ROOT || "~/pocket-cloud"} | CLI: ./scripts/clusterctl (status|doctor|cleanup|guardian|auth|travel|apps|ideas|agy|e2e)`,
-    `HA VIP: http://${HA_HOSTNAME}:8080 (leader=${(snap && snap.haLeader) || "?"}) | Fleet: ${onlineCount}/${totalCount} online${powerPart} | Guardian: mode=${gCfg.mode || "auto"}, mood=${gSt.lastMood || "?"}`,
-    "Nodes:",
-  ];
+  const onlineNames = [];
+  const offlineNames = [];
+  const asleepEndpointNames = [];
   for (const p of peers) {
     const sn = snapNodes.get(p.nodeId);
     const cog = cogs[p.nodeId];
-    const plat = p.platform || (sn && sn.platform) || "android";
-    const ipPort = `${p.lanIp || "?"}:${p.port || 8080}`;
-    const tsPart = p.tailscaleIp ? `, ts=${p.tailscaleIp}` : "";
-    const statePart = sn ? (sn.online ? "online" : "offline") : cog ? cog.state : "known";
-    const sgs = sn && Array.isArray(sn.singletonServices) && sn.singletonServices.length ? `, singletons=[${sn.singletonServices.join(",")}]` : "";
-    lines.push(`- ${p.nodeId} (${plat}, ${ipPort}${tsPart}, ${statePart}${sgs})`);
+    const isEp = isUserEndpoint(p) || Boolean(sn && sn.isEndpoint) || Boolean(cog && cog.isEndpoint);
+    const isOnline = sn ? Boolean(sn.online) : !(cog && (cog.state === "absent_accepted" || cog.state === "missing_transient" || cog.state === "endpoint_asleep"));
+    const portPart = p.port && Number(p.port) !== 8080 ? `:${p.port}` : "";
+    const sgs = sn && Array.isArray(sn.singletonServices) && sn.singletonServices.length ? `[${sn.singletonServices.join(",")}]` : "";
+    const tag = `${p.nodeId}${portPart}${sgs}`;
+    if (isOnline) onlineNames.push(tag);
+    else if (isEp) asleepEndpointNames.push(p.nodeId);
+    else offlineNames.push(p.nodeId);
   }
-  lines.push(
-    "Invariants: Never kill cluster-agent via its own HTTP API; never uninstall Tailscale on phones; Waymark holds NO AI core (shared AGY Core lives in Pocket Cloud workstation host); Waymark E2E tests from Pocket Cloud AGY default to the distributed runner (`npm test` / `npm run test:cluster` across workstation + Android nodes); Docker host agents using port 8080 for Zigbee2MQTT run on their configured agent port (e.g., 8088)."
-  );
+  const lines = [
+    `Repo: ${CLUSTER_REPO_ROOT || "~/pocket-cloud"} | CLI: ./scripts/clusterctl`,
+    `HA VIP: http://${HA_HOSTNAME}:8080 (leader=${(snap && snap.haLeader) || "?"}) | Fleet: ${onlineCount}/${totalCount} online${powerPart} | Guardian: mode=${gCfg.mode || "auto"}, mood=${gSt.lastMood || "?"}`,
+    `Online(${onlineNames.length}): ${onlineNames.join(", ")}`,
+    ...(asleepEndpointNames.length ? [`Asleep endpoints(${asleepEndpointNames.length}): ${asleepEndpointNames.join(", ")}`] : []),
+    ...(offlineNames.length ? [`Offline(${offlineNames.length}): ${offlineNames.join(", ")}`] : []),
+    "Invariants: Never kill cluster-agent via its own HTTP API; never uninstall Tailscale; Waymark has NO AI core & E2E defaults to distributed runner (npm test); query Knowledge Graph (cluster_graph / clusterctl graph) first for Waymark sheets/apps/devices and run clusterctl graph sync after changes. Use clusterctl status for full IPs.",
+  ];
   return lines.join("\n");
 }
 
@@ -371,41 +637,87 @@ const agyCore = createAgyCore({
   nodeId: NODE_ID,
   getClusterContext: () => buildAgyClusterContextSummary(),
   log: (msg) => console.log(msg),
-  onIdeaComment: async (ideaId, text) => {
-    const payload = { author: "agent", authorName: "Antigravity", text };
-    try {
-      ideasStore.addComment(ideaId, payload);
-      await replicateIdeasToPeers(ideasStore.getSnapshot());
-      return;
-    } catch {
-      // Peer might hold a newly created idea not yet replicated locally; pull & retry
-    }
-    try {
-      const peers = buildMergedPeerList().filter((p) => p.nodeId && p.nodeId !== NODE_ID);
-      for (const peer of peers) {
-        const r = await fetchPeer(peer, "GET", "/api/ideas", null, { timeoutMs: 2500 }).catch(() => null);
-        if (r && r.ok && r.data && Array.isArray(r.data.ideas)) {
-          ideasStore.mergeFromPeer(r.data);
-        }
-      }
-      ideasStore.addComment(ideaId, payload);
-      await replicateIdeasToPeers(ideasStore.getSnapshot());
-    } catch (err) {
-      console.error("[agy-core] failed to post idea comment:", err.message);
-    }
-  },
 });
+
+const contextStore = createContextStore({
+  clusterDir: CLUSTER_DIR,
+  agyCore,
+  log: (msg) => console.log(msg),
+});
+
+const warmPool = createAgyWarmPool({
+  cwd: CLUSTER_REPO_ROOT,
+  resolveWorkspace: (ws) => agyCore.resolveWorkspace(ws),
+  getDriver: () => agyCore.getActiveDriver(),
+  enabled: (agyCore.isAvailable() || agentHarness.detectHarnesses().some((h) => h.installed)) && process.env.DISABLE_WARM_POOL !== "1",
+});
+
+agyCore.onHarnessChange((nextId) => {
+  warmPool.setHarness(nextId);
+  cachedCapabilities = null;
+});
+
+let aiBus = null;
+if (eventBusMod && process.env.DISABLE_MQTT !== "1") {
+  try {
+    aiBus = eventBusMod.createBusClient({
+      app: agyCore.isAvailable() ? "cluster-agent-ai" : "cluster-agent-cmd",
+      instanceId: NODE_ID,
+      nodeId: NODE_ID,
+      version: VERSION,
+      capabilities: agyCore.isAvailable() ? ["context-router", "agy", "command-bus", "guardian"] : ["command-bus"],
+      clusterAgentUrl: `http://127.0.0.1:${PORT}`,
+      clusterToken: CLUSTER_TOKEN,
+      autoDiscover: agyCore.isAvailable(),
+      publishPresence: false,
+    });
+  } catch {}
+}
+
+const commandRouter = createCommandRouter({
+  bus: aiBus,
+  voiceLights,
+  contextStore,
+  clusterToken: CLUSTER_TOKEN,
+  port: PORT,
+  nodeId: NODE_ID,
+  getOverview: () => getClusterOverview({ force: false }),
+  log: (msg) => console.log(msg),
+});
+
+const contextRouter = createContextRouter({
+  nodeId: NODE_ID,
+  port: PORT,
+  clusterToken: CLUSTER_TOKEN,
+  agyCore,
+  contextStore,
+  warmPool,
+  voiceLights,
+  commandRouter,
+  transcribeWithWhisper,
+  pcm16ToWavBuffer,
+  computePcm16Stats,
+  bus: aiBus,
+  getClusterContext: () => buildAgyClusterContextSummary(),
+  log: (msg) => console.log(msg),
+});
+
+if (aiBus && agyCore.isAvailable()) {
+  aiBus.subscribe(AI_MQTT_TOPICS.ingressFilter, (msg) => {
+    contextRouter.handleMqttIngress(msg.topic, msg.json || {});
+  });
+}
 
 const guardian = createGuardian({
   clusterDir: CLUSTER_DIR,
   nodeId: NODE_ID,
   agyCore,
+  localAi: typeof createLocalAiClient === "function" ? createLocalAiClient() : null,
+  bus: aiBus,
   getOverview: () => getClusterOverview({ force: false }),
   getPeers: () => buildMergedPeerList(),
   fetchPeer: (...args) => fetchPeer(...args),
   runLocalCleanup: (opts) => runLocalCleanup(opts),
-  ideasStore,
-  replicateIdeas: (snap) => replicateIdeasToPeers(snap),
   repoRoot: CLUSTER_REPO_ROOT,
   log: (msg) => console.log(msg),
 });
@@ -414,7 +726,26 @@ const dockerApps = createDockerDiscovery({
   findBinInPath,
   isTermux: IS_TERMUX,
 });
-if (agyCore.isAvailable()) {
+function isLocalNodeEndpoint() {
+  if (isUserEndpoint({ nodeClass: NODE_CLASS, roles: ROLES })) return true;
+  try {
+    const selfPeer = buildMergedPeerList().find((p) => p && p.nodeId === NODE_ID);
+    if (selfPeer && isUserEndpoint(selfPeer)) return true;
+  } catch {}
+  return false;
+}
+
+function isLocalGuardianHost() {
+  return shouldRunGuardianHost({
+    agyAvailable: agyCore.isAvailable(),
+    isTermux: IS_TERMUX,
+    isEndpoint: isLocalNodeEndpoint(),
+    allowAndroid: process.env.GUARDIAN_ALLOW_ANDROID === "1",
+    allowEndpoint: process.env.GUARDIAN_ALLOW_ENDPOINT === "1",
+  });
+}
+
+if (isLocalGuardianHost()) {
   guardian.start();
 }
 
@@ -436,13 +767,19 @@ function listAgyHosts() {
       tailscaleIp: p.tailscaleIp || null,
       hostname: p.hostname || `${p.nodeId}.local`,
       port: p.port || PORT,
+      roles,
+      nodeClass: p.nodeClass || getNodeClass(p),
+      isEndpoint: isUserEndpoint(p),
     });
   }
   return hosts;
 }
 
-function findAgyPeers(preferredNodeId = null) {
-  const hosts = listAgyHosts();
+function findAgyPeers(preferredNodeId = null, opts = {}) {
+  let hosts = listAgyHosts();
+  if (opts && opts.guardianOnly) {
+    hosts = hosts.filter((h) => isEligibleGuardianPeer(h) || (preferredNodeId && h.nodeId === preferredNodeId));
+  }
   if (!hosts.length) return [];
   if (preferredNodeId) {
     const exact = hosts.find((h) => h.nodeId === preferredNodeId);
@@ -451,12 +788,14 @@ function findAgyPeers(preferredNodeId = null) {
   return hosts;
 }
 
-async function resolveAgyTargetPeer(preferredNodeId = null, allowRelay = true) {
+async function resolveAgyTargetPeer(preferredNodeId = null, allowRelay = true, opts = {}) {
   const selfLanIp = getNetworkSummary().lanIp;
-  const candidates = findAgyPeers(preferredNodeId);
+  const guardianOnly = Boolean(opts && opts.guardianOnly);
+  const candidates = findAgyPeers(preferredNodeId, opts);
   for (const h of candidates) {
     if (h.nodeId === NODE_ID) {
-      if (agyCore.isAvailable()) return { isLocal: true, peer: h, remoteInfo: null };
+      const localOk = guardianOnly ? isLocalGuardianHost() : agyCore.isAvailable();
+      if (localOk) return { isLocal: true, peer: h, remoteInfo: null };
       continue;
     }
     const r = await fetchPeer(h, "GET", "/api/agy/info?localOnly=1", null, { timeoutMs: 2500 }).catch(() => null);
@@ -482,7 +821,8 @@ async function resolveAgyTargetPeer(preferredNodeId = null, allowRelay = true) {
 }
 
 function proxyAgyHttp(req, res, peer, reqPathWithQuery, rawBodyBuf = null, extraHeaders = {}, opts = {}) {
-  const candidates = orderPeerHosts(peer, getNetworkSummary().lanIp);
+  const net = getNetworkSummary();
+  const candidates = orderPeerHosts(peer, net.lanIp, { selfHasTailscale: Boolean(net.tailscaleIp) });
   if (!candidates.length) {
     return sendJson(res, 502, { error: `AGY host '${peer.nodeId}' has no reachable address` });
   }
@@ -673,13 +1013,53 @@ function sameIpv4Subnet(ipA, ipB) {
   return Boolean(sA && sB && sA === sB);
 }
 
+let cachedLocalSubnets = null;
+let cachedLocalSubnetsAt = 0;
+
+function getConfiguredLocalSubnets() {
+  const now = Date.now();
+  if (cachedLocalSubnets && now - cachedLocalSubnetsAt < 60000) {
+    return cachedLocalSubnets;
+  }
+  const set = new Set();
+  try {
+    const cfgPath = path.join(CLUSTER_DIR, "site-config.json");
+    if (fs.existsSync(cfgPath)) {
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+      const eps = cfg && cfg.endpoints ? cfg.endpoints : {};
+      for (const ip of [eps.upstreamIp, eps.upstreamGateway]) {
+        const sub = subnet24(ip);
+        if (sub) set.add(sub);
+      }
+      if (Array.isArray(eps.localSubnets)) {
+        for (const s of eps.localSubnets) {
+          const clean = String(s || "").trim();
+          if (clean) set.add(clean);
+        }
+      }
+    }
+  } catch {}
+  cachedLocalSubnets = set;
+  cachedLocalSubnetsAt = now;
+  return set;
+}
+
 function orderPeerHosts(peer, selfLanIp = null, opts = {}) {
   const sameNet = Boolean(selfLanIp && selfLanIp !== "unknown" && peer && peer.lanIp && sameIpv4Subnet(selfLanIp, peer.lanIp));
-  const rawOrder = sameNet
-    ? opts.skipMdnsWhenSameNet
+  const selfHasTailscale = opts.selfHasTailscale !== false;
+  let rawOrder;
+  if (sameNet) {
+    rawOrder = opts.skipMdnsWhenSameNet
       ? [peer.lanIp, peer.tailscaleIp]
-      : [peer.lanIp, peer.tailscaleIp, peer.hostname]
-    : [peer && peer.tailscaleIp, peer && peer.lanIp, peer && peer.hostname];
+      : [peer.lanIp, peer.tailscaleIp, peer.hostname];
+  } else if (!selfHasTailscale) {
+    // Hosts without Tailscale must try routed LAN/mDNS before an unreachable 100.64/10 address.
+    rawOrder = opts.skipMdnsWhenSameNet
+      ? [peer.lanIp, peer.tailscaleIp]
+      : [peer.lanIp, peer.hostname, peer.tailscaleIp];
+  } else {
+    rawOrder = [peer && peer.tailscaleIp, peer && peer.lanIp, peer && peer.hostname];
+  }
   const out = [];
   const seen = new Set();
   for (const h of rawOrder) {
@@ -1062,14 +1442,22 @@ function detectCapabilities(force = false) {
   if (PLATFORM === "macos") caps.add("macos");
 
   let agyVersion = null;
-  const agyBin = findBinInPath("agy");
-  if (agyBin && !isRemoteAgyShim(agyBin)) {
+  const detectedHarnesses = agentHarness.detectHarnesses();
+  const activeHarnessId = agyCore.getActiveHarnessId();
+  const installedHarnesses = detectedHarnesses.filter((h) => h.installed);
+  if (installedHarnesses.length > 0) {
     caps.add("agy");
-    try {
-      const out = execFileSync(agyBin, ["--version"], { timeout: 2500, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-      const m = String(out || "").match(/(\d+\.\d+\.\d+(?:[-+][\w.]+)?)/);
-      if (m) agyVersion = m[1];
-    } catch {}
+    for (const h of installedHarnesses) {
+      caps.add(`harness:${h.id}`);
+    }
+    const activeMatch = installedHarnesses.find((h) => h.id === activeHarnessId) || installedHarnesses[0];
+    agyVersion = activeMatch ? activeMatch.version : null;
+  } else {
+    const agyBin = findBinInPath("agy");
+    if (agyBin && !isRemoteAgyShim(agyBin)) {
+      caps.add("agy");
+      agyVersion = agentHarness.probeBinaryVersion({ bin: agyBin });
+    }
   }
 
   if (findBinInPath("docker")) caps.add("docker");
@@ -1133,29 +1521,15 @@ function readLinuxBattery() {
     }
     const base = path.join(psDir, batName);
     const capRaw = fs.readFileSync(path.join(base, "capacity"), "utf8").trim();
-    const percentage = parseInt(capRaw, 10);
     let statusRaw = "UNKNOWN";
     try {
       statusRaw = fs.readFileSync(path.join(base, "status"), "utf8").trim();
     } catch {}
-    let tempC = null;
+    let tempRaw = null;
     try {
-      const tRaw = parseInt(fs.readFileSync(path.join(base, "temp"), "utf8").trim(), 10);
-      if (!Number.isNaN(tRaw)) tempC = Number((tRaw / 10).toFixed(1));
+      tempRaw = fs.readFileSync(path.join(base, "temp"), "utf8").trim();
     } catch {}
-    const upper = statusRaw.toUpperCase();
-    if (acOnline && percentage === 0 && (upper === "NOT CHARGING" || upper === "UNKNOWN")) {
-      return { percentage: null, level: null, temperature: tempC, plugged: "PLUGGED", status: "AC_POWER", source: "sysfs-ac" };
-    }
-    const plugged = acOnline || upper === "CHARGING" || upper === "FULL" || upper === "NOT CHARGING";
-    return {
-      percentage: Number.isNaN(percentage) ? null : percentage,
-      level: Number.isNaN(percentage) ? null : percentage,
-      temperature: tempC,
-      plugged: plugged ? "PLUGGED" : "UNPLUGGED",
-      status: upper === "NOT CHARGING" ? "CHARGING" : upper,
-      source: "sysfs",
-    };
+    return parseLinuxBatteryReading({ acOnline, capacityRaw: capRaw, statusRaw, tempRaw });
   } catch {
     return null;
   }
@@ -1269,6 +1643,7 @@ function scanProcMetrics(cores, totalRamMB) {
       const lp = statStr.indexOf("(");
       const comm = lp !== -1 ? statStr.slice(lp + 1, rp) : "";
       const fields = statStr.slice(rp + 2).trim().split(/\s+/);
+      const ppid = parseInt(fields[1], 10) || 0;
       const ticks = (parseInt(fields[11], 10) || 0) + (parseInt(fields[12], 10) || 0);
 
       let cmd = "";
@@ -1283,7 +1658,7 @@ function scanProcMetrics(cores, totalRamMB) {
 
       procCount += 1;
       totalRssKB += rssKB;
-      if (IS_TERMUX && cmd.includes("libexec/termux-api")) {
+      if (IS_TERMUX && (isLeakedTermuxApiProcess(cmd, ppid) || isLeakedTermuxDbusProcess(cmd, ppid))) {
         orphanTermuxApiCount += 1;
       }
 
@@ -1300,7 +1675,8 @@ function scanProcMetrics(cores, totalRamMB) {
       const isTransient =
         /^(?:ps\s+-eo|head\s+-n|sleep\s+\d|svlogd\b|runsv\b|sv\s+status\b|systemctl\s+--user\s+show)/.test(cmd) ||
         /\/(?:sh|bash)\s+-[lc]+\s+(?:ps|sv status|df)/.test(cmd) ||
-        cmd.includes("libexec/termux-api");
+        isLeakedTermuxApiProcess(cmd, ppid) ||
+        isLeakedTermuxDbusProcess(cmd, ppid);
 
       if (!isTransient && (rssMB > 0 || cpuPct > 0)) {
         const memPct = totalRamMB > 0 ? Number(((rssMB / totalRamMB) * 100).toFixed(1)) : 0;
@@ -1433,67 +1809,6 @@ function scanReclaimable(force = false) {
   return info;
 }
 
-function computeHealthAlerts({ mem, disk, battery, orphanTermuxApiCount, reclaimable }) {
-  const alerts = [];
-  if ((orphanTermuxApiCount || 0) >= 3) {
-    alerts.push({
-      level: orphanTermuxApiCount >= 20 ? "crit" : "warn",
-      code: "ORPHAN_PROCESSES",
-      message: `${orphanTermuxApiCount} leaked termux-api processes`,
-      action: "cleanup",
-    });
-  }
-  if (mem && ((mem.swapUsedPct || 0) >= 75 || ((mem.swapUsedMB || 0) >= 3072 && (mem.swapUsedPct || 0) >= 60))) {
-    alerts.push({
-      level: "warn",
-      code: "HIGH_SWAP",
-      message: `High swap usage (${(mem.swapUsedMB / 1024).toFixed(1)} GB / ${mem.swapUsedPct}%)`,
-      action: "cleanup",
-    });
-  }
-  if (mem && typeof mem.availableMB === "number" && mem.availableMB < 1024) {
-    alerts.push({
-      level: mem.availableMB < 512 ? "crit" : "warn",
-      code: "LOW_RAM",
-      message: `Low free RAM (${mem.availableMB} MB free)`,
-      action: "cleanup",
-    });
-  }
-  if (disk && typeof disk.usePct === "number" && disk.usePct >= 85) {
-    alerts.push({
-      level: disk.usePct >= 93 ? "crit" : "warn",
-      code: "LOW_DISK",
-      message: `Storage ${disk.usePct}% full (${disk.availMB} MB free)`,
-      action: "cleanup",
-    });
-  }
-  if (battery && typeof battery.temperature === "number" && battery.temperature >= 42) {
-    alerts.push({
-      level: battery.temperature >= 46 ? "crit" : "warn",
-      code: "HIGH_TEMP",
-      message: `Warm battery (${battery.temperature}°C)`,
-      action: "inspect",
-    });
-  }
-  if (battery && typeof battery.percentage === "number" && battery.percentage <= 25) {
-    const plugged = battery.plugged && battery.plugged !== "UNPLUGGED";
-    alerts.push({
-      level: battery.percentage <= 15 ? "crit" : "warn",
-      code: "LOW_BATTERY",
-      message: `Battery ${battery.percentage}%${plugged ? " (check charger/cable)" : ""}`,
-      action: "inspect",
-    });
-  }
-  if (reclaimable && (reclaimable.totalReclaimableMB || 0) >= 50) {
-    alerts.push({
-      level: "info",
-      code: "CACHE_BLOAT",
-      message: `${reclaimable.totalReclaimableMB} MB reclaimable caches`,
-      action: "cleanup",
-    });
-  }
-  return alerts;
-}
 
 async function readMacosBattery() {
   if (PLATFORM !== "macos") return null;
@@ -1706,6 +2021,42 @@ async function listSystemdUserServices(procSnap) {
   return services;
 }
 
+let cachedIsContainer = null;
+
+function detectLinuxContainer() {
+  if (cachedIsContainer !== null) return cachedIsContainer;
+  try {
+    execFileSync("systemd-detect-virt", ["--container"], { stdio: "pipe", timeout: 1500 });
+    cachedIsContainer = true;
+  } catch {
+    cachedIsContainer = false;
+  }
+  return cachedIsContainer;
+}
+
+function readJsonOptional(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function readLinuxWatchdogTelemetry() {
+  if (IS_TERMUX || PLATFORM !== "linux") return null;
+  const tier1 = readJsonOptional(path.join(CLUSTER_DIR, "watchdog-state.json"));
+  const tier2 = readJsonOptional("/run/pocket-cloud-watchdog/status.json");
+  const tier2Installed =
+    fs.existsSync("/etc/systemd/system/pocket-cloud-net-watchdog.timer") || Boolean(tier2 && tier2.installed);
+  return {
+    tier1,
+    tier2,
+    tier2Installed,
+    isContainer: detectLinuxContainer(),
+  };
+}
+
 async function pollTelemetry() {
   const now = Date.now();
   const net = getNetworkSummary();
@@ -1829,6 +2180,10 @@ async function pollTelemetry() {
     cachedTelemetry.services = await listLaunchdUserServices(procSnap);
   }
 
+  if (!IS_TERMUX && PLATFORM === "linux") {
+    cachedTelemetry.watchdog = readLinuxWatchdogTelemetry();
+  }
+
   detectCapabilities(false);
   scanReclaimable(false);
 }
@@ -1901,6 +2256,7 @@ function buildStatus() {
     battery,
     orphanTermuxApiCount,
     reclaimable,
+    platform: PLATFORM,
   });
 
   const capInfo = detectCapabilities(false);
@@ -1939,6 +2295,9 @@ function buildStatus() {
     httpsPort: httpsActive ? HTTPS_PORT : null,
     httpsUrl: httpsActive ? `https://${HA_HOSTNAME}:${HTTPS_PORT}` : null,
     bridgePort: BRIDGE_PORT,
+    nodeClass: NODE_CLASS,
+    powerMode: POWER_MODE,
+    isEndpoint: NODE_CLASS === "endpoint",
     roles: ROLES,
     startedAt: STARTED_AT,
     bootTimeApprox,
@@ -1963,6 +2322,7 @@ function buildStatus() {
     sensors: cachedTelemetry.sensors,
     mqttSensors: sensorPublisher.getSummary(),
     btPeerCount: cachedTelemetry.btPeers.length,
+    watchdog: cachedTelemetry.watchdog,
     now: new Date().toISOString(),
   };
 }
@@ -2123,12 +2483,41 @@ async function syncAuthConfigFromPeers() {
   }
 }
 
-function replicateIdeasToPeers(snapshot) {
+function replicateAppDrawerToPeers(snapshot) {
   const peers = buildMergedPeerList().filter((p) => p.nodeId && p.nodeId !== NODE_ID);
   if (!peers.length) return Promise.resolve([]);
   return Promise.allSettled(
-    peers.map((peer) => fetchPeer(peer, "POST", "/api/ideas/sync", snapshot, { auth: true, timeoutMs: 4000 }))
+    peers.map((peer) => fetchPeer(peer, "POST", "/api/apps/drawer/sync", snapshot, { auth: true, timeoutMs: 4000 }))
   ).catch(() => []);
+}
+
+async function syncAppDrawerFromPeers() {
+  const peers = buildMergedPeerList().filter((p) => p.nodeId && p.nodeId !== NODE_ID);
+  if (!peers.length) return;
+  const results = await Promise.allSettled(
+    peers.map((peer) => fetchPeer(peer, "GET", "/api/apps/drawer", null, { timeoutMs: 2500 }))
+  );
+  const responding = [];
+  for (let i = 0; i < peers.length; i += 1) {
+    const r = results[i];
+    if (r.status === "fulfilled" && r.value && r.value.ok && r.value.data && r.value.data.layout) {
+      responding.push({ peer: peers[i], data: r.value.data });
+      appDrawerStore.mergeFromPeer(r.value.data);
+    }
+  }
+  const localSnap = appDrawerStore.getSnapshot();
+  const localTs = Date.parse(localSnap.updatedAt || "") || 0;
+  const stalePeers = responding.filter(({ data }) => {
+    const peerTs = Date.parse(data.updatedAt || "") || 0;
+    return !Number.isFinite(peerTs) || localTs > peerTs;
+  });
+  if (stalePeers.length) {
+    await Promise.allSettled(
+      stalePeers.map(({ peer }) =>
+        fetchPeer(peer, "POST", "/api/apps/drawer/sync", localSnap, { auth: true, timeoutMs: 2500 })
+      )
+    );
+  }
 }
 
 function hasValidSessionCookie(req) {
@@ -2270,6 +2659,9 @@ function buildMergedPeerList() {
       tailscaleIp: null,
       port: PORT,
       roles: [],
+      nodeClass: null,
+      powerMode: null,
+      haEligible: undefined,
       platform: null,
       osName: null,
       capabilities: [],
@@ -2284,6 +2676,9 @@ function buildMergedPeerList() {
     if (entry.tailscaleIp) prev.tailscaleIp = entry.tailscaleIp;
     if (entry.agentPort || entry.port) prev.port = parseInt(entry.agentPort || entry.port, 10) || PORT;
     if (Array.isArray(entry.roles) && entry.roles.length) prev.roles = entry.roles;
+    if (entry.nodeClass) prev.nodeClass = entry.nodeClass;
+    if (entry.powerMode) prev.powerMode = entry.powerMode;
+    if (entry.haEligible !== undefined) prev.haEligible = Boolean(entry.haEligible);
     if (entry.platform) prev.platform = entry.platform;
     if (entry.osName || entry.osModel) prev.osName = entry.osName || entry.osModel;
     if (Array.isArray(entry.capabilities)) prev.capabilities = entry.capabilities;
@@ -2302,6 +2697,8 @@ function buildMergedPeerList() {
     tailscaleIp: net.tailscaleIp,
     port: PORT,
     roles: ROLES,
+    nodeClass: NODE_CLASS,
+    powerMode: POWER_MODE,
     platform: PLATFORM,
     osName: OS_MODEL,
     capabilities: selfCap.capabilities,
@@ -2395,7 +2792,11 @@ async function fetchPeer(peer, method, apiPath, body = null, opts = {}) {
       };
     }
   }
-  const candidates = orderPeerHosts(peer, getNetworkSummary().lanIp, { skipMdnsWhenSameNet: isProbe });
+  const net = getNetworkSummary();
+  const candidates = orderPeerHosts(peer, net.lanIp, {
+    skipMdnsWhenSameNet: isProbe,
+    selfHasTailscale: Boolean(net.tailscaleIp),
+  });
 
   const errors = [];
   for (const host of candidates) {
@@ -2578,6 +2979,9 @@ async function computeClusterOverviewData() {
   const rawNodeEntries = await Promise.all(
     peers.map(async (peer) => {
       if (peer.nodeId === NODE_ID) {
+        const selfNodeClass = peer.nodeClass || NODE_CLASS;
+        const selfPowerMode = peer.powerMode || POWER_MODE;
+        const selfIsEndpoint = isUserEndpoint({ nodeClass: selfNodeClass, roles: ROLES });
         return {
           nodeId: NODE_ID,
           online: true,
@@ -2585,6 +2989,10 @@ async function computeClusterOverviewData() {
           relayNode: null,
           isLeader: Boolean(haState && haState.leaderNodeId === NODE_ID),
           ...selfStatus,
+          nodeClass: selfNodeClass,
+          powerMode: selfPowerMode,
+          isEndpoint: selfIsEndpoint,
+          presence: getNodePresence({ online: true, nodeClass: selfNodeClass, roles: ROLES }).state,
         };
       }
 
@@ -2595,6 +3003,22 @@ async function computeClusterOverviewData() {
       });
       if (r.ok && r.data && typeof r.data === "object") {
         const d = r.data;
+        const resolvedRoles =
+          peer.nodeClass === "endpoint"
+            ? peer.roles || d.roles || []
+            : Array.isArray(d.roles) && d.roles.length
+              ? d.roles
+              : peer.roles || [];
+        // Preserve authoritative endpoint classification from peers.json when an online peer runs an older agent
+        const resolvedNodeClass =
+          peer.nodeClass === "endpoint"
+            ? "endpoint"
+            : d.nodeClass || peer.nodeClass || getNodeClass({ roles: resolvedRoles });
+        const resolvedPowerMode =
+          peer.nodeClass === "endpoint"
+            ? peer.powerMode || d.powerMode || "battery-mobile"
+            : d.powerMode || peer.powerMode || getPowerMode({ nodeClass: resolvedNodeClass, roles: resolvedRoles });
+        const resolvedIsEndpoint = isUserEndpoint({ nodeClass: resolvedNodeClass, roles: resolvedRoles });
         return {
           nodeId: d.nodeId || peer.nodeId,
           online: true,
@@ -2602,9 +3026,17 @@ async function computeClusterOverviewData() {
           relayNode: r.relayNode,
           isLeader: Boolean(haState && haState.leaderNodeId === (d.nodeId || peer.nodeId)),
           ...d,
+          roles: resolvedRoles,
+          nodeClass: resolvedNodeClass,
+          powerMode: resolvedPowerMode,
+          isEndpoint: resolvedIsEndpoint,
+          presence: getNodePresence({ online: true, nodeClass: resolvedNodeClass, roles: resolvedRoles }).state,
         };
       }
 
+      const offlineNodeClass = peer.nodeClass || getNodeClass({ roles: peer.roles || [] });
+      const offlinePowerMode = peer.powerMode || getPowerMode({ nodeClass: offlineNodeClass, roles: peer.roles || [] });
+      const offlineIsEndpoint = isUserEndpoint({ nodeClass: offlineNodeClass, roles: peer.roles || [] });
       return {
         nodeId: peer.nodeId,
         online: false,
@@ -2616,6 +3048,10 @@ async function computeClusterOverviewData() {
         tailscaleIp: peer.tailscaleIp,
         port: peer.port,
         roles: peer.roles || [],
+        nodeClass: offlineNodeClass,
+        powerMode: offlinePowerMode,
+        isEndpoint: offlineIsEndpoint,
+        presence: getNodePresence({ online: false, nodeClass: offlineNodeClass, roles: peer.roles || [] }).state,
         platform: peer.platform || "android",
         osModel: peer.osName || peer.model || null,
         capabilities: Array.isArray(peer.capabilities) ? peer.capabilities : [],
@@ -2625,7 +3061,7 @@ async function computeClusterOverviewData() {
         services: [],
         topProcesses: [],
         activeJobs: { count: 0, jobs: [] },
-        error: r.error || `HTTP ${r.status}`,
+        error: offlineIsEndpoint ? "Asleep (battery-saving user endpoint)" : r.error || `HTTP ${r.status}`,
       };
     })
   );
@@ -2646,6 +3082,9 @@ async function computeClusterOverviewData() {
   const nodeEntries = Array.from(deduped.values());
 
   nodeEntries.sort((a, b) => {
+    const aEp = Boolean(a.isEndpoint);
+    const bEp = Boolean(b.isEndpoint);
+    if (aEp !== bEp) return aEp ? 1 : -1;
     if (a.online !== b.online) return a.online ? -1 : 1;
     return String(a.nodeId).localeCompare(String(b.nodeId));
   });
@@ -2654,6 +3093,11 @@ async function computeClusterOverviewData() {
     totalNodes: nodeEntries.length,
     onlineNodes: 0,
     offlineNodes: 0,
+    workerNodes: 0,
+    onlineWorkerNodes: 0,
+    endpointNodes: 0,
+    activeEndpoints: 0,
+    asleepNodes: 0,
     totalCores: 0,
     totalRamMB: 0,
     availRamMB: 0,
@@ -2677,8 +3121,16 @@ async function computeClusterOverviewData() {
   };
 
   for (const n of nodeEntries) {
+    if (n.isEndpoint) {
+      summary.endpointNodes += 1;
+      if (n.online) summary.activeEndpoints += 1;
+      else summary.asleepNodes += 1;
+    } else {
+      summary.workerNodes += 1;
+      if (n.online) summary.onlineWorkerNodes += 1;
+      else summary.offlineNodes += 1;
+    }
     if (!n.online) {
-      summary.offlineNodes += 1;
       continue;
     }
     summary.onlineNodes += 1;
@@ -2755,10 +3207,11 @@ async function computeClusterOverviewData() {
     }
   }
   summary.homeSubnet = homeSubnet;
+  const configuredLocalSubnets = getConfiguredLocalSubnets();
   summary.roamingNodes = 0;
   summary.tetheredNodes = 0;
   for (const n of nodeEntries) {
-    n.isRoaming = Boolean(n.online && homeSubnet && n.subnet && n.subnet !== homeSubnet);
+    n.isRoaming = Boolean(n.online && homeSubnet && n.subnet && n.subnet !== homeSubnet && !configuredLocalSubnets.has(n.subnet));
     if (n.isRoaming) summary.roamingNodes += 1;
     if (n.online && (n.usbTetherActive || n.btTetherActive)) summary.tetheredNodes += 1;
   }
@@ -2835,11 +3288,12 @@ async function computeTravelSnapshot() {
 
   for (const n of ov.nodes || []) {
     const isAndroid = (n.platform || ((n.nodeId || "").startsWith("android-") ? "android" : "linux")) === "android";
+    const isEndpoint = Boolean(n.isEndpoint || isUserEndpoint(n));
     const activeSingletons = (n.services || [])
       .filter((s) => s && s.state === "run" && singletonNames.has(s.name))
       .map((s) => s.name);
     const hasTailscale = Boolean(n.tailscaleIp);
-    const travelReady = Boolean(isAndroid && n.online && hasTailscale && activeSingletons.length === 0);
+    const travelReady = Boolean(isAndroid && !isEndpoint && n.online && hasTailscale && activeSingletons.length === 0);
     if (travelReady) {
       const batt = n.battery && typeof n.battery.percentage === "number" ? n.battery.percentage : 80;
       const ram = (n.mem && (n.mem.availableMB ?? n.mem.freeMB)) || 0;
@@ -2909,9 +3363,11 @@ setInterval(() => {
 }, 15000);
 setTimeout(() => {
   syncAuthConfigFromPeers().catch(() => {});
+  syncAppDrawerFromPeers().catch(() => {});
 }, 4000);
 setInterval(() => {
   syncAuthConfigFromPeers().catch(() => {});
+  syncAppDrawerFromPeers().catch(() => {});
 }, 300000);
 
 async function handleClusterNodeDetails(res, targetId, urlObj) {
@@ -2954,12 +3410,19 @@ async function handleClusterNodeDetails(res, targetId, urlObj) {
   if (r.ok && r.data && typeof r.data === "object") {
     return sendJson(res, 200, { ...r.data, via: r.via, relayNode: r.relayNode });
   }
+  const offNodeClass = peer.nodeClass || getNodeClass({ roles: peer.roles || [] });
+  const offPowerMode = peer.powerMode || getPowerMode({ nodeClass: offNodeClass, roles: peer.roles || [] });
+  const offIsEndpoint = isUserEndpoint({ nodeClass: offNodeClass, roles: peer.roles || [] });
   return sendJson(res, 200, {
     ok: false,
     nodeId: targetId,
     online: false,
+    nodeClass: offNodeClass,
+    powerMode: offPowerMode,
+    isEndpoint: offIsEndpoint,
+    presence: getNodePresence({ online: false, nodeClass: offNodeClass, roles: peer.roles || [] }).state,
     peer,
-    error: r.error || `HTTP ${r.status}`,
+    error: offIsEndpoint ? "Asleep (battery-saving user endpoint)" : r.error || `HTTP ${r.status}`,
   });
 }
 
@@ -3132,7 +3595,11 @@ async function handleServicesList(res) {
 async function handleServiceAction(req, res, name, action) {
   assertValidServiceName(name);
   const body = await readJsonBody(req).catch(() => ({}));
-  if ((name === "sshd" || name === "pocket-cloud-agent") && (action === "stop" || action === "disable") && body.force !== true) {
+  if (
+    (name === "sshd" || name === "pocket-cloud-agent" || name === "watchdog" || name === "pocket-cloud-watchdog") &&
+    (action === "stop" || action === "disable") &&
+    body.force !== true
+  ) {
     return sendJson(res, 400, { error: `Refusing to stop/disable ${name} without { force: true }` });
   }
 
@@ -3257,17 +3724,19 @@ function createLaunchdService({ name, command, workdir, envFile, enable = true }
   fs.mkdirSync(LOG_ROOT, { recursive: true });
   fs.mkdirSync(resolvedWorkdir, { recursive: true });
 
+  const nodeBinDir = path.dirname(process.execPath);
+  const nodePrefix = path.dirname(nodeBinDir) || "/usr/local";
   const envLoad = envFile
     ? `if [ -f "${envFile}" ]; then\n  set -a\n  . "${envFile}"\n  set +a\nfi\n`
     : "";
   const runScript = `#!/usr/bin/env bash
+export HOME="${HOME}" PREFIX="\${PREFIX:-${nodePrefix}}"
 if [ -f "$HOME/.cluster/node.env" ]; then
   set -a
   . "$HOME/.cluster/node.env"
   set +a
 fi
-${envLoad}export PATH="$HOME/.local/bin:/opt/local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-export DYLD_FALLBACK_LIBRARY_PATH="/opt/local/lib\${DYLD_FALLBACK_LIBRARY_PATH:+:\$DYLD_FALLBACK_LIBRARY_PATH}"
+${envLoad}export PATH="${nodeBinDir}:$HOME/.local/bin:/opt/homebrew/bin:/opt/local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" DYLD_FALLBACK_LIBRARY_PATH="/opt/local/lib\${DYLD_FALLBACK_LIBRARY_PATH:+:\$DYLD_FALLBACK_LIBRARY_PATH}"
 cd "${resolvedWorkdir}" || exit 1
 exec ${command}
 `;
@@ -3326,14 +3795,13 @@ function createSystemdService({ name, command, workdir, envFile, enable = true }
   fs.mkdirSync(LOG_ROOT, { recursive: true });
   fs.mkdirSync(resolvedWorkdir, { recursive: true });
 
+  const nodeBinDir = path.dirname(process.execPath);
+  const nodePrefix = path.dirname(nodeBinDir) || "/usr";
   const envLoad = envFile
     ? `if [ -f "${envFile}" ]; then\n  set -a\n  . "${envFile}"\n  set +a\nfi\n`
     : "";
   const runScript = `#!/usr/bin/env bash
-export PREFIX="/usr"
-export HOME="${HOME}"
-export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
-export TMPDIR="${TMPDIR}"
+export PREFIX="\${PREFIX:-${nodePrefix}}" HOME="${HOME}" PATH="${nodeBinDir}:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" TMPDIR="${TMPDIR}"
 if [ -f "$HOME/.cluster/node.env" ]; then
   set -a
   . "$HOME/.cluster/node.env"
@@ -4043,6 +4511,7 @@ async function runLocalCleanup({ includePrevBackups = false } = {}) {
   const beforeMem = parseMemInfo();
 
   const victimPids = [];
+  let reapedDbusCount = 0;
   if (IS_TERMUX) {
     try {
       for (const name of fs.readdirSync("/proc")) {
@@ -4051,7 +4520,16 @@ async function runLocalCleanup({ includePrevBackups = false } = {}) {
         if (pid === process.pid) continue;
         try {
           const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0+/g, " ").trim();
-          if (cmd.includes("libexec/termux-api")) victimPids.push(pid);
+          let ppid = 0;
+          try {
+            ppid = parseProcStatPpid(fs.readFileSync(`/proc/${pid}/stat`, "utf8"));
+          } catch {}
+          if (isLeakedTermuxApiProcess(cmd, ppid)) {
+            victimPids.push(pid);
+          } else if (isLeakedTermuxDbusProcess(cmd, ppid)) {
+            victimPids.push(pid);
+            reapedDbusCount += 1;
+          }
         } catch {}
       }
     } catch {}
@@ -4105,11 +4583,12 @@ async function runLocalCleanup({ includePrevBackups = false } = {}) {
   const tmpCleanDir = IS_TERMUX ? TMPDIR : path.join(CLUSTER_DIR, "tmp");
   try {
     for (const d of fs.readdirSync(tmpCleanDir, { withFileTypes: true })) {
-      if (!d.isFile() || /^(?:\.s\.|tmux|ssh-|pulse)/i.test(d.name)) continue;
+      const isStaleDbusSocket = IS_TERMUX && d.isSocket() && /^dbus-/i.test(d.name);
+      if (!isStaleDbusSocket && (!d.isFile() || /^(?:\.s\.|tmux|ssh-|pulse)/i.test(d.name))) continue;
       const full = path.join(tmpCleanDir, d.name);
       try {
         const st = fs.lstatSync(full);
-        if (st.mtimeMs < staleCutoffMs) {
+        if ((isStaleDbusSocket && reapedDbusCount > 0) || st.mtimeMs < staleCutoffMs) {
           fs.rmSync(full, { force: true });
           details.tmpFilesRemoved += 1;
           details.tmpBytes += st.size || 0;
@@ -4676,7 +5155,7 @@ const AGENT_PUBLIC_MIME = {
   ".json": "application/json; charset=utf-8",
 };
 
-function serveAgentPublicAsset(relPath, req, res) {
+function serveAgentPublicAsset(relPath, req, res, opts = {}) {
   const pubRoot = path.resolve(__dirname, "public");
   const clean = String(relPath || "").replace(/^\/+/, "").split("?")[0];
   const target = path.resolve(pubRoot, clean);
@@ -4705,8 +5184,75 @@ function serveAgentPublicAsset(relPath, req, res) {
   }
   const ext = path.extname(target).toLowerCase();
   const headers = {
-    "Content-Type": AGENT_PUBLIC_MIME[ext] || "application/octet-stream",
+    "Content-Type": opts.contentType || AGENT_PUBLIC_MIME[ext] || "application/octet-stream",
     "Cache-Control": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+    ETag: entry.etag,
+    Vary: "Accept-Encoding",
+    ...(opts.extraHeaders || {}),
+  };
+  const inm = String((req.headers && req.headers["if-none-match"]) || "").trim();
+  if (inm && (inm === entry.etag || inm === `W/${entry.etag}`)) {
+    res.writeHead(304, headers);
+    return res.end();
+  }
+  const useGzip = Boolean(entry.gzBuf && acceptsGzip(req));
+  const outBuf = useGzip ? entry.gzBuf : entry.rawBuf;
+  if (useGzip) headers["Content-Encoding"] = "gzip";
+  headers["Content-Length"] = String(outBuf.length);
+  res.writeHead(200, headers);
+  return res.end(req.method === "HEAD" ? undefined : outBuf);
+}
+
+function resolveAgentSharedUiRoot() {
+  const candidates = [
+    path.resolve(__dirname, "_shared", "ui-kit"),
+    path.resolve(__dirname, "..", "shared", "ui-kit"),
+  ];
+  for (const dir of candidates) {
+    try {
+      if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) return dir;
+    } catch {}
+  }
+  return null;
+}
+
+function serveAgentSharedUiAsset(relPath, req, res) {
+  const uiRoot = resolveAgentSharedUiRoot();
+  if (!uiRoot) {
+    res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+    return res.end(JSON.stringify({ error: "Shared UI kit not found" }));
+  }
+  const clean = String(relPath || "").replace(/^\/+/, "").split("?")[0];
+  const target = path.resolve(uiRoot, clean);
+  if (!clean || (target !== uiRoot && !target.startsWith(uiRoot + path.sep))) {
+    res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+    return res.end(JSON.stringify({ error: "Forbidden" }));
+  }
+  let st;
+  try {
+    st = fs.statSync(target);
+  } catch {
+    st = null;
+  }
+  if (!st || !st.isFile()) {
+    res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+    return res.end(JSON.stringify({ error: "Asset not found" }));
+  }
+  const mtimeMs = st.mtimeMs || 0;
+  let entry = agentPublicCache.get(target);
+  if (!entry || entry.mtimeMs !== mtimeMs) {
+    const rawBuf = fs.readFileSync(target);
+    const gzBuf = rawBuf.length >= 1024 ? zlib.gzipSync(rawBuf, { level: 6 }) : null;
+    const etag = `"sui-${crypto.createHash("sha1").update(rawBuf).digest("hex").slice(0, 16)}"`;
+    entry = { mtimeMs, rawBuf, gzBuf, etag };
+    agentPublicCache.set(target, entry);
+  }
+  const ext = path.extname(target).toLowerCase();
+  const mime = AGENT_PUBLIC_MIME[ext] || (ext === ".mjs" ? "application/javascript; charset=utf-8" : "application/octet-stream");
+  const headers = {
+    "Content-Type": mime,
+    "Cache-Control": "public, max-age=300",
     "X-Content-Type-Options": "nosniff",
     ETag: entry.etag,
     Vary: "Accept-Encoding",
@@ -4845,9 +5391,30 @@ async function handleRequest(req, res) {
         res.writeHead(302, { Location: appMatch.redirectTo, "Cache-Control": "no-store" });
         return res.end();
       }
-      const upstream = appsProxy.selectUpstream(appMatch.app, NODE_ID, cachedTelemetry.services, getNetworkSummary().lanIp);
+      const net = getNetworkSummary();
+      const upstream = appsProxy.selectUpstream(
+        appMatch.app,
+        NODE_ID,
+        cachedTelemetry.services,
+        net.lanIp,
+        Boolean(net.tailscaleIp)
+      );
       if (!upstream) {
         return appsProxy.sendAppUnavailable(res, appMatch.app, HA_HOSTNAME, PORT);
+      }
+      if (req.method === "GET" && appMatch.app && appMatch.app.name && !appMatch.app.system) {
+        const acceptHdr = String((req.headers && req.headers.accept) || "").toLowerCase();
+        const destHdr = String((req.headers && req.headers["sec-fetch-dest"]) || "").toLowerCase();
+        const tp = String(appMatch.targetPath || "/").split("?")[0];
+        const isAssetPath =
+          tp.startsWith("/api/") ||
+          /\.(js|mjs|css|png|jpe?g|gif|webp|svg|ico|woff2?|map|json|txt)$/i.test(tp);
+        if (acceptHdr.includes("text/html") && (!destHdr || destHdr === "document") && !isAssetPath) {
+          const rec = appDrawerStore.recordLaunch(appMatch.app.name, { source: "proxy" });
+          if (rec && rec.recorded) {
+            replicateAppDrawerToPeers(appDrawerStore.getSnapshot());
+          }
+        }
       }
       return appsProxy.proxyHttpRequest(req, res, upstream, appMatch.targetPath, appMatch.app, HA_HOSTNAME, PORT);
     }
@@ -4885,6 +5452,26 @@ async function handleRequest(req, res) {
       return serveAgentPublicAsset(p.slice("/agent-ui/".length), req, res);
     }
 
+    if (p === "/manifest.json" && (req.method === "GET" || req.method === "HEAD")) {
+      return serveAgentPublicAsset("manifest.json", req, res, {
+        contentType: "application/manifest+json; charset=utf-8",
+      });
+    }
+
+    if (p === "/sw.js" && (req.method === "GET" || req.method === "HEAD")) {
+      return serveAgentPublicAsset("sw.js", req, res, {
+        contentType: "application/javascript; charset=utf-8",
+        extraHeaders: {
+          "Service-Worker-Allowed": "/",
+          "Cache-Control": "no-cache",
+        },
+      });
+    }
+
+    if (p.startsWith("/shared-ui/") && (req.method === "GET" || req.method === "HEAD")) {
+      return serveAgentSharedUiAsset(p.slice("/shared-ui/".length), req, res);
+    }
+
     if (p === "/api/status" && req.method === "GET") {
       if (urlObj.searchParams.get("refresh") === "1") {
         await pollTelemetry();
@@ -4910,6 +5497,18 @@ async function handleRequest(req, res) {
 
     if (p === "/api/sensors" && req.method === "GET") {
       return sendJson(res, 200, { ok: true, ...sensorPublisher.getStatus() });
+    }
+
+    if (p === "/api/watch/status" && req.method === "GET") {
+      const updatedMs = watchTelemetryState.updatedAt ? Date.parse(watchTelemetryState.updatedAt) : 0;
+      const ageSec = updatedMs ? Math.max(0, Math.round((Date.now() - updatedMs) / 1000)) : null;
+      return sendJson(res, 200, {
+        ok: true,
+        hostNodeId: NODE_ID,
+        online: Boolean(watchTelemetryState.bridgeReady && ageSec !== null && ageSec < 180),
+        ageSec,
+        watch: watchTelemetryState,
+      });
     }
 
     if (p === "/api/apps" && req.method === "GET") {
@@ -4942,48 +5541,25 @@ async function handleRequest(req, res) {
       return await handleClusterNodeDetails(res, decodeURIComponent(clusterDetailsMatch[1]), urlObj);
     }
 
-    if (p === "/api/ideas" && req.method === "GET") {
-      return sendJson(res, 200, ideasStore.getSnapshot());
+    if (p === "/api/apps/drawer" && req.method === "GET") {
+      return sendJson(res, 200, appDrawerStore.getSnapshot());
     }
-    if (p === "/api/ideas" && req.method === "POST") {
+    if (p === "/api/apps/drawer/launch" && req.method === "POST") {
       const body = await readJsonBody(req);
-      const idea = ideasStore.createIdea(body);
-      const snap = ideasStore.getSnapshot();
-      replicateIdeasToPeers(snap);
-      return sendJson(res, 201, { ok: true, idea, snapshot: snap });
-    }
-    const ideaCommentsMatch = p.match(/^\/api\/ideas\/([^/]+)\/comments$/);
-    if (ideaCommentsMatch && req.method === "POST") {
-      const body = await readJsonBody(req);
-      const resData = ideasStore.addComment(decodeURIComponent(ideaCommentsMatch[1]), body);
-      const snap = ideasStore.getSnapshot();
-      replicateIdeasToPeers(snap);
-      return sendJson(res, 201, { ok: true, ...resData, snapshot: snap });
-    }
-    const ideaVoteMatch = p.match(/^\/api\/ideas\/([^/]+)\/vote$/);
-    if (ideaVoteMatch && req.method === "POST") {
-      const body = await readJsonBody(req);
-      const idea = ideasStore.voteIdea(decodeURIComponent(ideaVoteMatch[1]), body.delta ?? 1);
-      const snap = ideasStore.getSnapshot();
-      replicateIdeasToPeers(snap);
-      return sendJson(res, 200, { ok: true, idea, snapshot: snap });
-    }
-    const ideaItemMatch = p.match(/^\/api\/ideas\/([^/]+)$/);
-    if (ideaItemMatch && ideaItemMatch[1] !== "sync") {
-      const targetId = decodeURIComponent(ideaItemMatch[1]);
-      if (req.method === "PATCH") {
-        const body = await readJsonBody(req);
-        const idea = ideasStore.updateIdea(targetId, body);
-        const snap = ideasStore.getSnapshot();
-        replicateIdeasToPeers(snap);
-        return sendJson(res, 200, { ok: true, idea, snapshot: snap });
+      const rec = appDrawerStore.recordLaunch(body.appName || body.name, {
+        source: body.source === "proxy" ? "proxy" : "drawer",
+      });
+      const snap = appDrawerStore.getSnapshot();
+      if (rec && rec.recorded) {
+        replicateAppDrawerToPeers(snap);
       }
-      if (req.method === "DELETE") {
-        const del = ideasStore.deleteIdea(targetId);
-        const snap = ideasStore.getSnapshot();
-        replicateIdeasToPeers(snap);
-        return sendJson(res, 200, { ...del, snapshot: snap });
-      }
+      return sendJson(res, 200, { ok: true, recorded: Boolean(rec && rec.recorded), snapshot: snap });
+    }
+    if (p === "/api/apps/drawer/layout" && req.method === "PATCH") {
+      const body = await readJsonBody(req);
+      const snap = appDrawerStore.updateLayout(body);
+      replicateAppDrawerToPeers(snap);
+      return sendJson(res, 200, { ok: true, snapshot: snap });
     }
 
     if (p === "/api/agy/info" && req.method === "GET") {
@@ -5039,11 +5615,15 @@ async function handleRequest(req, res) {
     if (
       req.method === "GET" &&
       (p === "/api/agy/models" ||
+        p === "/api/agy/harnesses" ||
         p === "/api/agy/usage" ||
+        p === "/api/agy/usage/breakdown" ||
+        p === "/api/agy/economy" ||
         p === "/api/agy/workspaces" ||
         p === "/api/agy/sessions" ||
         p === "/api/agy/default-session" ||
         p === "/api/agy/notify" ||
+        p === "/api/agy/push/status" ||
         p === "/api/agy/whisper/status" ||
         /^\/api\/agy\/sessions\/[^/]+$/.test(p) ||
         /^\/api\/agy\/uploads\/[^/]+\/[^/]+$/.test(p) ||
@@ -5054,6 +5634,7 @@ async function handleRequest(req, res) {
         p === "/api/agy/sessions" ||
         p === "/api/agy/default-session" ||
         p === "/api/agy/notify" ||
+        p === "/api/agy/push/status" ||
         p === "/api/agy/queue" ||
         /^\/api\/agy\/sessions\/[^/]+$/.test(p) ||
         /^\/api\/agy\/uploads\/[^/]+\/[^/]+$/.test(p);
@@ -5061,24 +5642,44 @@ async function handleRequest(req, res) {
         return sendJson(res, 401, { error: "Unauthorized: valid CLUSTER_TOKEN or session required" });
       }
       const prefHost = urlObj.searchParams.get("host");
-      if (agyCore.isAvailable() && (!prefHost || prefHost === NODE_ID)) {
+      const hasAnyLocalHarness = agyCore.isAvailable() || agentHarness.detectHarnesses().some((h) => h.installed);
+      if ((agyCore.isAvailable() || (p === "/api/agy/harnesses" && hasAnyLocalHarness)) && (!prefHost || prefHost === NODE_ID)) {
+        if (p === "/api/agy/harnesses") {
+          return sendJson(res, 200, agyCore.listHarnesses());
+        }
         if (p === "/api/agy/models") {
           const force = urlObj.searchParams.get("refresh") === "1";
-          return sendJson(res, 200, await agyCore.listModels(force));
+          const reqHarness = urlObj.searchParams.get("harness") || null;
+          return sendJson(res, 200, await agyCore.listModels(force, reqHarness));
         }
         if (p === "/api/agy/usage") {
           const force = urlObj.searchParams.get("refresh") === "1";
           return sendJson(res, 200, await agyCore.getUsage(force));
         }
+        if (p === "/api/agy/usage/breakdown") {
+          const force = urlObj.searchParams.get("refresh") === "1";
+          return sendJson(res, 200, { ok: true, hostNodeId: NODE_ID, breakdown: agyCore.getUsageBreakdown(force) });
+        }
+        if (p === "/api/agy/economy") {
+          return sendJson(res, 200, { ok: true, hostNodeId: NODE_ID, economy: agyCore.getEconomyStatus() });
+        }
         if (p === "/api/agy/workspaces") {
           return sendJson(res, 200, { ok: true, hostNodeId: NODE_ID, workspaces: agyCore.listWorkspaces() });
         }
         if (p === "/api/agy/sessions") {
+          const q = String(urlObj.searchParams.get("q") || "").trim();
+          const incParam = urlObj.searchParams.get("includeHidden");
+          const includeHidden =
+            incParam === "1" ||
+            incParam === "true" ||
+            (Boolean(q) && incParam !== "0" && incParam !== "false");
           return sendJson(res, 200, {
             ok: true,
             hostNodeId: NODE_ID,
             defaultSessionId: agyCore.getDefaultSessionId(),
-            sessions: agyCore.listSessions(),
+            hiddenCount: agyCore.getHiddenSessionsCount(),
+            ...(q ? { query: q } : {}),
+            sessions: agyCore.listSessions({ includeHidden, query: q }),
           });
         }
         if (p === "/api/agy/default-session") {
@@ -5094,6 +5695,12 @@ async function handleRequest(req, res) {
             ok: true,
             hostNodeId: NODE_ID,
             push: agyCore.getPushConfig(),
+          });
+        }
+        if (p === "/api/agy/push/status") {
+          return sendJson(res, 200, {
+            hostNodeId: NODE_ID,
+            ...agyCore.getWebPushStatus(),
           });
         }
         if (p === "/api/agy/whisper/status") {
@@ -5300,13 +5907,13 @@ async function handleRequest(req, res) {
       (p === "/api/guardian/status" || p === "/api/guardian/history" || p === "/api/guardian/runs")
     ) {
       const prefHost = urlObj.searchParams.get("host");
-      if (agyCore.isAvailable() && (!prefHost || prefHost === NODE_ID)) {
+      if (isLocalGuardianHost() && (!prefHost || prefHost === NODE_ID)) {
         if (p === "/api/guardian/status") return sendJson(res, 200, guardian.getStatus());
         if (p === "/api/guardian/history") return sendJson(res, 200, guardian.getHistory(urlObj.searchParams.get("limit")));
         if (p === "/api/guardian/runs") return sendJson(res, 200, guardian.getRuns(urlObj.searchParams.get("limit")));
       }
       const allowRelay = req.headers["x-agy-hop"] !== "1";
-      const target = await resolveAgyTargetPeer(prefHost, allowRelay);
+      const target = await resolveAgyTargetPeer(prefHost, allowRelay, { guardianOnly: true });
       if (!target) {
         if (p === "/api/guardian/status") {
           return sendJson(res, 200, { ok: true, available: false, hostNodeId: null, message: "No online AGY host available" });
@@ -5359,6 +5966,78 @@ async function handleRequest(req, res) {
     // All routes below require valid auth (header token, query token, or pc_session cookie)
     if (!isAuthorized(req, urlObj)) {
       return sendJson(res, 401, { error: "Unauthorized: valid CLUSTER_TOKEN or session required" });
+    }
+
+    if (p === "/api/google-smarthome/fulfillment" && req.method === "POST") {
+      const startedAt = Date.now();
+      const body = await readJsonBody(req);
+      const st = googleOAuth.getStatus();
+      const firstInput = Array.isArray(body && body.inputs) ? body.inputs[0] || {} : {};
+      const intent = String(firstInput.intent || "").trim() || "unknown";
+      const out = await googleSmartHome.handleFulfillment(body, {
+        homeHubBaseUrl: `http://127.0.0.1:${PORT}/home-hub`,
+        clusterToken: CLUSTER_TOKEN,
+        agentUserId: st.agentUserId || "pocket-cloud-home",
+        willReportState: isGoogleReportStateActive(),
+      });
+      const ts = new Date().toISOString();
+      const durationMs = Date.now() - startedAt;
+      if (intent === "action.devices.SYNC") {
+        googleHomeKeepalive.lastSyncAt = ts;
+        googleHomeKeepalive.lastSyncedFingerprint = googleSmartHome.computeTargetsFingerprint();
+        googleHomeKeepalive.consecutiveHomeGraph404s = 0;
+        if (st.linked === false) {
+          googleOAuth.setLinked(true);
+        }
+        const count = out && out.payload && Array.isArray(out.payload.devices) ? out.payload.devices.length : 0;
+        console.log(`[google-smarthome] ${ts} intent=${intent} devices=${count} durationMs=${durationMs}`);
+      } else if (intent === "action.devices.QUERY") {
+        const count = out && out.payload && out.payload.devices ? Object.keys(out.payload.devices).length : 0;
+        console.log(`[google-smarthome] ${ts} intent=${intent} devices=${count} durationMs=${durationMs}`);
+      } else if (intent === "action.devices.EXECUTE") {
+        googleHomeKeepalive.lastExecuteAt = ts;
+        schedulePostExecuteReportState();
+        const cmds = (out && out.payload && Array.isArray(out.payload.commands) ? out.payload.commands : [])
+          .map((c) => `${(c.ids || []).join(",")}:${c.status}${c.errorCode ? `(${c.errorCode})` : ""}`)
+          .join("; ");
+        console.log(`[google-smarthome] ${ts} intent=${intent} durationMs=${durationMs} results=[${cmds}]`);
+      } else if (intent === "action.devices.DISCONNECT") {
+        googleOAuth.setLinked(false);
+        console.log(`[google-smarthome] ${ts} intent=${intent} durationMs=${durationMs}`);
+      } else {
+        console.log(`[google-smarthome] ${ts} intent=${intent} durationMs=${durationMs}`);
+      }
+      return sendJson(res, 200, out);
+    }
+
+    if (p === "/api/google-smarthome/status" && req.method === "GET") {
+      const st = googleOAuth.getStatus();
+      const hg = googleHomeGraph.getConfigStatus();
+      const deviceCount = googleSmartHome.getSafeLightTargets().length;
+      return sendJson(res, 200, {
+        ok: true,
+        ...st,
+        deviceCount,
+        willReportState: isGoogleReportStateActive(),
+        homeGraph: hg,
+        keepalive: { ...googleHomeKeepalive },
+      });
+    }
+
+    if (p === "/api/google-smarthome/request-sync" && req.method === "POST") {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const result = await triggerGoogleRequestSync({
+        reason: "api",
+        async: body && body.async !== undefined ? Boolean(body.async) : true,
+      });
+      const code = result.ok ? 200 : result.status === 400 ? 400 : 502;
+      return sendJson(res, code, result);
+    }
+
+    if (p === "/api/google-smarthome/report-state" && req.method === "POST") {
+      const result = await triggerGoogleReportState({ reason: "api" });
+      const code = result.ok ? 200 : result.status === 400 ? 400 : 502;
+      return sendJson(res, code, result);
     }
 
     if (p === "/api/tls/status" && req.method === "GET") {
@@ -5598,7 +6277,7 @@ async function handleRequest(req, res) {
       const acceptMatch = p.match(/^\/api\/guardian\/cogs\/([^/]+)\/accept$/);
       const resetMatch = p.match(/^\/api\/guardian\/cogs\/([^/]+)\/reset$/);
 
-      if (agyCore.isAvailable() && (!prefHost || prefHost === NODE_ID)) {
+      if (isLocalGuardianHost() && (!prefHost || prefHost === NODE_ID)) {
         if (p === "/api/guardian/run" && req.method === "POST") {
           const out = await guardian.runSweep({
             trigger: parsedBody.trigger || "manual",
@@ -5619,7 +6298,7 @@ async function handleRequest(req, res) {
       }
 
       const allowRelay = req.headers["x-agy-hop"] !== "1";
-      const target = await resolveAgyTargetPeer(prefHost, allowRelay);
+      const target = await resolveAgyTargetPeer(prefHost, allowRelay, { guardianOnly: true });
       if (!target) {
         return sendJson(res, 503, { error: "No online AGY host available for Guardian" });
       }
@@ -5637,10 +6316,197 @@ async function handleRequest(req, res) {
       );
     }
 
+    if (p.startsWith("/api/cmd/")) {
+      if (!isAuthorized(req, urlObj)) {
+        return sendJson(res, 401, { error: "Unauthorized: valid CLUSTER_TOKEN or session required" });
+      }
+      if (p === "/api/cmd/catalog" && req.method === "GET") {
+        return sendJson(
+          res,
+          200,
+          commandRouter.getCatalog({
+            domain: urlObj.searchParams.get("domain") || "",
+            surface: urlObj.searchParams.get("surface") || "",
+            q: urlObj.searchParams.get("q") || "",
+          })
+        );
+      }
+      if (p === "/api/cmd/history" && req.method === "GET") {
+        const items = commandRouter.getHistory({
+          limit: urlObj.searchParams.get("limit") || 50,
+          domain: urlObj.searchParams.get("domain") || "",
+          surface: urlObj.searchParams.get("surface") || "",
+        });
+        return sendJson(res, 200, { ok: true, nodeId: NODE_ID, count: items.length, history: items });
+      }
+      if (p === "/api/cmd/stream" && req.method === "GET") {
+        commandRouter.attachSseStream(req, res);
+        return;
+      }
+      if (req.method === "POST" && (p === "/api/cmd/resolve" || p === "/api/cmd/dispatch")) {
+        const bodyBuf = await readRawBody(req);
+        let parsedBody = {};
+        if (bodyBuf.length) {
+          try {
+            parsedBody = JSON.parse(bodyBuf.toString("utf8"));
+          } catch {
+            return sendJson(res, 400, { ok: false, error: "Invalid JSON body" });
+          }
+        }
+        if (p === "/api/cmd/resolve") {
+          const out = commandRouter.resolve(parsedBody);
+          return sendJson(res, 200, out);
+        }
+        const out = await commandRouter.dispatch(parsedBody);
+        return sendJson(res, out.statusCode || 200, out.reply);
+      }
+      return sendJson(res, 404, { error: `Not found: ${req.method} ${p}` });
+    }
+
+    if (p.startsWith("/api/ai/")) {
+      if (!isAuthorized(req, urlObj)) {
+        return sendJson(res, 401, { error: "Unauthorized: valid CLUSTER_TOKEN or session required" });
+      }
+      const contentType = String(req.headers["content-type"] || "").toLowerCase();
+      const isBinaryAudio =
+        p === "/api/ai/route" &&
+        (contentType.includes("audio/") || contentType.includes("application/octet-stream"));
+      let bodyBuf = null;
+      let parsedBody = {};
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        bodyBuf = await readRawBody(req);
+        if (bodyBuf.length && !isBinaryAudio) {
+          try {
+            parsedBody = JSON.parse(bodyBuf.toString("utf8"));
+          } catch {
+            return sendJson(res, 400, { error: "Invalid JSON body" });
+          }
+        }
+      }
+
+      const prefHost = urlObj.searchParams.get("host") || parsedBody.host || null;
+      if (agyCore.isAvailable() && (!prefHost || prefHost === NODE_ID)) {
+        if (p === "/api/ai/threads" && req.method === "GET") {
+          const threads = contextStore.listThreads({
+            status: urlObj.searchParams.get("status") || null,
+            limit: urlObj.searchParams.get("limit") || 50,
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            hostNodeId: NODE_ID,
+            activeThreadId: contextStore.getActiveThreadId(),
+            threads,
+          });
+        }
+        if (p === "/api/ai/threads" && req.method === "POST") {
+          const thread = contextStore.createThread(parsedBody);
+          return sendJson(res, 201, { ok: true, hostNodeId: NODE_ID, thread });
+        }
+        if (p === "/api/ai/active-thread" && req.method === "GET") {
+          return sendJson(res, 200, {
+            ok: true,
+            hostNodeId: NODE_ID,
+            activeThreadId: contextStore.getActiveThreadId(),
+            thread: contextStore.getActiveThread(),
+            defaultSessionId: agyCore.getDefaultSessionId(),
+          });
+        }
+        if (p === "/api/ai/active-thread" && req.method === "POST") {
+          const out = contextStore.setActiveThread(parsedBody.threadId || null);
+          if (out.notFound) return sendJson(res, 404, { error: "Thread not found" });
+          contextRouter.publishActiveThreadState(out.thread || null);
+          return sendJson(res, 200, {
+            ok: true,
+            hostNodeId: NODE_ID,
+            activeThreadId: out.activeThreadId,
+            thread: out.thread,
+            defaultSessionId: agyCore.getDefaultSessionId(),
+          });
+        }
+
+        const aiHandoffMatch = p.match(/^\/api\/ai\/threads\/([^/]+)\/handoff$/);
+        if (aiHandoffMatch && req.method === "POST") {
+          const threadId = decodeURIComponent(aiHandoffMatch[1]);
+          const out = await contextRouter.handoffThread(threadId, parsedBody);
+          return sendJson(res, out.statusCode || (out.ok ? 200 : 404), { hostNodeId: NODE_ID, ...out });
+        }
+
+        const aiThreadMatch = p.match(/^\/api\/ai\/threads\/([^/]+)$/);
+        if (aiThreadMatch && req.method === "GET") {
+          const thread = contextStore.getThread(decodeURIComponent(aiThreadMatch[1]));
+          return thread
+            ? sendJson(res, 200, { ok: true, hostNodeId: NODE_ID, thread })
+            : sendJson(res, 404, { error: "Thread not found" });
+        }
+        if (aiThreadMatch && req.method === "PATCH") {
+          const thread = contextStore.patchThread(decodeURIComponent(aiThreadMatch[1]), parsedBody);
+          return thread
+            ? sendJson(res, 200, { ok: true, hostNodeId: NODE_ID, thread })
+            : sendJson(res, 404, { error: "Thread not found" });
+        }
+        if (aiThreadMatch && req.method === "DELETE") {
+          const deleted = contextStore.deleteThread(decodeURIComponent(aiThreadMatch[1]));
+          return deleted
+            ? sendJson(res, 200, { ok: true, deleted: true })
+            : sendJson(res, 404, { error: "Thread not found" });
+        }
+
+        if (p === "/api/ai/route" && req.method === "POST") {
+          if (isBinaryAudio) {
+            const sampleRate =
+              parseInt(urlObj.searchParams.get("rate") || req.headers["x-sample-rate"] || "16000", 10) || 16000;
+            const out = await contextRouter.routeAudio(bodyBuf, {
+              surface: req.headers["x-ai-surface"] || urlObj.searchParams.get("surface") || "esp-voice",
+              deviceId: req.headers["x-device-id"] || urlObj.searchParams.get("device") || "esp-echo-whisper",
+              roomId: req.headers["x-room-id"] || urlObj.searchParams.get("room") || null,
+              threadId: req.headers["x-thread-id"] || urlObj.searchParams.get("threadId") || null,
+              replySink: req.headers["x-reply-sink"] || urlObj.searchParams.get("replySink") || "",
+              sessionPolicy: req.headers["x-session-policy"] || urlObj.searchParams.get("sessionPolicy") || "",
+              sampleRate,
+            });
+            return sendJson(res, out.statusCode || 202, out);
+          }
+          const out = await contextRouter.route(parsedBody);
+          return sendJson(res, out.statusCode || 202, out);
+        }
+
+        const aiStreamMatch = p.match(/^\/api\/ai\/stream\/([^/]+)$/);
+        if (aiStreamMatch && req.method === "GET") {
+          const ok = contextRouter.attachSseStream(req, res, decodeURIComponent(aiStreamMatch[1]));
+          if (!ok) return sendJson(res, 404, { error: "AI run not found" });
+          return;
+        }
+
+        const aiCancelMatch = p.match(/^\/api\/ai\/runs\/([^/]+)\/cancel$/);
+        if (aiCancelMatch && req.method === "POST") {
+          const out = contextRouter.cancelRun(decodeURIComponent(aiCancelMatch[1]));
+          return out.notFound ? sendJson(res, 404, { error: "AI run not found" }) : sendJson(res, 200, out);
+        }
+      }
+
+      const allowRelay = req.headers["x-agy-hop"] !== "1";
+      const target = await resolveAgyTargetPeer(prefHost, allowRelay);
+      if (!target) {
+        return sendJson(res, 503, { error: "No online AGY host available in cluster" });
+      }
+      if (target.isLocal) {
+        return sendJson(res, 404, { error: `Not found: ${req.method} ${p}` });
+      }
+      return await proxyAgyHttp(
+        req,
+        res,
+        target.peer,
+        p + urlObj.search,
+        bodyBuf,
+        target.relayedVia ? { "X-Agy-Hop": "1" } : {},
+        p === "/api/ai/route" ? { timeoutMs: 60000 } : {}
+      );
+    }
+
     if (p.startsWith("/api/agy/")) {
       const contentType = String(req.headers["content-type"] || "").toLowerCase();
       const isBinaryAudio =
-        p === "/api/agy/whisper" &&
+        (p === "/api/agy/whisper" || p === "/api/agy/transcribe") &&
         (contentType.includes("audio/") || contentType.includes("application/octet-stream"));
       let bodyBuf = null;
       let parsedBody = {};
@@ -5660,10 +6526,60 @@ async function handleRequest(req, res) {
       const runCancelMatch = p.match(/^\/api\/agy\/runs\/([^/]+)\/cancel$/);
       const sessAckMatch = p.match(/^\/api\/agy\/sessions\/([^/]+)\/ack$/);
       const sessDefaultMatch = p.match(/^\/api\/agy\/sessions\/([^/]+)\/default$/);
+      const sessRestoreMatch = p.match(/^\/api\/agy\/sessions\/([^/]+)\/restore$/);
       const sessDelMatch = p.match(/^\/api\/agy\/sessions\/([^/]+)$/);
       const queueDelMatch = p.match(/^\/api\/agy\/queue\/([^/]+)$/);
 
+      const hasAnyLocalHarness = agyCore.isAvailable() || agentHarness.detectHarnesses().some((h) => h.installed);
+      if (p === "/api/agy/harness" && req.method === "POST" && hasAnyLocalHarness && (!prefHost || prefHost === NODE_ID)) {
+        const out = agyCore.setActiveHarness(parsedBody.harness);
+        if (!out.ok) {
+          return sendJson(res, 400, { hostNodeId: NODE_ID, ...out });
+        }
+        const modelsRes = await agyCore.listModels(true);
+        return sendJson(res, 200, { hostNodeId: NODE_ID, ...out, models: modelsRes });
+      }
+
       if (agyCore.isAvailable() && (!prefHost || prefHost === NODE_ID)) {
+        if (p === "/api/agy/transcribe" && req.method === "POST") {
+          const sampleRate = parseInt(
+            urlObj.searchParams.get("rate") ||
+              req.headers["x-sample-rate"] ||
+              parsedBody.sampleRate ||
+              "16000",
+            10
+          ) || 16000;
+          let audioBuf = null;
+          if (isBinaryAudio) {
+            audioBuf = bodyBuf;
+          } else if (parsedBody.audioBase64) {
+            audioBuf = Buffer.from(String(parsedBody.audioBase64), "base64");
+          }
+          if (!audioBuf || !audioBuf.length) {
+            return sendJson(res, 400, { ok: false, error: "Empty audio payload", hostNodeId: NODE_ID });
+          }
+          const isWav = audioBuf.length >= 44 && audioBuf.subarray(0, 4).toString("ascii") === "RIFF";
+          const pcmBuf = isWav ? audioBuf.subarray(44) : audioBuf;
+          const stats = computePcm16Stats(pcmBuf, sampleRate);
+          const wavBuf = isWav ? audioBuf : pcm16ToWavBuffer(audioBuf, sampleRate);
+          try {
+            const tr = await transcribeWithWhisper(wavBuf, { rms: stats.rms });
+            return sendJson(res, 200, {
+              ok: true,
+              transcript: tr.text || "",
+              durationMs: tr.durationMs || 0,
+              audioDurationSec: stats.durationSec || 0,
+              rms: stats.rms || 0,
+              hostNodeId: NODE_ID,
+            });
+          } catch (err) {
+            return sendJson(res, 503, {
+              ok: false,
+              error: err && err.message ? err.message : String(err),
+              hostNodeId: NODE_ID,
+            });
+          }
+        }
         if (p === "/api/agy/whisper" && req.method === "POST") {
           const sampleRate = parseInt(
             urlObj.searchParams.get("rate") ||
@@ -5682,126 +6598,124 @@ async function handleRequest(req, res) {
           if (!audioBuf || !audioBuf.length) {
             return sendJson(res, 400, { error: "Empty audio payload" });
           }
-          const wavBuf = pcm16ToWavBuffer(audioBuf, sampleRate, 1, 16);
-          const audioStats = computePcm16Stats(wavBuf);
-          const devName = urlObj.searchParams.get("device") || parsedBody.deviceId || "esp-echo-whisper";
-          console.log(`[whisper] device=${devName} samples=${audioStats.samples} dur=${audioStats.durationSec}s rms=${audioStats.rms} peak=${audioStats.peak}`);
-          try {
-            const dbgDir = path.join(CLUSTER_DIR, "whisper");
-            fs.mkdirSync(dbgDir, { recursive: true });
-            fs.writeFileSync(path.join(dbgDir, "last-whisper.wav"), wavBuf);
-          } catch {}
-          if (audioStats.samples < 3200 || audioStats.rms < 80 || audioStats.peak < 300) {
-            console.warn(
-              `[whisper-silence] device=${devName} samples=${audioStats.samples} rms=${audioStats.rms} peak=${audioStats.peak}`
-            );
-            return sendJson(res, 422, {
-              ok: false,
-              error: "Audio too quiet / silence",
-              audioStats,
-            });
-          }
-          let transcription;
-          try {
-            transcription = await transcribeWithWhisper(wavBuf, { rms: audioStats.rms });
-          } catch (err) {
-            return sendJson(res, 502, { error: err && err.message ? err.message : String(err) });
-          }
-          if (!transcription.text) {
-            console.warn(
-              `[whisper-empty] device=${devName} whisperMs=${transcription.durationMs} rms=${audioStats.rms} peak=${audioStats.peak}`
-            );
-            return sendJson(res, 422, { error: "No speech detected in audio", whisperMs: transcription.durationMs, audioStats });
-          }
+          const devName =
+            req.headers["x-device-id"] || urlObj.searchParams.get("device") || parsedBody.deviceId || "esp-echo-whisper";
+          const roomId = req.headers["x-room-id"] || urlObj.searchParams.get("room") || parsedBody.roomId || null;
+          const reqThreadId =
+            req.headers["x-thread-id"] || urlObj.searchParams.get("threadId") || parsedBody.threadId || null;
+          const replySink =
+            req.headers["x-reply-sink"] || urlObj.searchParams.get("replySink") || parsedBody.replySink || "";
           const fastPathEnabled = parsedBody.fastPath !== false && urlObj.searchParams.get("fastPath") !== "0";
-          const fastCmd = fastPathEnabled ? voiceLights.parseVoiceLightCommand(transcription.text) : null;
-          if (fastCmd) {
-            const execRes = await voiceLights.executeVoiceLightCommand(fastCmd, {
-              baseUrl: `http://127.0.0.1:${PORT}/home-hub`,
-              token: CLUSTER_TOKEN,
-            });
-            if (execRes.ok) {
-              console.log(
-                `[whisper-fast] device=${devName} kind=${fastCmd.kind || "light"} transcript=${JSON.stringify(transcription.text)} -> ${execRes.summary} (${execRes.durationMs}ms)`
-              );
-              return sendJson(res, 200, {
-                ok: true,
-                fastPath: true,
-                hostNodeId: NODE_ID,
-                transcript: transcription.text,
-                whisperMs: transcription.durationMs,
-                fastPathMs: execRes.durationMs,
-                audioStats,
-                intent: execRes.intent,
-                summary: execRes.summary,
-                results: execRes.results,
-              });
-            }
-            console.warn(
-              `[whisper-fast] fast-path failed for ${JSON.stringify(transcription.text)}: ${execRes.error || "unknown error"}; falling back to AGY`
-            );
-          }
-          const started = agyCore.startChatTurn({
-            sessionId: reqSessionId || null,
-            useDefaultSession: !reqSessionId && parsedBody.useDefaultSession !== false,
-            prompt: transcription.text,
+
+          const out = await contextRouter.routeAudio(audioBuf, {
+            surface: req.headers["x-ai-surface"] || "esp-voice",
+            deviceId: devName,
+            roomId,
+            threadId: reqThreadId,
+            replySink,
+            sessionId: reqSessionId,
+            useDefaultSession: parsedBody.useDefaultSession !== false,
             workspace: parsedBody.workspace || null,
             model: parsedBody.model || null,
             mode: parsedBody.mode || "auto",
-            source: devName,
-            via: "whisper",
+            fastPath: fastPathEnabled,
+            sampleRate,
+            onWavDebug: (wavBuf, audioStats) => {
+              console.log(
+                `[whisper] device=${devName} samples=${audioStats.samples} dur=${audioStats.durationSec}s rms=${audioStats.rms} peak=${audioStats.peak}`
+              );
+              try {
+                const dbgDir = path.join(CLUSTER_DIR, "whisper");
+                fs.mkdirSync(dbgDir, { recursive: true });
+                fs.writeFileSync(path.join(dbgDir, "last-whisper.wav"), wavBuf);
+              } catch {}
+            },
           });
-          console.log(
-            `[whisper-agy] device=${devName} transcript=${JSON.stringify(transcription.text)} -> session=${started.sessionId}`
-          );
-          return sendJson(res, 202, {
-            ok: true,
-            hostNodeId: NODE_ID,
-            transcript: transcription.text,
-            whisperMs: transcription.durationMs,
-            audioStats,
-            sessionId: started.sessionId,
-            runId: started.runId,
-            defaultSessionId: agyCore.getDefaultSessionId(),
-          });
+          return sendJson(res, out.statusCode || 202, out);
         }
         if (p === "/api/agy/voice-command" && req.method === "POST") {
           const text = String(parsedBody.text || "");
           const dryRun = Boolean(parsedBody.dryRun);
-          const fastCmd = voiceLights.parseVoiceLightCommand(text);
-          if (!fastCmd) {
+          const surface = String(parsedBody.surface || req.headers["x-ai-surface"] || "pocket-call").trim();
+          const resolved = commandRouter.resolve({
+            intent: text,
+            source: { surface, actor: "user" },
+            options: { dryRun, confirmCritical: Boolean(parsedBody.confirmCritical) },
+          });
+          if (!resolved || !resolved.matched) {
             return sendJson(res, 200, { ok: true, matched: false, transcript: text });
           }
           if (dryRun) {
+            const fastCmd = resolved.voiceFastCmd || (resolved.envelope && resolved.envelope.params && resolved.envelope.params.parsed);
+            if (fastCmd) {
+              const toDryIntent = (c) => ({
+                kind: c.kind || "light",
+                targetId: c.targetId,
+                label: c.label,
+                state: c.state,
+                brightness: c.brightness,
+                color: c.color || null,
+                colorTemp: c.colorTemp ?? null,
+                colorTempKelvin: c.colorTempKelvin ?? null,
+                colorTempLabel: c.colorTempLabel || null,
+                z2mTargets: c.z2mTargets,
+                haEntities: c.haEntities,
+                ...(Array.isArray(c.actions)
+                  ? { sequential: Boolean(c.sequential), actions: c.actions.map(toDryIntent) }
+                  : {}),
+              });
+              return sendJson(res, 200, {
+                ok: true,
+                matched: true,
+                dryRun: true,
+                transcript: text,
+                intent: toDryIntent(fastCmd),
+              });
+            }
             return sendJson(res, 200, {
               ok: true,
               matched: true,
               dryRun: true,
               transcript: text,
-              intent: {
-                kind: fastCmd.kind || "light",
-                targetId: fastCmd.targetId,
-                label: fastCmd.label,
-                state: fastCmd.state,
-                brightness: fastCmd.brightness,
-                z2mTargets: fastCmd.z2mTargets,
-                haEntities: fastCmd.haEntities,
-              },
+              intent: { actionId: resolved.actionDef.id, params: resolved.envelope.params },
             });
           }
-          const execRes = await voiceLights.executeVoiceLightCommand(fastCmd, {
-            baseUrl: `http://127.0.0.1:${PORT}/home-hub`,
-            token: CLUSTER_TOKEN,
+          const disp = await commandRouter.dispatch({
+            actionId: resolved.actionDef.id,
+            params: resolved.envelope.params,
+            source: resolved.envelope.source,
+            options: resolved.envelope.options,
           });
-          return sendJson(res, execRes.ok ? 200 : 502, {
-            ...execRes,
+          const reply = disp.reply || {};
+          const inner = reply.result && typeof reply.result === "object" ? reply.result : {};
+          if (reply.ok) {
+            console.log(
+              `[voice-fast] action=${resolved.actionDef.id} transcript=${JSON.stringify(text)} -> ${reply.summary} (${reply.latencyMs}ms)`
+            );
+          } else {
+            console.warn(
+              `[voice-fast] failed for ${JSON.stringify(text)}: ${reply.error || reply.warning || "unknown error"}`
+            );
+          }
+          return sendJson(res, reply.ok ? 200 : disp.statusCode === 409 || disp.statusCode === 403 ? disp.statusCode : 502, {
+            ...inner,
+            ok: Boolean(reply.ok),
             matched: true,
             fastPath: true,
+            summary: inner.summary || reply.summary,
+            spokenSummary: inner.spokenSummary || reply.summary,
+            durationMs: inner.durationMs ?? reply.latencyMs ?? 0,
             transcript: text,
+            ...(reply.requiresConfirmation ? { requiresConfirmation: true, warning: reply.warning } : {}),
+            ...(reply.policyDenied ? { policyDenied: true } : {}),
+            ...(reply.error && !reply.ok ? { error: reply.error } : {}),
           });
         }
         if (p === "/api/agy/default-session" && req.method === "POST") {
           const out = agyCore.setDefaultSession(parsedBody.sessionId || null);
+          if (!out.notFound) {
+            contextStore.syncFromAgyDefaultSession(out.defaultSessionId);
+          }
           return out.notFound
             ? sendJson(res, 404, { error: "Session not found" })
             : sendJson(res, 200, { hostNodeId: NODE_ID, ...out });
@@ -5810,15 +6724,42 @@ async function handleRequest(req, res) {
           const out = agyCore.updatePushConfig(parsedBody);
           return sendJson(res, 200, { hostNodeId: NODE_ID, ...out });
         }
+        if (p === "/api/agy/economy" && req.method === "POST") {
+          const economy = agyCore.updateEconomyConfig(parsedBody);
+          return sendJson(res, 200, { ok: true, hostNodeId: NODE_ID, economy });
+        }
         if (p === "/api/agy/notify/test" && req.method === "POST") {
           const out = await agyCore.sendTestPush(parsedBody);
           return sendJson(res, out.ok ? 200 : 400, { hostNodeId: NODE_ID, ...out });
+        }
+        if (p === "/api/agy/notify/send" && req.method === "POST") {
+          const out = await agyCore.sendCustomPush(parsedBody);
+          return sendJson(res, out.ok ? 200 : 400, { hostNodeId: NODE_ID, ...out });
+        }
+        if (p === "/api/agy/push/subscribe" && req.method === "POST") {
+          const out = agyCore.subscribeWebPush({
+            subscription: parsedBody.subscription || parsedBody,
+            label: parsedBody.label,
+            userAgent: req.headers["user-agent"] || "",
+          });
+          return sendJson(res, out.ok ? 200 : 400, { hostNodeId: NODE_ID, ...out });
+        }
+        if (p === "/api/agy/push/unsubscribe" && req.method === "POST") {
+          const out = agyCore.unsubscribeWebPush(parsedBody.endpoint);
+          return sendJson(res, out.ok ? 200 : 400, { hostNodeId: NODE_ID, ...out });
+        }
+        if (p === "/api/agy/push/deliver" && req.method === "POST") {
+          const out = await agyCore.deliverWebPush(parsedBody);
+          return sendJson(res, out.ok ? 200 : 502, { hostNodeId: NODE_ID, ...out });
         }
         if (sessDefaultMatch && req.method === "POST") {
           const sid = decodeURIComponent(sessDefaultMatch[1]);
           const enable = parsedBody.enabled !== false;
           const targetId = enable ? sid : agyCore.getDefaultSessionId() === sid ? null : agyCore.getDefaultSessionId();
           const out = agyCore.setDefaultSession(targetId);
+          if (!out.notFound) {
+            contextStore.syncFromAgyDefaultSession(out.defaultSessionId);
+          }
           return out.notFound
             ? sendJson(res, 404, { error: "Session not found" })
             : sendJson(res, 200, { hostNodeId: NODE_ID, ...out });
@@ -5834,9 +6775,26 @@ async function handleRequest(req, res) {
           const out = agyCore.ackSession(decodeURIComponent(sessAckMatch[1]), parsedBody);
           return out.notFound ? sendJson(res, 404, { error: "Session not found" }) : sendJson(res, 200, { hostNodeId: NODE_ID, ...out });
         }
+        if (sessRestoreMatch && req.method === "POST") {
+          const out = agyCore.restoreSession(decodeURIComponent(sessRestoreMatch[1]));
+          return out.notFound ? sendJson(res, 404, { error: "Session not found" }) : sendJson(res, 200, { hostNodeId: NODE_ID, ...out });
+        }
         if (sessDelMatch && req.method === "DELETE") {
-          const deleted = agyCore.deleteSession(decodeURIComponent(sessDelMatch[1]));
-          return deleted ? sendJson(res, 200, { ok: true, deleted: true }) : sendJson(res, 404, { error: "Session not found" });
+          const sid = decodeURIComponent(sessDelMatch[1]);
+          const hard =
+            urlObj.searchParams.get("hard") === "1" ||
+            urlObj.searchParams.get("hard") === "true" ||
+            parsedBody.hard === true;
+          const existing = agyCore.getSession(sid);
+          const deleted = agyCore.deleteSession(sid, { hard });
+          if (!deleted) return sendJson(res, 404, { error: "Session not found" });
+          const hidden = Boolean(!hard && existing && !existing.ephemeral);
+          return sendJson(res, 200, {
+            ok: true,
+            deleted: true,
+            hidden,
+            ...(hidden ? { session: agyCore.getSession(sid) } : {}),
+          });
         }
         if (p === "/api/agy/chat" && req.method === "POST") {
           const started = agyCore.startChatTurn(parsedBody);
@@ -5876,13 +6834,85 @@ async function handleRequest(req, res) {
         p + urlObj.search,
         bodyBuf,
         target.relayedVia ? { "X-Agy-Hop": "1" } : {},
-        p === "/api/agy/whisper" ? { timeoutMs: 60000 } : {}
+        p === "/api/agy/whisper" || p === "/api/agy/transcribe" ? { timeoutMs: 60000 } : {}
       );
     }
 
-    if (p === "/api/ideas/sync" && req.method === "POST") {
+    if (p === "/api/watch/telemetry" && req.method === "POST") {
       const body = await readJsonBody(req);
-      return sendJson(res, 200, ideasStore.mergeFromPeer(body));
+      watchTelemetryState = {
+        ...watchTelemetryState,
+        watchName: typeof body.watchName === "string" && body.watchName.trim() ? body.watchName.trim().slice(0, 64) : watchTelemetryState.watchName,
+        battery: typeof body.battery === "number" ? body.battery : watchTelemetryState.battery,
+        charging: typeof body.charging === "boolean" ? body.charging : watchTelemetryState.charging,
+        battMv: typeof body.battMv === "number" ? body.battMv : watchTelemetryState.battMv,
+        steps: typeof body.steps === "number" ? body.steps : watchTelemetryState.steps,
+        wifi: typeof body.wifi === "boolean" ? body.wifi : watchTelemetryState.wifi,
+        firmware: typeof body.firmware === "string" && body.firmware.trim() ? body.firmware.trim().slice(0, 32) : watchTelemetryState.firmware,
+        bridgeReady: typeof body.bridgeReady === "boolean" ? body.bridgeReady : true,
+        zigbeeEventsRelayed: typeof body.zigbeeEventsRelayed === "number" ? body.zigbeeEventsRelayed : watchTelemetryState.zigbeeEventsRelayed,
+        via: typeof body.via === "string" && body.via.trim() ? body.via.trim().slice(0, 32) : "ios-ble",
+        updatedAt: new Date().toISOString(),
+      };
+      persistWatchTelemetry();
+      return sendJson(res, 200, { ok: true, watch: watchTelemetryState });
+    }
+
+    if (p === "/api/watch/action" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const action = String(body.action || "").trim();
+      if (!action) {
+        return sendJson(res, 400, { ok: false, error: "Missing action" });
+      }
+      if (action === "ping-polly") {
+        const ov = await getClusterOverview({ markServed: false }).catch(() => null);
+        const nodes = (ov && Array.isArray(ov.nodes)) ? ov.nodes : [];
+        const online = nodes.filter((n) => n && n.online).length;
+        return sendJson(res, 200, {
+          ok: true,
+          action,
+          message: nodes.length ? `${online}/${nodes.length} nodes online` : "Polly online",
+        });
+      }
+      try {
+        const resolved = commandRouter.resolve({
+          intent: action,
+          source: { surface: "watch", actor: "user" },
+          options: { dryRun: false },
+        });
+        if (resolved && resolved.matched) {
+          return sendJson(res, 200, {
+            ok: true,
+            action,
+            message: resolved.label || "Command dispatched",
+          });
+        }
+      } catch {}
+      return sendJson(res, 200, { ok: true, action, message: `Action received: ${action}` });
+    }
+
+    if (p === "/api/watch/zigbee/event" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const receivedAt = new Date().toISOString();
+      const seq = typeof body.seq === "number" ? body.seq : 0;
+      watchTelemetryState = {
+        ...watchTelemetryState,
+        zigbeeEventsRelayed: (Number(watchTelemetryState.zigbeeEventsRelayed) || 0) + 1,
+        lastZigbeeEvent: {
+          seq,
+          ieee: String(body.ieee || "").slice(0, 32),
+          cluster: String(body.cluster || "").slice(0, 32),
+          receivedAt,
+        },
+        updatedAt: receivedAt,
+      };
+      persistWatchTelemetry();
+      return sendJson(res, 200, { ok: true, seq, receivedAt });
+    }
+
+    if (p === "/api/apps/drawer/sync" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      return sendJson(res, 200, appDrawerStore.mergeFromPeer(body));
     }
 
     if (p === "/api/energy/refresh" && req.method === "POST") {
@@ -6117,7 +7147,14 @@ function handleUpgrade(req, socket, head) {
       socket.destroy();
       return;
     }
-    const upstream = appsProxy.selectUpstream(appMatch.app, NODE_ID, cachedTelemetry.services, getNetworkSummary().lanIp);
+    const net = getNetworkSummary();
+    const upstream = appsProxy.selectUpstream(
+      appMatch.app,
+      NODE_ID,
+      cachedTelemetry.services,
+      net.lanIp,
+      Boolean(net.tailscaleIp)
+    );
     if (!upstream) {
       socket.destroy();
       return;
@@ -6173,7 +7210,60 @@ server.listen(PORT, "0.0.0.0", () => {
   if (MQTT_SENSORS_ENABLED) {
     sensorPublisher.start();
   }
+  if (aiBus && typeof aiBus.start === "function") {
+    aiBus.start();
+  }
   if (agyCore.isAvailable()) {
     agyCore.scheduleAutoResume(2500);
   }
+  startGoogleHomeKeepalive();
 });
+
+let shuttingDown = false;
+function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[cluster-agent] Received ${signal}, shutting down cleanly...`);
+  try {
+    stopGoogleHomeKeepalive();
+  } catch {}
+  try {
+    if (agyCore && typeof agyCore.shutdown === "function") {
+      agyCore.shutdown();
+    }
+  } catch {}
+  try {
+    if (sensorPublisher && typeof sensorPublisher.stop === "function") {
+      sensorPublisher.stop();
+    }
+  } catch {}
+  try {
+    if (aiBus && typeof aiBus.stop === "function") {
+      aiBus.stop();
+    }
+  } catch {}
+  let closedCount = 0;
+  const targets = [server, httpsServer].filter(Boolean);
+  const finishExit = () => {
+    closedCount += 1;
+    if (closedCount >= targets.length) {
+      process.exit(0);
+    }
+  };
+  if (!targets.length) {
+    process.exit(0);
+    return;
+  }
+  for (const s of targets) {
+    try {
+      s.close(finishExit);
+    } catch {
+      finishExit();
+    }
+  }
+  const forceTimer = setTimeout(() => process.exit(0), 1500);
+  if (forceTimer.unref) forceTimer.unref();
+}
+
+process.once("SIGTERM", () => gracefulShutdown("SIGTERM"));
+process.once("SIGINT", () => gracefulShutdown("SIGINT"));

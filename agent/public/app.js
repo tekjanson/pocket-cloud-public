@@ -1,11 +1,12 @@
 let overview = null;
 let selectedDetails = null;
-let ideasState = { ideas: [], count: 0, activeCount: 0, counts: null, updatedAt: null };
 let autoRefresh = true;
 let lastUpdated = null;
 let envModalTarget = null;
 let lastAppsOut = "Ready.";
 let appsUi = { filter: "all", query: "" };
+let appDrawerState = null;
+let lastAppDrawerMs = 0;
 let lastBcastOut = "Ready.";
 let lastMeshOut = "Ready.";
 let lastCleanupMsg = "";
@@ -16,7 +17,6 @@ const SINGLETON_APP_NAMES = new Set(["node-red", "zigbee2mqtt", "mosquitto"]);
 const uiState = {
   open: {},
   resTab: "nodes",
-  ideasSearchOpen: false,
   routeScroll: {},
   hScroll: {},
   currentRouteKey: "fleet",
@@ -28,7 +28,6 @@ const uiState = {
 let refreshInFlight = false;
 let lastRefreshMs = 0;
 let lastOverviewMs = 0;
-let lastIdeasMs = 0;
 let lastGuardianMs = 0;
 let lastAgyInfoMs = 0;
 let lastAgyMetaMs = 0;
@@ -62,25 +61,6 @@ function toggleOpen(key, rerender = true) {
 window.addEventListener("pointerdown", () => { uiState.lastPointerDownMs = Date.now(); }, { passive: true });
 window.addEventListener("touchstart", () => { uiState.lastPointerDownMs = Date.now(); }, { passive: true });
 
-// Ideas UI state preserved across refreshes
-const ideasUi = {
-  statusFilter: "active",
-  stageFilter: "all",
-  categoryFilter: "all",
-  search: "",
-  composerOpen: false,
-  composerMoreOpen: false,
-  draftTitle: "",
-  draftSummary: "",
-  draftCategory: "app",
-  draftPriority: "medium",
-  draftResources: "",
-  draftTags: "",
-  expandedIds: {},
-  commentDrafts: {},
-  msg: "",
-};
-
 const agyUi = {
   subTab: "chat",
   info: null,
@@ -92,6 +72,10 @@ const agyUi = {
   usage: null,
   usageLoading: false,
   usageError: "",
+  usageWindow: "24h",
+  usageFilter: "all",
+  usageOpen: {},
+  usageSelBucket: null,
   lastUsageFetchMs: 0,
   activeSession: null,
   defaultSessionId: null,
@@ -99,6 +83,7 @@ const agyUi = {
   selectedModel: localStorage.getItem("agyModel") || "",
   selectedMode: localStorage.getItem("agyMode") || "auto",
   promptDraft: "",
+  browserMode: false,
   pendingImages: [],
   processingImages: 0,
   queueTitleDraft: "",
@@ -108,12 +93,29 @@ const agyUi = {
   activeRunSessionId: null,
   abortCtrl: null,
   voiceActive: false,
+  voiceState: "idle",
+  voiceEngine: "",
+  voiceStartedAt: 0,
+  voiceElapsedSec: 0,
+  voiceLevel: 0,
+  voiceError: "",
   settingsOpen: false,
+  mobToolsOpen: false,
   pushBusy: false,
   pushStatusMsg: "",
+  webPushSupported: false,
+  webPushSubscribed: false,
+  webPushBusy: false,
+  webPushStatusMsg: "",
   msg: "",
   loaded: false,
   dashFilter: "all",
+  sessionSearchQuery: "",
+  sessionSearchResults: null,
+  sessionSearchLoading: false,
+  sessionSearchTimer: null,
+  sessionSearchReqSeq: 0,
+  showBackground: false,
   dashCollapsed: localStorage.getItem("agyDashCollapsed") === "1",
   notifyEnabled: localStorage.getItem("agyNotifyEnabled") === "1",
   seenMap: (() => { try { return JSON.parse(localStorage.getItem("agySeenMap") || "{}"); } catch { return {}; } })(),
@@ -988,17 +990,62 @@ function goHash(h) { location.hash = h; }
 function parseRoute() {
   const h = location.hash || "#fleet";
   if (h.startsWith("#node/")) return { view: "node", nodeId: decodeURIComponent(h.slice(6)) };
-  if (h === "#agy") return { view: "agy" };
+  if (h === "#agy" || h.startsWith("#agy?")) {
+    let sessionId = "";
+    const qIdx = h.indexOf("?");
+    if (qIdx >= 0) {
+      try {
+        sessionId = String(new URLSearchParams(h.slice(qIdx + 1)).get("session") || "").trim();
+      } catch {}
+    }
+    return { view: "agy", sessionId };
+  }
   if (h === "#guardian") return { view: "guardian" };
   if (h === "#resources") return { view: "resources" };
   if (h === "#energy") return { view: "energy" };
-  if (h === "#ideas") return { view: "ideas" };
   if (h === "#apps") return { view: "apps" };
   if (h === "#mesh") return { view: "mesh" };
   if (h === "#broadcast") return { view: "broadcast" };
   if (h === "#readme" || h === "#docs") return { view: "readme" };
   return { view: "fleet" };
 }
+
+function openAgyDeepLinkSession(sessionId) {
+  const sid = String(sessionId || "").trim();
+  if (!sid) return;
+  agyUi.subTab = "chat";
+  agyUi.pendingDeepLinkSessionId = sid;
+  if (Array.isArray(agyUi.sessions) && agyUi.sessions.some((s) => s && s.id === sid)) {
+    agyUi.pendingDeepLinkSessionId = "";
+    selectAgySession(sid);
+    return;
+  }
+  if (typeof loadAgyView === "function") {
+    loadAgyView().then(() => {
+      if (agyUi.pendingDeepLinkSessionId && Array.isArray(agyUi.sessions)) {
+        const target = agyUi.pendingDeepLinkSessionId;
+        if (agyUi.sessions.some((s) => s && s.id === target)) {
+          agyUi.pendingDeepLinkSessionId = "";
+          selectAgySession(target);
+        }
+      }
+    }).catch(() => {});
+  }
+}
+
+window.addEventListener("pc-native-deep-link", (ev) => {
+  const detail = (ev && ev.detail) || {};
+  if (detail.tab === "agy") {
+    if (parseRoute().view !== "agy") {
+      goHash(detail.sessionId ? "#agy?session=" + encodeURIComponent(detail.sessionId) : "#agy");
+    } else if (detail.sessionId) {
+      openAgyDeepLinkSession(detail.sessionId);
+    } else {
+      agyUi.subTab = "chat";
+      updateAgyInPlace();
+    }
+  }
+});
 
 function fmtUptime(sec) {
   if (sec == null) return "—";
@@ -1021,6 +1068,12 @@ function fmtStorage(mb) {
   return Math.round(val) + " MB";
 }
 
+const SINGLETON_DOCKER_COUNTERPARTS = {
+  mosquitto: ["mqtt", "mosquitto"],
+  "node-red": ["docker-node-red", "node-red"],
+  zigbee2mqtt: ["docker-zigbee2mqtt", "zigbee2mqtt"],
+};
+
 function isSingletonApp(app) {
   if (!app) return false;
   if (SINGLETON_APP_NAMES.has(app.name)) return true;
@@ -1033,37 +1086,40 @@ function isSingletonApp(app) {
   return false;
 }
 
+function hasActiveDockerCounterpart(app, allApps) {
+  if (!app || app.runtime === "docker") return false;
+  const names = SINGLETON_DOCKER_COUNTERPARTS[app.name];
+  if (!names || !Array.isArray(allApps)) return false;
+  return allApps.some(
+    (other) =>
+      other &&
+      other.runtime === "docker" &&
+      other.healthyInstances > 0 &&
+      (names.includes(other.name) || names.includes(other.containerName))
+  );
+}
+
+function isEndpointNode(n) {
+  return Boolean(
+    n &&
+      (n.isEndpoint ||
+        n.nodeClass === "endpoint" ||
+        (Array.isArray(n.roles) && n.roles.includes("endpoint")))
+  );
+}
+
+function isAppEffectivelyDown(app, allApps) {
+  if (!app || app.system || app.healthyInstances > 0) return false;
+  if (app.runtime !== "docker" && isSingletonApp(app) && hasActiveDockerCounterpart(app, allApps)) {
+    return false;
+  }
+  return true;
+}
+
 function barClass(pct) {
   if (pct >= 85) return "bar-red";
   if (pct >= 65) return "bar-amber";
   return "bar-green";
-}
-
-function isIdeaActive(it) {
-  return Boolean(it && it.status !== "shipped" && it.status !== "archived");
-}
-
-function getActiveIdeasCount() {
-  const list = (ideasState && Array.isArray(ideasState.ideas)) ? ideasState.ideas : [];
-  if (list.length > 0 || !ideasState || typeof ideasState.activeCount !== "number") {
-    return list.filter(isIdeaActive).length;
-  }
-  return ideasState.activeCount;
-}
-
-function syncIdeasBadges() {
-  const active = getActiveIdeasCount();
-  for (const id of ["ideasCountBadge", "mobIdeasBadge"]) {
-    const el = document.getElementById(id);
-    if (!el) continue;
-    if (active > 0) {
-      el.textContent = String(active);
-      el.style.display = "inline-flex";
-    } else {
-      el.textContent = "0";
-      el.style.display = "none";
-    }
-  }
 }
 
 function syncMoreAlertDot() {
@@ -1074,7 +1130,7 @@ function syncMoreAlertDot() {
   const offlineNodes = (overview && overview.summary && overview.summary.offlineNodes) || 0;
   const downApp = Boolean(
     overview && Array.isArray(overview.apps) &&
-    overview.apps.some((a) => !a.system && a.runtime !== "docker" && a.healthyInstances === 0)
+    overview.apps.some((a) => !a.system && a.runtime !== "docker" && isAppEffectivelyDown(a, overview.apps))
   );
   const dot = document.getElementById("mobMoreDot");
   if (dot) dot.style.display = (gAlert || offlineNodes > 0 || downApp) ? "block" : "none";
@@ -1169,6 +1225,21 @@ function enrichAgySession(s) {
     }
   }
 
+  if (isUserHiddenAgySession(s) && runStatus !== "running") {
+    needsAttention = false;
+    unread = false;
+    flagged = false;
+    attentionKind = "idle";
+    attentionLabel = "Hidden";
+  } else if (runStatus !== "running" && isBackgroundAgySession(s) && !flagged && localFlag !== true) {
+    needsAttention = false;
+    unread = false;
+    if (attentionKind !== "idle") {
+      attentionKind = "idle";
+      attentionLabel = runStatus === "error" ? "Error (seen)" : "Caught up";
+    }
+  }
+
   return {
     ...s,
     runStatus,
@@ -1182,8 +1253,78 @@ function enrichAgySession(s) {
   };
 }
 
-function getSortedAgySessions() {
-  const enriched = (agyUi.sessions || []).map(enrichAgySession).filter(Boolean);
+function isUserHiddenAgySession(s) {
+  return Boolean(s && s.userHidden);
+}
+
+function isBackgroundAgySession(s) {
+  if (!s || typeof s !== "object") return false;
+  if (s.isBackground === true || s.hidden === true) return true;
+  const src = String(s.source || "").trim().toLowerCase();
+  if (
+    src === "pocket-call" ||
+    src === "pocket-call-worker" ||
+    src === "riddles-diary" ||
+    src === "riddles-diary-workload" ||
+    src === "even-caster" ||
+    src === "even-ai" ||
+    src === "even-ai:bg" ||
+    src === "even-g2-comms" ||
+    src === "glasses-mic" ||
+    src === "esp-voice" ||
+    src === "paper-caster" ||
+    src === "cad-studio" ||
+    src === "eval" ||
+    src === "ai-eval" ||
+    src === "guardian" ||
+    src === "auto-resume" ||
+    src === "video-token-burner" ||
+    src.endsWith("-worker") ||
+    src.endsWith("-workload") ||
+    src.endsWith("-burner")
+  ) {
+    return true;
+  }
+  const title = String(s.title || "").trim();
+  return /^(\[Cross-Surface Continuity Capsule\]|\[Surface handoff:|You are an asynchronous Pocket Call|You are executing an approved background workload|You are the Pocket Cloud Video Studio Quality Perfection Director|Burner #\d+|You are Polly\b|You are Pocket Cloud (?:AGY|AI))/i.test(
+    title
+  );
+}
+
+function isBackgroundAgyJob(j) {
+  if (!j || typeof j !== "object") return false;
+  if (j.isBackground === true || j.hidden === true) return true;
+  return isBackgroundAgySession({ source: j.source, title: j.title });
+}
+
+function getVisibleAgyQueueJobs({ includeBackground = false } = {}) {
+  const showBg = Boolean(includeBackground || agyUi.showBackground);
+  const all = Array.isArray(agyUi.queue) ? agyUi.queue : [];
+  return showBg ? all : all.filter((j) => !isBackgroundAgyJob(j));
+}
+
+function toggleAgyBackgroundSessions() {
+  agyUi.showBackground = !agyUi.showBackground;
+  if (document.getElementById("agyShell")) updateAgyInPlace();
+  else render();
+}
+
+function getSortedAgySessions({ includeBackground = false, includeHidden = false, onlyHidden = false } = {}) {
+  const showBg = Boolean(includeBackground || agyUi.showBackground);
+  let rawList;
+  if (onlyHidden) {
+    rawList = (agyUi.sessions || []).filter(isUserHiddenAgySession);
+    return rawList.map(enrichAgySession).filter(Boolean).sort((a, b) =>
+      String(b.hiddenAt || b.updatedAt || "").localeCompare(String(a.hiddenAt || a.updatedAt || ""))
+    );
+  }
+  rawList = (agyUi.sessions || []).filter((s) => {
+    if (!s) return false;
+    if (!includeHidden && isUserHiddenAgySession(s)) return false;
+    if (!showBg && isBackgroundAgySession(s)) return false;
+    return true;
+  });
+  const enriched = rawList.map(enrichAgySession).filter(Boolean);
   const rankOf = (s) => {
     if (s.needsAttention) {
       if (s.attentionKind === "error" || s.attentionKind === "permission") return 0;
@@ -1313,7 +1454,7 @@ function processAgyNotifications(sessionsList, infoAttentionSessions) {
     return;
   }
   for (const s of sourceList) {
-    if (!s || !s.id) continue;
+    if (!s || !s.id || isUserHiddenAgySession(s)) continue;
     const prev = agyUi.knownSessionMeta[s.id];
     const nextMeta = {
       needsAttention: Boolean(s.needsAttention),
@@ -1329,7 +1470,7 @@ function processAgyNotifications(sessionsList, infoAttentionSessions) {
         prev.runStatus === "running" ||
         (s.lastCompletedAt && s.lastCompletedAt !== prev.lastCompletedAt));
     agyUi.knownSessionMeta[s.id] = nextMeta;
-    if (newlyAttention) {
+    if (newlyAttention && !(isBackgroundAgySession(s) && !s.flagged)) {
       fireAgyAttentionAlert(s);
     }
   }
@@ -1456,34 +1597,45 @@ function openAgyDashboardFromHeader() {
 }
 
 function syncAgyBadges() {
-  const sorted = getSortedAgySessions();
-  const hasSessions = sorted.length > 0;
-  const attentionList = hasSessions ? sorted.filter((s) => s.needsAttention) : ((agyUi.info && agyUi.info.attentionSessions) || []);
+  const interactive = (agyUi.sessions || [])
+    .filter((s) => !isUserHiddenAgySession(s) && !isBackgroundAgySession(s))
+    .map(enrichAgySession)
+    .filter(Boolean);
+  const hasSessions = interactive.length > 0;
+  const attentionList = hasSessions ? interactive.filter((s) => s.needsAttention) : ((agyUi.info && agyUi.info.attentionSessions) || []);
   const attentionCount = hasSessions
     ? attentionList.length
     : ((agyUi.info && Number(agyUi.info.attentionCount)) || 0);
   const hasError = attentionList.some((s) => s.attentionKind === "error" || s.attentionKind === "permission");
   const activeRuns = hasSessions
-    ? sorted.filter((s) => s.runStatus === "running").length
+    ? interactive.filter((s) => s.runStatus === "running").length
     : ((agyUi.info && Number(agyUi.info.activeRunsCount)) || 0);
-  const pendingQ = (agyUi.queue || []).filter((j) => j.status === "queued" || j.status === "running").length ||
+  const pendingQ = (agyUi.queue || []).filter((j) => (j.status === "queued" || j.status === "running") && !isBackgroundAgyJob(j)).length ||
     ((agyUi.info && agyUi.info.queuePendingCount) || 0);
   const workingCount = activeRuns + pendingQ;
 
   const hdrBtn = document.getElementById("agyHeaderAlertBtn");
   if (hdrBtn) {
+    const prevAlertTxt = hdrBtn.dataset.prevAlert || "";
     if (attentionCount > 0) {
       hdrBtn.className = "pill agy-dash-pill " + (hasError ? "pill-red" : "pill-amber");
       hdrBtn.innerHTML = '<span class="agy-dot-sm ' + (hasError ? "agy-dot-red" : "agy-dot-amber") + '"></span>' +
         esc(attentionCount + (attentionCount === 1 ? " AGY needs you" : " AGY need you"));
       hdrBtn.style.display = "inline-flex";
+      const nextTxt = String(attentionCount);
+      if (prevAlertTxt !== nextTxt && window.PocketUI && window.PocketUI.motion) {
+        hdrBtn.dataset.prevAlert = nextTxt;
+        window.PocketUI.motion.pulse(hdrBtn, "is-bouncing");
+      }
     } else if (activeRuns > 0) {
       hdrBtn.className = "pill agy-dash-pill pill-blue";
       hdrBtn.innerHTML = '<span class="agy-dot-sm agy-dot-blue"></span>' +
         esc(activeRuns + " AGY working");
       hdrBtn.style.display = "inline-flex";
+      hdrBtn.dataset.prevAlert = "0";
     } else {
       hdrBtn.style.display = "none";
+      hdrBtn.dataset.prevAlert = "0";
     }
   }
 
@@ -1634,13 +1786,16 @@ function autoResizeAgyInput(el) {
   const log = document.getElementById("agyChatLog");
   const prevLogScroll = log ? log.scrollTop : 0;
   const prevHeight = el.style.height;
+  const isMobile = window.innerWidth <= 768;
+  const kbOpen = isMobile && document.body && document.body.classList.contains("agy-kb-open");
+  const minH = isMobile ? (kbOpen ? 32 : 34) : 40;
+  const maxH = isMobile ? (kbOpen ? 88 : 120) : 200;
   let nextH;
   if (!el.value) {
-    nextH = "40px";
+    nextH = minH + "px";
   } else {
     el.style.height = "auto";
-    const maxH = window.innerWidth <= 760 ? 140 : 200;
-    nextH = Math.min(maxH, Math.max(40, el.scrollHeight)) + "px";
+    nextH = Math.min(maxH, Math.max(minH, el.scrollHeight)) + "px";
   }
   if (nextH !== prevHeight || el.style.height !== nextH) {
     el.style.height = nextH;
@@ -2125,7 +2280,7 @@ async function refreshAgyDashboardOnly() {
   try {
     const [infoRes, sessRes, qRes] = await Promise.allSettled([
       fetch("/api/agy/info", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
-      fetch("/api/agy/sessions", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
+      fetch("/api/agy/sessions?includeHidden=1", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
       fetch("/api/agy/queue", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
     ]);
     if (infoRes.status === "fulfilled" && infoRes.value) {
@@ -2171,6 +2326,20 @@ async function fetchAgyUsage(force = false) {
   }
 }
 
+async function setAgyEconomyMode(mode) {
+  try {
+    const data = await apiAuthFetch("/api/agy/economy", "POST", { mode });
+    if (data && data.economy) {
+      agyUi.info = { ...(agyUi.info || {}), economy: data.economy };
+      if (agyUi.usage) agyUi.usage = { ...agyUi.usage, economy: data.economy };
+      if (document.getElementById("agyShell")) updateAgyInPlace();
+      showToast("Economy mode: " + mode.toUpperCase(), { tone: "ok" });
+    }
+  } catch (e) {
+    showToast("Economy update failed: " + e.message, { tone: "error" });
+  }
+}
+
 function ensureAgyUsageLoaded(maxAgeMs = 60000) {
   if (agyUi.usageLoading) return;
   if (agyUi.info && agyUi.info.available === false) return;
@@ -2186,7 +2355,7 @@ async function loadAgyView(forceMeta = false) {
       fetch("/api/agy/info", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
       needMeta ? fetch("/api/agy/workspaces", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)) : Promise.resolve(null),
       needMeta ? fetch("/api/agy/models", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)) : Promise.resolve(null),
-      fetch("/api/agy/sessions", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
+      fetch("/api/agy/sessions?includeHidden=1", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
       fetch("/api/agy/queue", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)),
     ]);
     if (infoRes.status === "fulfilled" && infoRes.value) {
@@ -2225,6 +2394,11 @@ async function loadAgyView(forceMeta = false) {
     processAgyNotifications(agyUi.sessions, agyUi.info && agyUi.info.attentionSessions);
     syncAgyBadges();
     ensureAgyUsageLoaded();
+    const pendingSid = agyUi.pendingDeepLinkSessionId || parseRoute().sessionId || "";
+    if (pendingSid && Array.isArray(agyUi.sessions) && agyUi.sessions.some((s) => s && s.id === pendingSid)) {
+      agyUi.pendingDeepLinkSessionId = "";
+      selectAgySession(pendingSid);
+    }
   } catch (err) {
     agyUi.msg = err.message;
   }
@@ -2233,7 +2407,7 @@ async function loadAgyView(forceMeta = false) {
 function isUserEditingForm() {
   if (agyUi.settingsOpen) return true;
   if (readmeUi.editing) return true;
-  const modalIds = ["authModal", "envModal", "agyImageModal", "actionSheet", "logsSheet", "ideaComposerSheet", "readmeTocSheet"];
+  const modalIds = ["authModal", "envModal", "agyImageModal", "actionSheet", "logsSheet", "readmeTocSheet", "drawerCustomizeSheet"];
   for (const mid of modalIds) {
     const m = document.getElementById(mid);
     if (m && m.style.display === "flex") return true;
@@ -2492,13 +2666,16 @@ async function fetchOverview() {
   updateHeaderAndSummary();
 }
 
-async function fetchIdeas() {
+async function fetchAppDrawer() {
   try {
-    const res = await fetch("/api/ideas", { cache: "no-store" });
+    const res = await fetch("/api/apps/drawer", { cache: "no-store" });
     if (res.ok) {
-      ideasState = await res.json();
-      lastIdeasMs = Date.now();
-      syncIdeasBadges();
+      appDrawerState = await res.json();
+      lastAppDrawerMs = Date.now();
+      const customSheet = document.getElementById("drawerCustomizeSheet");
+      if (customSheet && customSheet.style.display === "flex") {
+        renderDrawerCustomizeSheet();
+      }
     }
   } catch {}
 }
@@ -2535,15 +2712,21 @@ function updateHeaderAndSummary() {
   }
 
   const leader = ha.leaderNodeId || overview.servedBy || "—";
+  const onlineCloud = s.onlineWorkerNodes ?? s.onlineNodes ?? 0;
+  const totalCloud = s.workerNodes ?? s.totalNodes ?? 0;
+  const offlineCloud = s.offlineNodes || 0;
+  const epCount = s.endpointNodes || 0;
+  const epActive = s.activeEndpoints || 0;
+  const epAsleep = s.asleepNodes || 0;
   const mobSubLabel = document.getElementById("mobSubLabel");
   if (mobSubLabel) {
     mobSubLabel.textContent =
-      (s.onlineNodes || 0) + "/" + (s.totalNodes || 0) + " up" +
+      onlineCloud + "/" + totalCloud + " up" +
       (cur && typeof cur.power === "number" ? " · " + cur.power + "W" : "") +
       " · " + leader;
   }
   const mobDot = document.getElementById("mobHaDot");
-  if (mobDot) mobDot.className = "dot" + ((s.offlineNodes || 0) > 0 ? " dot-red" : "");
+  if (mobDot) mobDot.className = "dot" + (offlineCloud > 0 ? " dot-red" : "");
 
   const moreRes = document.getElementById("moreResourcesMeta");
   if (moreRes) moreRes.textContent = fmtGB(s.availRamMB) + " free";
@@ -2551,8 +2734,8 @@ function updateHeaderAndSummary() {
   if (moreEnergy) moreEnergy.textContent = cur && typeof cur.power === "number" ? cur.power + " W" : "—";
   const meshBadge = document.getElementById("moreMeshBadge");
   if (meshBadge) {
-    if ((s.offlineNodes || 0) > 0) {
-      meshBadge.textContent = s.offlineNodes + " offline";
+    if (offlineCloud > 0) {
+      meshBadge.textContent = offlineCloud + " offline";
       meshBadge.style.display = "inline-flex";
     } else {
       meshBadge.style.display = "none";
@@ -2569,30 +2752,52 @@ function updateHeaderAndSummary() {
   const haDot = document.getElementById("haDot");
   if (haDot) haDot.className = "dot";
 
+  function setKpiTextWithFlash(node, nextText) {
+    if (!node) return;
+    const prev = node.dataset.prevKpi;
+    if (node.textContent !== nextText) {
+      node.textContent = nextText;
+      if (prev !== undefined && prev !== nextText && window.PocketUI && window.PocketUI.motion) {
+        const card = node.closest(".kpi-card");
+        if (card) window.PocketUI.motion.pulse(card, "kpi-flash");
+      }
+    }
+    node.dataset.prevKpi = nextText;
+  }
+
   const sumNodes = document.getElementById("sumNodes");
-  if (sumNodes) sumNodes.textContent = (s.onlineNodes || 0) + " / " + (s.totalNodes || 0);
+  setKpiTextWithFlash(sumNodes, onlineCloud + " / " + totalCloud);
   const sumServed = document.getElementById("sumServed");
-  if (sumServed) sumServed.textContent = s.offlineNodes ? s.offlineNodes + " offline" : "All online";
+  if (sumServed) {
+    const parts = [];
+    parts.push(offlineCloud > 0 ? offlineCloud + " offline" : (epCount > 0 ? "All cloud up" : "All online"));
+    if (epCount > 0) {
+      if (epActive > 0 && epAsleep > 0) parts.push(epActive + "/" + epCount + " VIP active");
+      else if (epActive > 0) parts.push(epActive + " VIP active");
+      else parts.push(epAsleep + " asleep");
+    }
+    sumServed.textContent = parts.join(" · ");
+  }
 
   const sumPower = document.getElementById("sumPower");
   const sumPowerSub = document.getElementById("sumPowerSub");
   if (cur && typeof cur.power === "number") {
-    if (sumPower) sumPower.textContent = cur.power + " W";
+    setKpiTextWithFlash(sumPower, cur.power + " W");
     if (sumPowerSub) {
       sumPowerSub.textContent =
         (est.estMonthlyCostUsd != null ? "~$" + est.estMonthlyCostUsd + "/mo · " : "") + (e.device || "Cluster Power");
     }
   } else {
-    if (sumPower) sumPower.textContent = e.connected ? "Listening..." : "MQTT off";
+    setKpiTextWithFlash(sumPower, e.connected ? "Listening..." : "MQTT off");
     if (sumPowerSub) sumPowerSub.textContent = e.lastError || e.topic || "zigbee2mqtt/cluster-power";
   }
 
   const sumRam = document.getElementById("sumRam");
-  if (sumRam) sumRam.textContent = fmtGB(s.availRamMB) + " / " + fmtGB(s.totalRamMB);
+  setKpiTextWithFlash(sumRam, fmtGB(s.availRamMB) + " / " + fmtGB(s.totalRamMB));
   const sumCores = document.getElementById("sumCores");
   if (sumCores) sumCores.textContent = (s.totalCores || 0) + " cores";
   const sumDisk = document.getElementById("sumDisk");
-  if (sumDisk) sumDisk.textContent = fmtStorage(s.availDiskMB) + " free";
+  setKpiTextWithFlash(sumDisk, fmtStorage(s.availDiskMB) + " free");
   const sumApps = document.getElementById("sumApps");
   if (sumApps) sumApps.textContent = (s.runningApps || 0) + " apps running";
   syncMoreAlertDot();
@@ -2632,7 +2837,7 @@ function renderFleet() {
     '</a>';
   }).join("");
 
-  const quickHtml = '<div class="card" style="padding:9px 12px;margin-bottom:10px">' +
+  const quickHtml = '<div class="card desktop-only" style="padding:9px 12px;margin-bottom:10px">' +
     '<div class="row h-scroll-row" data-hscroll="fleet-apps">' +
       (launcherChips || '<span class="small">No apps running</span>') +
       '<button type="button" class="app-chip" onclick="goHash(\'#apps\')" style="color:#7dd3fc">All apps &rsaquo;</button>' +
@@ -2656,7 +2861,7 @@ function renderFleet() {
 
   if (!nodes.length) return mobStrip + quickHtml + guardianStrip + '<div class="card">No nodes discovered yet.</div>';
 
-  const nodesHtml = '<div class="nodes-grid">' + nodes.map((n) => {
+  const renderNodeCard = (n) => {
     const memTotal = (n.mem && n.mem.totalMB) || 0;
     const memAvail = (n.mem && (n.mem.availableMB ?? n.mem.freeMB)) || 0;
     const memUsedPct = memTotal ? Math.round(((memTotal - memAvail) / memTotal) * 100) : 0;
@@ -2673,16 +2878,24 @@ function renderFleet() {
     const alerts = (Array.isArray(n.healthAlerts) ? n.healthAlerts : []).filter((a) => a.level === "crit" || a.level === "warn");
     const downSvcs = svcs.filter((sv) => sv && !nodeApps.some((a) => a.name === sv.name) && sv.state !== "run" && sv.enabled !== false);
     const isAndroid = (n.platform || ((n.nodeId || "").startsWith("android-") ? "android" : "linux")) === "android";
+    const isEp = isEndpointNode(n);
     const b = n.bridge || {};
     const model = isAndroid ? (b.model || n.model || "Android") : (n.osModel || n.model || (n.platform || "Linux"));
 
     let topBadge = "";
-    if (!n.online) topBadge = '<span class="pill pill-red">Offline</span>';
-    else if (alerts.length) topBadge = '<span class="pill ' + (alerts[0].level === "crit" ? "pill-red" : "pill-amber") + '">' + esc(alerts[0].message) + '</span>';
-    else if (n.isLeader) topBadge = '<span class="pill pill-amber">Leader</span>';
+    if (!n.online) {
+      topBadge = isEp ? '<span class="pill pill-sleep">Asleep</span>' : '<span class="pill pill-red">Offline</span>';
+    } else if (isEp) {
+      topBadge = '<span class="pill pill-purple">VIP Input</span>';
+    } else if (alerts.length) {
+      topBadge = '<span class="pill ' + (alerts[0].level === "crit" ? "pill-red" : "pill-amber") + '">' + esc(alerts[0].message) + '</span>';
+    } else if (n.isLeader) topBadge = '<span class="pill pill-amber">Leader</span>';
     else if (n.isRoaming) topBadge = '<span class="pill pill-purple">Roaming</span>';
     else if (n.usbTetherActive) topBadge = '<span class="pill pill-teal">USB Tether</span>';
     else if (n.btTetherActive) topBadge = '<span class="pill pill-teal">BT Tether</span>';
+
+    const dotCls = n.online ? "" : (isEp ? "dot-sleep" : "dot-red-static");
+    const cardCls = "card node-card clickable" + (isEp && !n.online ? " node-card-asleep" : "");
 
     const activeHosted = activeApps.filter((a) => a.runtime !== "docker");
     const activeDocker = activeApps.filter((a) => a.runtime === "docker");
@@ -2695,24 +2908,26 @@ function renderFleet() {
         workloadParts.push(activeDocker.length + " Docker");
       }
     }
-    const workloadText = workloadParts.length ? workloadParts.join(" · ") : (nodeApps.length ? "Standby" : "Idle");
+    const workloadText = isEp
+      ? (workloadParts.length ? workloadParts.join(" · ") : "User endpoint")
+      : (workloadParts.length ? workloadParts.join(" · ") : (nodeApps.length ? "Standby" : "Idle"));
     const powerText = isAndroid
       ? (battPct != null ? battPct + "%" : "—") + (battTemp ? " · " + battTemp : "")
       : (battPct != null ? battPct + "%" : "AC") + (battTemp ? " · " + battTemp : "");
 
-    return '<div class="card node-card clickable" style="padding:12px 14px" onclick="goHash(\'#node/' + encodeURIComponent(n.nodeId) + '\')">' +
+    return '<div class="' + cardCls + '" style="padding:12px 14px" onclick="goHash(\'#node/' + encodeURIComponent(n.nodeId) + '\')">' +
       '<div class="row" style="justify-content:space-between;align-items:center;flex-wrap:nowrap">' +
         '<div class="row" style="min-width:0;flex:1;flex-wrap:nowrap;gap:8px">' +
-          '<span class="dot-sm ' + (n.online ? "" : "dot-red-static") + '"></span>' +
+          '<span class="dot-sm ' + dotCls + '"></span>' +
           '<div style="min-width:0;flex:1">' +
             '<div class="top-proc" style="font-size:1rem;font-weight:700">' + esc(n.nodeId) + '</div>' +
-            '<div class="small top-proc">' + esc(model) + ' · ' + esc(cores) + 'c</div>' +
+            '<div class="small top-proc">' + esc(model) + (n.online ? ' · ' + esc(cores) + 'c' : (isEp ? ' · battery-mobile' : ' · ' + esc(cores) + 'c')) + '</div>' +
           '</div>' +
         '</div>' +
         (topBadge ? '<div style="flex-shrink:0">' + topBadge + '</div>' : '') +
       '</div>' +
       '<div class="small mono hide-mobile" style="margin-top:6px;overflow-wrap:anywhere">' +
-        'TS ' + esc(n.tailscaleIp || "—") + ' · LAN ' + esc(n.lanIp || "—") + ' · Up ' + esc(fmtUptime(n.osUptimeSec)) +
+        'TS ' + esc(n.tailscaleIp || "—") + ' · LAN ' + esc(n.lanIp || "—") + (n.online ? ' · Up ' + esc(fmtUptime(n.osUptimeSec)) : '') +
       '</div>' +
       (n.online ? (
         '<div class="mini-meters">' +
@@ -2733,12 +2948,26 @@ function renderFleet() {
           '<span class="small top-proc" style="min-width:0">' + workloadText + '</span>' +
           '<span class="small num" style="flex-shrink:0">' + esc(powerText) + '</span>' +
         '</div>' +
-        (downSvcs.length ? '<div class="svc-chips" style="margin-top:6px">' + downSvcs.map((sv) => '<span class="pill pill-amber">' + esc(sv.name) + ' down</span>').join("") + '</div>' : '')
+        (!isEp && downSvcs.length ? '<div class="svc-chips" style="margin-top:6px">' + downSvcs.map((sv) => '<span class="pill pill-amber">' + esc(sv.name) + ' down</span>').join("") + '</div>' : '')
       ) : (
-        '<div class="small" style="margin-top:8px;color:#fca5a5">' + esc(n.error || "Unreachable") + '</div>'
+        isEp
+          ? '<div class="small sleep-note">Not actively in use &middot; preserving battery</div>'
+          : '<div class="small" style="margin-top:8px;color:#fca5a5">' + esc(n.error || "Unreachable") + '</div>'
       )) +
     '</div>';
-  }).join("") + '</div>';
+  };
+
+  const workerNodes = nodes.filter((n) => !isEndpointNode(n));
+  const endpointNodes = nodes.filter((n) => isEndpointNode(n));
+  const activeEpCount = endpointNodes.filter((n) => n.online).length;
+  const nodesHtml = '<div class="nodes-grid">' + workerNodes.map(renderNodeCard).join("") + '</div>' +
+    (endpointNodes.length
+      ? '<div class="fleet-section-head">' +
+          '<span class="fleet-section-title">User Endpoints</span>' +
+          '<span class="small">' + activeEpCount + '/' + endpointNodes.length + ' active &middot; battery-saving</span>' +
+        '</div>' +
+        '<div class="nodes-grid">' + endpointNodes.map(renderNodeCard).join("") + '</div>'
+      : '');
 
   return mobStrip + quickHtml + guardianStrip + nodesHtml;
 }
@@ -2769,7 +2998,7 @@ function renderAlertPills(alerts) {
 }
 
 function scoreDeployHeadroom(n) {
-  if (!n.online) return -1;
+  if (!n.online || isEndpointNode(n)) return -1;
   const ramAvail = (n.mem && (n.mem.availableMB ?? n.mem.freeMB)) || 0;
   const diskAvailGB = ((n.disk && n.disk.availMB) || 0) / 1024;
   const load1 = (n.cpu && n.cpu.loadAvg && n.cpu.loadAvg[0]) || 0;
@@ -2961,14 +3190,19 @@ function renderResources() {
       const cpuPct = n.cpu && typeof n.cpu.workloadPct === "number" ? n.cpu.workloadPct + "%" : "load " + load1;
       const osSub = isAndroid ? (b.model || n.model || "Android") : (n.osModel || n.model || (n.platform || "Host"));
       const isBest = n.nodeId === topPickId;
+      const isEp = isEndpointNode(n);
+      const resDotCls = n.online ? "" : (isEp ? "dot-sleep" : "dot-red-static");
+      const healthHtml = isEp
+        ? (n.online ? '<span class="pill pill-purple">VIP Input</span>' : '<span class="pill pill-sleep">Asleep</span>')
+        : (!n.online ? '<span class="pill pill-red">Offline</span>' : (renderAlertPills(alerts) || '<span class="small">Healthy</span>'));
       return '<tr class="clickable" onclick="goHash(\'#node/' + encodeURIComponent(n.nodeId) + '\')">' +
-        '<td><span class="dot-sm ' + (n.online ? "" : "dot-red-static") + '" style="margin-right:6px"></span><strong>' + esc(n.nodeId) + '</strong>' + (isBest ? ' <span class="pill pill-amber">&#9733; Best next</span>' : '') + '<div class="small">' + esc(osSub) + ' · ' + esc(n.procCount || 0) + ' procs</div></td>' +
+        '<td><span class="dot-sm ' + resDotCls + '" style="margin-right:6px"></span><strong>' + esc(n.nodeId) + '</strong>' + (isBest ? ' <span class="pill pill-amber">&#9733; Best next</span>' : '') + '<div class="small">' + esc(osSub) + (isEp ? ' · Endpoint' : ' · ' + esc(n.procCount || 0) + ' procs') + '</div></td>' +
         '<td>' + cores + 'c <span class="small">(' + esc(cpuPct) + ')</span></td>' +
         '<td><strong>' + fmtGB(mem.availableMB ?? mem.freeMB) + '</strong> / ' + fmtGB(mem.totalMB) + '<div class="small">Termux/User ' + esc(mem.termuxRssMB != null ? mem.termuxRssMB + " MB" : "—") + ' · Swap ' + fmtGB(mem.swapUsedMB) + '</div></td>' +
         '<td><strong>' + fmtStorage(n.disk && n.disk.availMB) + '</strong> / ' + fmtStorage(n.disk && n.disk.totalMB) + '</td>' +
         '<td>' + esc((rec.totalReclaimableMB || 0) + " MB") + '</td>' +
-        '<td>' + (renderAlertPills(alerts) || '<span class="small">Healthy</span>') + '</td>' +
-        '<td><button class="btn-sm btn-ghost" onclick="event.stopPropagation();confirmCleanup(\'' + esc(n.nodeId) + '\')">Clean</button></td>' +
+        '<td>' + healthHtml + '</td>' +
+        '<td>' + (isEp && !n.online ? '<span class="small">—</span>' : '<button type="button" class="btn-sm btn-ghost" onclick="event.stopPropagation();confirmCleanup(\'' + esc(n.nodeId) + '\')">Clean</button>') + '</td>' +
       '</tr>';
     }).join("");
 
@@ -2984,10 +3218,13 @@ function renderResources() {
       const rawModel = isAndroid ? (b.model || n.model || "Android") : (n.osModel || n.model || (n.platform || "Linux"));
       const model = String(rawModel || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
       const isBest = n.nodeId === topPickId;
+      const isEp = isEndpointNode(n);
+      const resMobDotCls = n.online ? "" : (isEp ? "dot-sleep" : "dot-red-static");
       const open = isOpen("res:node:" + n.nodeId, false);
 
       let badge = "";
-      if (!n.online) badge = '<span class="pill pill-red">Offline</span>';
+      if (!n.online) badge = isEp ? '<span class="pill pill-sleep">Asleep</span>' : '<span class="pill pill-red">Offline</span>';
+      else if (isEp) badge = '<span class="pill pill-purple">VIP Input</span>';
       else if (alerts.length) badge = '<span class="pill ' + (alerts[0].level === "crit" ? "pill-red" : "pill-amber") + '">' + esc(alerts[0].message) + '</span>';
       else if (isBest) badge = '<span class="pill pill-amber">&#9733; Best</span>';
 
@@ -2996,7 +3233,7 @@ function renderResources() {
           '<div style="flex:1;min-width:0">' +
             '<div class="row" style="justify-content:space-between;flex-wrap:nowrap;gap:6px">' +
               '<div class="row" style="min-width:0;flex:1;flex-wrap:nowrap;gap:7px">' +
-                '<span class="dot-sm ' + (n.online ? "" : "dot-red-static") + '"></span>' +
+                '<span class="dot-sm ' + resMobDotCls + '"></span>' +
                 '<strong class="top-proc">' + esc(n.nodeId) + '</strong>' +
               '</div>' +
               (badge ? '<div style="flex-shrink:0">' + badge + '</div>' : '') +
@@ -3200,181 +3437,380 @@ function renderEnergy() {
   '</details>';
 }
 
-function statusPillClass(st) {
-  if (st === "shipped") return "pill-green";
-  if (st === "building") return "pill-teal";
-  if (st === "planned") return "pill-blue";
-  if (st === "discussing") return "pill-amber";
-  if (st === "archived") return "";
-  return "pill-purple";
+const DEFAULT_APP_GROUPS = [
+  { id: "smart-home", name: "Smart Home", collapsed: false },
+  { id: "media-casting", name: "Media & Casting", collapsed: false },
+  { id: "ai-voice", name: "AI & Voice", collapsed: false },
+  { id: "work-web", name: "Work & Web", collapsed: false },
+  { id: "displays-maker", name: "Displays & Maker", collapsed: false },
+  { id: "infrastructure", name: "Infrastructure", collapsed: true },
+];
+const SMART_ROW_FALLBACK_ORDER = [
+  "home-hub",
+  "waymark",
+  "pocket-call",
+  "media-caster",
+  "sound-caster",
+  "knowledge-graph",
+];
+
+function getAppKey(appOrName) {
+  const raw = typeof appOrName === "string" ? appOrName : (appOrName && (appOrName.name || appOrName.containerName)) || "";
+  return String(raw).trim().toLowerCase().replace(/[^a-z0-9._-]/g, "").slice(0, 80);
 }
 
-function toggleIdeasSearch() {
-  uiState.ideasSearchOpen = !uiState.ideasSearchOpen;
-  render(true);
-  if (uiState.ideasSearchOpen) {
-    setTimeout(() => {
-      const inp = document.getElementById("ideaSearchInput");
-      if (inp) inp.focus();
-    }, 30);
-  }
-}
-
-function onIdeaSearchInput(val) {
-  ideasUi.search = val;
-  const wrap = document.getElementById("ideasCardsWrap");
-  if (wrap) wrap.innerHTML = renderIdeasCardsHtml();
-}
-
-function renderIdeasCardsHtml() {
-  const all = (ideasState && ideasState.ideas) || [];
-  const activeList = all.filter(isIdeaActive);
-  const shippedCount = all.filter((i) => i.status === "shipped").length;
-  const archivedCount = all.filter((i) => i.status === "archived").length;
-
-  const filtered = all.filter((it) => {
-    if (ideasUi.statusFilter === "active") {
-      if (!isIdeaActive(it)) return false;
-      if (ideasUi.stageFilter !== "all" && it.status !== ideasUi.stageFilter) return false;
-    } else if (it.status !== ideasUi.statusFilter) {
-      return false;
-    }
-    if (ideasUi.categoryFilter !== "all" && it.category !== ideasUi.categoryFilter) return false;
-    if (ideasUi.search) {
-      const q = ideasUi.search.toLowerCase();
-      const hay = [it.title, it.summary, it.resourceHint, (it.tags || []).join(" "), (it.comments || []).map((c) => c.text).join(" ")].join(" ").toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
-  });
-
-  if (!filtered.length) {
-    if (ideasUi.statusFilter === "active" && !ideasUi.search && ideasUi.categoryFilter === "all" && ideasUi.stageFilter === "all" && activeList.length === 0) {
-      return '<div class="card" style="text-align:center;padding:24px 16px">' +
-        '<div style="font-weight:700;font-size:1rem">No active ideas</div>' +
-        '<div class="small" style="margin-top:4px">Everything is shipped or archived.</div>' +
-        '<div class="row" style="justify-content:center;margin-top:12px">' +
-          '<button class="btn-sm btn-teal" onclick="openIdeaComposer()">+ New idea</button>' +
-          (shippedCount ? '<button class="btn-sm btn-ghost" onclick="setIdeaFilter(\'status\',\'shipped\')">Shipped (' + shippedCount + ')</button>' : '') +
-          (archivedCount ? '<button class="btn-sm btn-ghost" onclick="setIdeaFilter(\'status\',\'archived\')">Archived (' + archivedCount + ')</button>' : '') +
-        '</div>' +
-      '</div>';
-    }
-    return '<div class="card">No ideas match this filter.</div>';
-  }
-
-  return '<div class="list-card">' + filtered.map((it) => {
-    const cmts = Array.isArray(it.comments) ? it.comments : [];
-    const open = isOpen("idea:open:" + it.id, false);
-    const draftVal = ideasUi.commentDrafts[it.id] || "";
-    const isActive = isIdeaActive(it);
-    const metaBits = [
-      esc((it.category || "app").toUpperCase()),
-      it.priority === "high" ? "High" : it.priority === "low" ? "Low" : "Med",
-    ];
-    if (cmts.length) metaBits.push("&#128172; " + cmts.length);
-    if (it.resourceHint) metaBits.push(esc(it.resourceHint));
-
-    return '<div class="list-row">' +
-      '<div class="row" style="align-items:flex-start;justify-content:space-between;flex-wrap:nowrap;gap:10px">' +
-        '<button type="button" class="vote-btn" title="Upvote" onclick="voteIdea(\'' + esc(it.id) + '\',1)"><span>&#9650;</span><span class="num">' + esc(it.votes || 0) + '</span></button>' +
-        '<button type="button" class="list-row-btn" style="align-items:flex-start" onclick="toggleOpen(\'idea:open:' + esc(it.id) + '\')">' +
-          '<div style="flex:1;min-width:0">' +
-            '<div style="font-size:0.98rem;font-weight:700;line-height:1.35">' + esc(it.title) + '</div>' +
-            '<div class="row" style="gap:6px;margin-top:4px">' +
-              (isActive && it.status !== "idea" ? '<span class="pill ' + statusPillClass(it.status) + '">' + esc(it.status.charAt(0).toUpperCase() + it.status.slice(1)) + '</span>' : '') +
-              '<span class="small" style="margin-top:0">' + metaBits.join(" · ") + '</span>' +
-            '</div>' +
-          '</div>' +
-          '<span class="chev">' + (open ? "&#9652;" : "&#9662;") + '</span>' +
-        '</button>' +
-      '</div>' +
-      (open ? (
-        '<div class="row-expand">' +
-          (it.summary ? '<div class="small" style="color:#cbd5e1;margin-bottom:8px;white-space:pre-wrap">' + esc(it.summary) + '</div>' : '') +
-          ((it.tags || []).length ? '<div class="svc-chips" style="margin:0 0 10px">' + it.tags.map((tg) => '<span class="chip">#' + esc(tg) + '</span>').join("") + '</div>' : '') +
-          '<div class="row" style="justify-content:space-between;margin-bottom:10px">' +
-            '<div class="row">' +
-              '<select class="btn-sm" aria-label="Idea status" onchange="changeIdeaStatus(\'' + esc(it.id) + '\', this.value)">' +
-                ["idea", "discussing", "planned", "building", "shipped", "archived"].map((st) => '<option value="' + st + '"' + (it.status === st ? " selected" : "") + '>' + st.charAt(0).toUpperCase() + st.slice(1) + '</option>').join("") +
-              '</select>' +
-              (isActive ? '<button type="button" class="btn-sm btn-teal" onclick="openIdeaAgySheet(\'' + esc(it.id) + '\')">Send to AGY &#9662;</button>' : '') +
-            '</div>' +
-            '<div class="row">' +
-              (it.status !== "archived"
-                ? '<button type="button" class="btn-sm btn-ghost" onclick="changeIdeaStatus(\'' + esc(it.id) + '\', \'archived\')">Archive</button>'
-                : '<button type="button" class="btn-sm btn-ghost" onclick="changeIdeaStatus(\'' + esc(it.id) + '\', \'idea\')">Restore</button>' +
-                  '<button type="button" class="btn-sm btn-danger" onclick="confirmDeleteIdea(\'' + esc(it.id) + '\')">Delete</button>') +
-            '</div>' +
-          '</div>' +
-          '<div class="thread-box">' +
-            (cmts.length ? cmts.map((c) =>
-              '<div class="cmt ' + (c.author === "agent" ? "cmt-agent" : "cmt-user") + '">' +
-                '<div class="row" style="justify-content:space-between;margin-bottom:3px">' +
-                  '<strong>' + esc(c.authorName || (c.author === "agent" ? "Antigravity" : "Owner")) + '</strong>' +
-                  '<span class="small">' + esc(new Date(c.createdAt).toLocaleString()) + '</span>' +
-                '</div>' +
-                '<div>' + esc(c.text) + '</div>' +
-              '</div>'
-            ).join("") : '<div class="small">No comments yet.</div>') +
-            '<div class="row">' +
-              '<input id="cmtInput-' + esc(it.id) + '" placeholder="Add a comment..." style="flex:1;min-width:0" value="' + esc(draftVal) + '" oninput="ideasUi.commentDrafts[\'' + esc(it.id) + '\']=this.value" onkeydown="if(event.key===\'Enter\') postIdeaComment(\'' + esc(it.id) + '\')" />' +
-              '<button type="button" class="btn-sm btn-primary" onclick="postIdeaComment(\'' + esc(it.id) + '\')">Post</button>' +
-            '</div>' +
-          '</div>' +
-        '</div>'
-      ) : '') +
-    '</div>';
-  }).join("") + '</div>';
-}
-
-function renderIdeas() {
-  const all = (ideasState && ideasState.ideas) || [];
-  const activeList = all.filter(isIdeaActive);
-  const counts = {
-    active: activeList.length,
-    shipped: all.filter((i) => i.status === "shipped").length,
-    archived: all.filter((i) => i.status === "archived").length,
+function getDrawerLayout() {
+  const l = (appDrawerState && appDrawerState.layout) || {};
+  return {
+    viewMode: l.viewMode === "runtime" ? "runtime" : "grouped",
+    smartRowEnabled: l.smartRowEnabled !== false,
+    smartRowLimit: Number.isFinite(Number(l.smartRowLimit)) ? Math.max(3, Math.min(12, Number(l.smartRowLimit))) : 6,
+    pinnedApps: Array.isArray(l.pinnedApps) ? l.pinnedApps : [],
+    hiddenApps: Array.isArray(l.hiddenApps) ? l.hiddenApps : [],
+    groups: Array.isArray(l.groups) && l.groups.length ? l.groups : DEFAULT_APP_GROUPS,
+    appGroups: l.appGroups && typeof l.appGroups === "object" ? l.appGroups : {},
   };
-  const stageCounts = {};
-  for (const it of activeList) stageCounts[it.status] = (stageCounts[it.status] || 0) + 1;
-  const distinctStages = Object.keys(stageCounts).length;
+}
 
-  const topBar = '<div class="view-bar">' +
-    '<div class="seg-bar">' +
-      '<button type="button" class="seg-btn ' + (ideasUi.statusFilter === "active" ? "active" : "") + '" onclick="setIdeaFilter(\'status\',\'active\')">Active (' + counts.active + ')</button>' +
-      '<button type="button" class="seg-btn ' + (ideasUi.statusFilter === "shipped" ? "active" : "") + '" onclick="setIdeaFilter(\'status\',\'shipped\')">Shipped (' + counts.shipped + ')</button>' +
-      '<button type="button" class="seg-btn ' + (ideasUi.statusFilter === "archived" ? "active" : "") + '" onclick="setIdeaFilter(\'status\',\'archived\')">Archived (' + counts.archived + ')</button>' +
-    '</div>' +
-    '<div class="row">' +
-      '<button type="button" class="btn-sm ' + (uiState.ideasSearchOpen || ideasUi.search ? "btn-primary" : "btn-ghost") + '" aria-label="Search ideas" onclick="toggleIdeasSearch()">&#128269;</button>' +
-      '<button type="button" class="btn-sm btn-teal" onclick="openIdeaComposer()">+ New</button>' +
+function getDrawerUsageEntry(appName) {
+  const k = getAppKey(appName);
+  const u = (appDrawerState && appDrawerState.usage) || {};
+  return (k && u[k]) || { clicks: 0, proxyHits: 0, lastUsedAt: null };
+}
+
+function getDrawerScore(appName) {
+  const k = getAppKey(appName);
+  const scores = (appDrawerState && appDrawerState.scores) || {};
+  return Number((k && scores[k]) || 0);
+}
+
+function inferAppGroupId(app) {
+  if (app && typeof app === "object" && app.system) return "infrastructure";
+  const raw = typeof app === "string" ? app : (app && (app.containerName || app.name)) || "";
+  const n = String(raw).trim().toLowerCase();
+  if (!n) return "infrastructure";
+  if (
+    n === "home-hub" || n === "homeassistant" || n === "frigate" || n === "zigbee2mqtt" ||
+    n === "node-red" || n === "mqtt-profiler" || n.includes("home") || n.includes("zigbee") ||
+    n.includes("frigate") || n.includes("node-red") || n.includes("sensor")
+  ) return "smart-home";
+  if (
+    n === "media-caster" || n === "sound-caster" || n === "disc-caster" || n === "game-caster" ||
+    n === "kodi" || n === "steam" || n.includes("media") || n.includes("disc") ||
+    n.includes("sound") || n.includes("game") || n.includes("kodi") || n.includes("plex") ||
+    n.includes("jellyfin") || n.includes("steam")
+  ) return "media-casting";
+  if (
+    n === "pocket-call" || n === "vision-lab" || n === "knowledge-graph" || n === "riddles-diary" ||
+    n === "ollama" || n === "whisper" || n === "tts" || n === "kokoro" || n === "piper" ||
+    n.includes("ollama") || n.includes("whisper") || n.includes("tts") || n.includes("vision") ||
+    n.includes("diary") || n.includes("call") || n.includes("graph")
+  ) return "ai-voice";
+  if (
+    n === "waymark" || n === "work-timeline" || n === "site-pulse" ||
+    n.includes("waymark") || n.includes("timeline") || n.includes("pulse") ||
+    n.includes("blog") || n.includes("notes") || n.includes("docs")
+  ) return "work-web";
+  if (
+    n === "paper-caster" || n === "even-caster" || n === "cad-studio" || n === "esp-flasher" ||
+    n === "swift_irons" || n === "swift-irons" || n.includes("paper") || n.includes("even") ||
+    n.includes("cad") || n.includes("esp") || n.includes("flash") || n.includes("print")
+  ) return "displays-maker";
+  return "infrastructure";
+}
+
+function getEffectiveAppGroupId(app, layout) {
+  const k = getAppKey(app);
+  const groups = layout.groups || DEFAULT_APP_GROUPS;
+  const override = k && layout.appGroups ? layout.appGroups[k] : "";
+  if (override && groups.some((g) => g.id === override)) return override;
+  const inferred = inferAppGroupId(app);
+  if (groups.some((g) => g.id === inferred)) return inferred;
+  const infra = groups.find((g) => g.id === "infrastructure");
+  return (infra && infra.id) || (groups[groups.length - 1] && groups[groups.length - 1].id) || "infrastructure";
+}
+
+function formatRelativeUsageTime(iso) {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (sec < 60) return "just now";
+  if (sec < 3600) return Math.floor(sec / 60) + "m ago";
+  if (sec < 86400) return Math.floor(sec / 3600) + "h ago";
+  return Math.floor(sec / 86400) + "d ago";
+}
+
+function rerenderAppsWrapOnly() {
+  const wrap = document.getElementById("appsCardsWrap");
+  if (wrap && parseRoute().view === "apps") {
+    wrap.innerHTML = renderAppsCardsHtml();
+  }
+}
+
+function recordAppLaunch(appName) {
+  const key = getAppKey(appName);
+  if (!key) return;
+  if (!appDrawerState || typeof appDrawerState !== "object") {
+    appDrawerState = { version: 1, layout: getDrawerLayout(), usage: {}, scores: {} };
+  }
+  appDrawerState.usage = appDrawerState.usage || {};
+  appDrawerState.scores = appDrawerState.scores || {};
+  const prev = appDrawerState.usage[key] || { clicks: 0, proxyHits: 0, lastUsedAt: null };
+  appDrawerState.usage[key] = {
+    ...prev,
+    clicks: (Number(prev.clicks) || 0) + 1,
+    lastUsedAt: new Date().toISOString(),
+  };
+  appDrawerState.scores[key] = (Number(appDrawerState.scores[key]) || 0) + 1.1;
+  setTimeout(rerenderAppsWrapOnly, 0);
+
+  fetch("/api/apps/drawer/launch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ appName: key, source: "drawer" }),
+    keepalive: true,
+  })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data) => {
+      if (data && data.snapshot) {
+        appDrawerState = data.snapshot;
+        lastAppDrawerMs = Date.now();
+        rerenderAppsWrapOnly();
+      }
+    })
+    .catch(() => {});
+}
+
+async function patchAppDrawerLayout(patch, { fullRender = false } = {}) {
+  try {
+    const res = await fetch("/api/apps/drawer/layout", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch || {}),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data || !data.snapshot) {
+      throw new Error((data && data.error) || ("HTTP " + res.status));
+    }
+    appDrawerState = data.snapshot;
+    lastAppDrawerMs = Date.now();
+    if (fullRender) render(true);
+    else rerenderAppsWrapOnly();
+    const customSheet = document.getElementById("drawerCustomizeSheet");
+    if (customSheet && customSheet.style.display === "flex") {
+      renderDrawerCustomizeSheet();
+    }
+    return data.snapshot;
+  } catch (err) {
+    showToast("Failed saving drawer layout: " + err.message, { tone: "error" });
+    return null;
+  }
+}
+
+async function setAppsViewMode(mode) {
+  await patchAppDrawerLayout({ viewMode: mode === "runtime" ? "runtime" : "grouped" }, { fullRender: true });
+}
+
+async function togglePinApp(appName) {
+  const snap = await patchAppDrawerLayout({ action: "togglePin", appName });
+  if (snap) {
+    const pinned = (snap.layout.pinnedApps || []).includes(getAppKey(appName));
+    showToast(pinned ? "Pinned to Quick Launch" : "Removed from Quick Launch", { tone: "teal" });
+    const actionSheet = document.getElementById("actionSheet");
+    if (actionSheet && actionSheet.style.display === "flex") {
+      openAppDrawerSheet(appName);
+    }
+  }
+}
+
+async function toggleHideApp(appName) {
+  const snap = await patchAppDrawerLayout({ action: "toggleHidden", appName });
+  if (snap) {
+    const hidden = (snap.layout.hiddenApps || []).includes(getAppKey(appName));
+    showToast(hidden ? "App folded into Hidden Apps" : "App restored to drawer", { tone: "teal" });
+    const actionSheet = document.getElementById("actionSheet");
+    if (actionSheet && actionSheet.style.display === "flex") {
+      openAppDrawerSheet(appName);
+    }
+  }
+}
+
+async function moveAppToGroup(appName, groupId) {
+  const snap = await patchAppDrawerLayout({ action: "setAppGroup", appName, groupId });
+  if (snap) {
+    showToast("Updated app group", { tone: "teal" });
+  }
+}
+
+function toggleGroupCollapsed(groupId, isOpenNow) {
+  const layout = getDrawerLayout();
+  const nextCollapsed = !isOpenNow;
+  const current = layout.groups.find((g) => g.id === groupId);
+  if (!current || Boolean(current.collapsed) === nextCollapsed) return;
+  const nextGroups = layout.groups.map((g) => (g.id === groupId ? { ...g, collapsed: nextCollapsed } : g));
+  patchAppDrawerLayout({ groups: nextGroups });
+}
+
+function openDrawerCustomizeSheet() {
+  const sheet = document.getElementById("drawerCustomizeSheet");
+  if (!sheet) return;
+  renderDrawerCustomizeSheet();
+  sheet.style.display = "flex";
+}
+
+function closeDrawerCustomizeSheet() {
+  const sheet = document.getElementById("drawerCustomizeSheet");
+  if (sheet) sheet.style.display = "none";
+}
+
+function renderDrawerCustomizeSheet() {
+  const body = document.getElementById("drawerCustomizeBody");
+  if (!body) return;
+  const layout = getDrawerLayout();
+  const apps = (overview && overview.apps) || [];
+  const appByKey = new Map(apps.map((a) => [getAppKey(a), a]));
+
+  const smartToggle = '<div class="drawer-custom-section">' +
+    '<div class="drawer-custom-sec-title">Smart Top Row</div>' +
+    '<label class="drawer-custom-toggle-row">' +
+      '<span>Show Quick Launch row</span>' +
+      '<input type="checkbox" ' + (layout.smartRowEnabled ? "checked" : "") + ' onchange="updateSmartRowSettings({ smartRowEnabled: this.checked })" />' +
+    '</label>' +
+    '<div class="drawer-custom-row">' +
+      '<label for="smartRowLimitSelect">Max top-row slots</label>' +
+      '<select id="smartRowLimitSelect" onchange="updateSmartRowSettings({ smartRowLimit: parseInt(this.value, 10) })">' +
+        [4, 5, 6, 8, 10, 12].map((n) => '<option value="' + n + '"' + (layout.smartRowLimit === n ? " selected" : "") + '>' + n + ' apps</option>').join("") +
+      '</select>' +
     '</div>' +
   '</div>';
 
-  const stageBar = ideasUi.statusFilter === "active" && activeList.length > 3 && distinctStages > 1
-    ? '<div class="row h-scroll-row" data-hscroll="ideas-stages" style="margin-bottom:10px">' +
-        ["all", "idea", "discussing", "planned", "building"].filter((st) => st === "all" || stageCounts[st]).map((st) =>
-          '<button type="button" class="btn-sm ' + (ideasUi.stageFilter === st ? "btn-primary" : "btn-ghost") + '" onclick="setIdeaFilter(\'stage\',\'' + st + '\')">' +
-            esc(st === "all" ? "All active" : st.charAt(0).toUpperCase() + st.slice(1)) + (st !== "all" ? " (" + stageCounts[st] + ")" : "") +
-          '</button>'
-        ).join("") +
-      '</div>'
-    : "";
+  const pinnedHtml = '<div class="drawer-custom-section">' +
+    '<div class="drawer-custom-sec-title">Pinned Apps (' + layout.pinnedApps.length + ')</div>' +
+    (layout.pinnedApps.length
+      ? layout.pinnedApps.map((k, idx) => {
+          const a = appByKey.get(k);
+          const label = (a && (a.displayName || a.name)) || k;
+          return '<div class="drawer-custom-group-row">' +
+            '<span class="drawer-custom-group-name">' + esc(label) + '</span>' +
+            '<div class="drawer-custom-btn-row">' +
+              '<button type="button" class="btn-sm btn-ghost drawer-mini-btn" ' + (idx === 0 ? "disabled" : "") + ' onclick="movePinnedApp(\'' + esc(k) + '\', -1)" aria-label="Move up">&#9650;</button>' +
+              '<button type="button" class="btn-sm btn-ghost drawer-mini-btn" ' + (idx === layout.pinnedApps.length - 1 ? "disabled" : "") + ' onclick="movePinnedApp(\'' + esc(k) + '\', 1)" aria-label="Move down">&#9660;</button>' +
+              '<button type="button" class="btn-sm btn-ghost drawer-mini-btn" onclick="togglePinApp(\'' + esc(k) + '\')" aria-label="Unpin">&times;</button>' +
+            '</div>' +
+          '</div>';
+        }).join("")
+      : '<div class="small">No pinned apps yet. Tap any app host pill or right-click a tile to pin it.</div>') +
+  '</div>';
 
-  const searchBar = (uiState.ideasSearchOpen || ideasUi.search || ideasUi.categoryFilter !== "all")
-    ? '<div class="card" style="padding:10px 12px;margin-bottom:12px">' +
-        '<div class="row">' +
-          '<input id="ideaSearchInput" placeholder="Search ideas..." value="' + esc(ideasUi.search) + '" oninput="onIdeaSearchInput(this.value)" style="flex:1;min-width:140px" />' +
-          '<select aria-label="Category" onchange="setIdeaFilter(\'category\', this.value)">' +
-            '<option value="all"' + (ideasUi.categoryFilter === "all" ? " selected" : "") + '>All categories</option>' +
-            ["app", "automation", "ai", "infra", "hardware", "ui"].map((c) => '<option value="' + c + '"' + (ideasUi.categoryFilter === c ? " selected" : "") + '>' + c.toUpperCase() + '</option>').join("") +
-          '</select>' +
+  const groupsHtml = '<div class="drawer-custom-section">' +
+    '<div class="drawer-custom-sec-title">Purpose Groups (' + layout.groups.length + ')</div>' +
+    layout.groups.map((g, idx) =>
+      '<div class="drawer-custom-group-row">' +
+        '<span class="drawer-custom-group-name">' + esc(g.name) + (g.collapsed ? ' <span class="small">(folded)</span>' : '') + '</span>' +
+        '<div class="drawer-custom-btn-row">' +
+          '<button type="button" class="btn-sm btn-ghost drawer-mini-btn" ' + (idx === 0 ? "disabled" : "") + ' onclick="moveCustomAppGroup(\'' + esc(g.id) + '\', -1)" aria-label="Move group up">&#9650;</button>' +
+          '<button type="button" class="btn-sm btn-ghost drawer-mini-btn" ' + (idx === layout.groups.length - 1 ? "disabled" : "") + ' onclick="moveCustomAppGroup(\'' + esc(g.id) + '\', 1)" aria-label="Move group down">&#9660;</button>' +
+          '<button type="button" class="btn-sm btn-ghost drawer-mini-btn" onclick="renameCustomAppGroup(\'' + esc(g.id) + '\')">Rename</button>' +
+          (layout.groups.length > 1
+            ? '<button type="button" class="btn-sm btn-ghost drawer-mini-btn" onclick="deleteCustomAppGroup(\'' + esc(g.id) + '\')" aria-label="Delete group">&times;</button>'
+            : '') +
         '</div>' +
       '</div>'
-    : "";
+    ).join("") +
+    '<div class="drawer-custom-add-row">' +
+      '<input id="newDrawerGroupName" type="text" maxlength="40" placeholder="New group name (e.g. Media Lab)" aria-label="New group name" />' +
+      '<button type="button" class="btn-sm btn-teal" onclick="addCustomAppGroup()">Add Group</button>' +
+    '</div>' +
+  '</div>';
 
-  return topBar + stageBar + searchBar + '<div id="ideasCardsWrap">' + renderIdeasCardsHtml() + '</div>';
+  const resetHtml = '<div class="drawer-custom-section">' +
+    '<div class="drawer-custom-sec-title">Reset</div>' +
+    '<div class="drawer-custom-reset-row">' +
+      '<button type="button" class="btn-sm btn-ghost" onclick="resetDrawerLayoutDefaults()">Reset Groups &amp; Pins</button>' +
+      '<button type="button" class="btn-sm btn-ghost" onclick="clearDrawerUsageHistory()">Clear Launch History</button>' +
+    '</div>' +
+  '</div>';
+
+  body.innerHTML = smartToggle + pinnedHtml + groupsHtml + resetHtml;
+}
+
+async function updateSmartRowSettings(patch) {
+  await patchAppDrawerLayout(patch);
+}
+
+async function movePinnedApp(appKey, delta) {
+  const layout = getDrawerLayout();
+  const arr = [...layout.pinnedApps];
+  const idx = arr.indexOf(appKey);
+  const next = idx + delta;
+  if (idx < 0 || next < 0 || next >= arr.length) return;
+  [arr[idx], arr[next]] = [arr[next], arr[idx]];
+  await patchAppDrawerLayout({ pinnedApps: arr });
+}
+
+async function addCustomAppGroup() {
+  const input = document.getElementById("newDrawerGroupName");
+  const name = input ? String(input.value || "").trim() : "";
+  if (!name) {
+    showToast("Enter a group name", { tone: "error" });
+    return;
+  }
+  const layout = getDrawerLayout();
+  const baseId = name.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 36) || "group";
+  let id = baseId;
+  let i = 2;
+  while (layout.groups.some((g) => g.id === id)) {
+    id = baseId + "-" + i;
+    i += 1;
+  }
+  const nextGroups = [...layout.groups, { id, name: name.slice(0, 40), collapsed: false }];
+  const snap = await patchAppDrawerLayout({ groups: nextGroups });
+  if (snap && input) input.value = "";
+}
+
+async function renameCustomAppGroup(groupId) {
+  const layout = getDrawerLayout();
+  const grp = layout.groups.find((g) => g.id === groupId);
+  if (!grp) return;
+  const next = prompt("Group name:", grp.name);
+  if (next == null) return;
+  const trimmed = String(next).trim().slice(0, 40);
+  if (!trimmed) return;
+  const nextGroups = layout.groups.map((g) => (g.id === groupId ? { ...g, name: trimmed } : g));
+  await patchAppDrawerLayout({ groups: nextGroups });
+}
+
+async function moveCustomAppGroup(groupId, delta) {
+  const layout = getDrawerLayout();
+  const arr = layout.groups.map((g) => ({ ...g }));
+  const idx = arr.findIndex((g) => g.id === groupId);
+  const next = idx + delta;
+  if (idx < 0 || next < 0 || next >= arr.length) return;
+  [arr[idx], arr[next]] = [arr[next], arr[idx]];
+  await patchAppDrawerLayout({ groups: arr });
+}
+
+async function deleteCustomAppGroup(groupId) {
+  const layout = getDrawerLayout();
+  if (layout.groups.length <= 1) return;
+  const grp = layout.groups.find((g) => g.id === groupId);
+  if (!grp) return;
+  if (!confirm("Delete group '" + grp.name + "'? Apps inside will return to their default group.")) return;
+  const nextGroups = layout.groups.filter((g) => g.id !== groupId);
+  await patchAppDrawerLayout({ groups: nextGroups });
+}
+
+async function resetDrawerLayoutDefaults() {
+  if (!confirm("Reset custom groups, pins, and hidden apps back to defaults?")) return;
+  await patchAppDrawerLayout({ action: "resetLayout" }, { fullRender: true });
+  showToast("Drawer layout reset", { tone: "teal" });
+}
+
+async function clearDrawerUsageHistory() {
+  if (!confirm("Clear Smart Top Row click and visit history across the cluster?")) return;
+  await patchAppDrawerLayout({ action: "resetUsage" }, { fullRender: true });
+  showToast("Launch history cleared", { tone: "teal" });
 }
 
 function setAppsFilter(f) {
@@ -3396,45 +3832,103 @@ function clearAppSearch() {
 }
 
 function classifyAppCategory(app) {
-  const n = String((app && (app.containerName || app.name)) || "").toLowerCase();
   if (app && app.system) return "System";
-  if (n.includes("disc") || n.includes("media") || n.includes("kodi")) return "Media";
-  if (n === "waymark") return "Productivity";
-  if (n.includes("home") || n.includes("zigbee") || n.includes("frigate") || n.includes("node-red") || n.includes("mosquitto") || n === "mqtt") return "Smart Home";
-  return "Infrastructure";
+  const gid = inferAppGroupId(app);
+  const grp = DEFAULT_APP_GROUPS.find((g) => g.id === gid);
+  return grp ? grp.name : "Infrastructure";
 }
 
 function getAppSvgIcon(app) {
   const n = String((app && (app.containerName || app.name)) || "").toLowerCase();
+  if (n === "pocket-call") {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.58 2.81.7A2 2 0 0 1 22 16.92z"/></svg>';
+  }
+  if (n === "work-timeline") {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M8.5 7.5 12 15l3.5-7.5M9 6h6"/></svg>';
+  }
+  if (n === "vision-lab") {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
+  }
+  if (n === "sound-caster") {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
+  }
+  if (n === "game-caster") {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="4"/><path d="M6 12h4M8 10v4"/><circle cx="15.5" cy="10.5" r="1"/><circle cx="17.5" cy="13.5" r="1"/></svg>';
+  }
+  if (n === "cad-studio") {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 20 6.5v11L12 22l-8-4.5v-11L12 2Z"/><path d="M12 22V12M20 6.5 12 12 4 6.5"/></svg>';
+  }
+  if (n === "esp-flasher") {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/><path d="M13 9l-3 3h4l-2 3"/></svg>';
+  }
+  if (n === "paper-caster") {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8M8 11h8M8 15h5"/></svg>';
+  }
+  if (n === "even-caster") {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h3l2-3h10l2 3h3"/><circle cx="7.5" cy="13.5" r="3.5"/><circle cx="16.5" cy="13.5" r="3.5"/></svg>';
+  }
+  if (n === "site-pulse") {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18Z"/></svg>';
+  }
+  if (n === "riddles-diary") {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/><path d="m14.5 7.5-4 4v2h2l4-4-2-2Z"/></svg>';
+  }
+  if (n === "knowledge-graph") {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M10.5 7 6.5 15.5M13.5 7l4 8.5M7.5 18h9"/></svg>';
+  }
+  if (n === "media-caster") {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="13" rx="2"/><path d="M8 21h8M12 18v3"/><polygon points="10 9 15 11.5 10 14 10 9"/></svg>';
+  }
   if (n === "disc-caster") {
-    return '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/><path d="M12 7a5 5 0 0 1 5 5"/></svg>';
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/><path d="M12 7a5 5 0 0 1 5 5"/></svg>';
   }
   if (n === "home-hub" || n === "homeassistant") {
-    return '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/><path d="M9.5 21v-6h5v6"/></svg>';
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/><path d="M9.5 21v-6h5v6"/></svg>';
   }
   if (n === "waymark") {
-    return '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg>';
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg>';
   }
   if (n === "mqtt-profiler") {
-    return '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 20 9 4 6 12 2 12"/></svg>';
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 20 9 4 6 12 2 12"/></svg>';
   }
   if (n.includes("frigate")) {
-    return '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>';
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>';
   }
   if (n.includes("node-red")) {
-    return '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="6" height="6" rx="1.5"/><rect x="16" y="4" width="6" height="6" rx="1.5"/><rect x="9" y="14" width="6" height="6" rx="1.5"/><path d="M8 7h8M5 10v4a3 3 0 0 0 3 3h1M19 10v4a3 3 0 0 1-3 3h-1"/></svg>';
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="6" height="6" rx="1.5"/><rect x="16" y="4" width="6" height="6" rx="1.5"/><rect x="9" y="14" width="6" height="6" rx="1.5"/><path d="M8 7h8M5 10v4a3 3 0 0 0 3 3h1M19 10v4a3 3 0 0 1-3 3h-1"/></svg>';
   }
   if (n.includes("zigbee")) {
-    return '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l8.5 5v10L12 22l-8.5-5V7L12 2z"/><path d="M8 9h8l-8 6h8"/></svg>';
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l8.5 5v10L12 22l-8.5-5V7L12 2z"/><path d="M8 9h8l-8 6h8"/></svg>';
   }
   if (n.includes("mosquitto") || n === "mqtt") {
-    return '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.2 19.1 19.1"/></svg>';
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.2 19.1 19.1"/></svg>';
+  }
+  if (n.includes("ollama")) {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0-6 6v3a6 6 0 0 0 12 0V9a6 6 0 0 0-6-6Z"/><circle cx="9.5" cy="10.5" r="1"/><circle cx="14.5" cy="10.5" r="1"/><path d="M9.5 14.5c1 .8 4 .8 5 0M8 4 6 2M16 4l2-2"/></svg>';
+  }
+  if (n.includes("tts")) {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M8 7v10M16 7v10M4 10v4M20 10v4"/></svg>';
+  }
+  if (n.includes("whisper")) {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/></svg>';
+  }
+  if (n.includes("steam")) {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="15" cy="9" r="2.5"/><path d="m13.5 11-4 4.5a2 2 0 1 1-2.5-3L12.5 9"/></svg>';
+  }
+  if (n.includes("swift_irons") || n.includes("swift-irons")) {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></svg>';
+  }
+  if (n.includes("autoheal")) {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="M9 12h6M12 9v6"/></svg>';
+  }
+  if (n.includes("portainer")) {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="10" width="5" height="5" rx="1"/><rect x="10" y="10" width="5" height="5" rx="1"/><rect x="10" y="3" width="5" height="5" rx="1"/><path d="M3 18h18"/></svg>';
   }
   if (n === "pocket-cloud") {
-    return '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 2.5L20 7V17L12 21.5L4 17V7L12 2.5Z"/><circle cx="12" cy="12" r="2.6"/></svg>';
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 2.5L20 7V17L12 21.5L4 17V7L12 2.5Z"/><circle cx="12" cy="12" r="2.6"/></svg>';
   }
   if (app && app.runtime === "docker") {
-    return '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>';
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>';
   }
   return esc((app && app.icon) || "AP");
 }
@@ -3450,18 +3944,199 @@ function getAppOpenUrl(app) {
   return null;
 }
 
+function getAppHealthSummary(app, allApps) {
+  const isDocker = app.runtime === "docker";
+  const isSingleton = isSingletonApp(app);
+  const dockerBacked = isSingleton && hasActiveDockerCounterpart(app, allApps);
+  const instList = Array.isArray(app.instances) ? app.instances : [];
+  const activeNodes = instList.filter((i) => i.state === "run").map((i) => i.nodeId);
+
+  let state = "up";
+  let statusLabel = "Running";
+  let countBadge = "";
+
+  if (isDocker) {
+    if (app.healthyInstances > 0) {
+      state = "up";
+      statusLabel = "Running";
+    } else {
+      state = "stopped";
+      statusLabel = "Stopped";
+    }
+  } else if (isSingleton) {
+    if (activeNodes.length > 0) {
+      state = "up";
+      statusLabel = "Active";
+    } else if (dockerBacked) {
+      state = "standby";
+      statusLabel = "Standby (Docker)";
+    } else {
+      state = "down";
+      statusLabel = "Down";
+    }
+  } else {
+    const crashedCount = instList.filter((i) => i.online && i.enabled !== false && i.state !== "run").length;
+    const offlineCount = instList.filter((i) => !i.online).length;
+    if (app.healthyInstances === 0) {
+      state = "down";
+      statusLabel = "Down";
+    } else if (crashedCount === 0 && offlineCount === 0) {
+      state = "up";
+      statusLabel = app.totalInstances > 1 ? (app.healthyInstances + "/" + app.totalInstances + " up") : "Running";
+    } else if (app.healthyInstances < app.totalInstances) {
+      state = "partial";
+      statusLabel = app.healthyInstances + "/" + app.totalInstances + " up";
+      countBadge = app.healthyInstances + "/" + app.totalInstances;
+    } else {
+      state = "up";
+      statusLabel = "Running";
+    }
+  }
+
+  let hostLabel = "unassigned";
+  if (activeNodes.length === 1) {
+    hostLabel = activeNodes[0];
+  } else if (activeNodes.length > 1) {
+    hostLabel = activeNodes.length + " nodes";
+  } else if (dockerBacked) {
+    hostLabel = "Standby";
+  } else if (instList[0] && instList[0].nodeId) {
+    hostLabel = instList[0].nodeId;
+  }
+
+  return { state, statusLabel, hostLabel, countBadge };
+}
+
+function openAppDrawerSheet(appName) {
+  const app = findAppByName(appName);
+  if (!app) return;
+  const sheet = document.getElementById("actionSheet");
+  const tEl = document.getElementById("actionSheetTitle");
+  const sEl = document.getElementById("actionSheetSub");
+  const bEl = document.getElementById("actionSheetBody");
+  if (!sheet || !bEl) return;
+
+  const allApps = (overview && overview.apps) || [];
+  const isDocker = app.runtime === "docker";
+  const isSingleton = isSingletonApp(app);
+  const instList = Array.isArray(app.instances) ? app.instances : [];
+  const summary = getAppHealthSummary(app, allApps);
+  const openUrl = getAppOpenUrl(app);
+  const cName = app.containerName || app.name;
+  const cat = classifyAppCategory(app);
+  const port = isDocker ? (app.webPort || app.port) : app.port;
+
+  const subParts = [summary.statusLabel, cat];
+  if (app.version) subParts.push("v" + app.version);
+  if (port) subParts.push(":" + port);
+
+  if (tEl) tEl.textContent = app.displayName || app.name;
+  if (sEl) {
+    sEl.textContent = subParts.join(" \u00b7 ");
+    sEl.style.display = "block";
+  }
+
+  const layout = getDrawerLayout();
+  const appKey = getAppKey(app);
+  const isPinned = layout.pinnedApps.includes(appKey);
+  const isHidden = layout.hiddenApps.includes(appKey);
+  const overrideGroup = (layout.appGroups && layout.appGroups[appKey]) || "";
+  const defaultGroupId = inferAppGroupId(app);
+  const defaultGroupObj = layout.groups.find((g) => g.id === defaultGroupId) || DEFAULT_APP_GROUPS.find((g) => g.id === defaultGroupId);
+  const usageEntry = getDrawerUsageEntry(app.name);
+  const totalOpens = (Number(usageEntry.clicks) || 0) + (Number(usageEntry.proxyHits) || 0);
+  const lastRel = formatRelativeUsageTime(usageEntry.lastUsedAt);
+
+  let bodyHtml = "";
+  if (openUrl) {
+    bodyHtml += '<a class="app-sheet-open" href="' + esc(openUrl) + '" target="_blank" rel="noopener" onclick="recordAppLaunch(\'' + esc(app.name) + '\')">Open ' + esc(app.displayName || app.name) + ' &nearr;</a>';
+  }
+  if (app.description) {
+    bodyHtml += '<div class="app-sheet-desc">' + esc(app.description) + '</div>';
+  }
+
+  if (!app.system) {
+    const groupOpts = '<option value="auto"' + (!overrideGroup ? " selected" : "") + '>Auto (' + esc((defaultGroupObj && defaultGroupObj.name) || "Infrastructure") + ')</option>' +
+      layout.groups.map((g) => '<option value="' + esc(g.id) + '"' + (overrideGroup === g.id ? " selected" : "") + '>' + esc(g.name) + '</option>').join("");
+    bodyHtml += '<div class="app-sheet-org">' +
+      '<div class="app-sheet-org-row">' +
+        '<button type="button" class="btn-sm ' + (isPinned ? "btn-teal" : "btn-ghost") + '" onclick="togglePinApp(\'' + esc(app.name) + '\')">' + (isPinned ? "&#9733; Pinned" : "&#9734; Pin to Top Row") + '</button>' +
+        '<select class="app-sheet-group-select" aria-label="Move app to group" onchange="moveAppToGroup(\'' + esc(app.name) + '\', this.value)">' + groupOpts + '</select>' +
+        '<button type="button" class="btn-sm btn-ghost" onclick="toggleHideApp(\'' + esc(app.name) + '\')">' + (isHidden ? "Unhide" : "Hide") + '</button>' +
+      '</div>' +
+      (totalOpens > 0 ? '<div class="small app-sheet-usage">' + totalOpens + (totalOpens === 1 ? " open" : " opens") + (lastRel ? " &middot; last used " + esc(lastRel) : "") + '</div>' : '') +
+    '</div>';
+  }
+
+  let ctrlBtns = "";
+  if (!app.system && !isDocker) {
+    ctrlBtns += '<button type="button" class="btn-sm btn-ghost" onclick="closeActionSheet();appClusterAction(\'' + esc(app.name) + '\',\'restart\')">Restart</button>' +
+      '<button type="button" class="btn-sm btn-ghost" onclick="closeActionSheet();openAppPrimaryLogs(\'' + esc(app.name) + '\')">Logs</button>' +
+      '<button type="button" class="btn-sm btn-ghost" onclick="openAppActionSheet(\'' + esc(app.name) + '\')">More&hellip;</button>';
+  } else if (isDocker) {
+    const primaryNode = (instList[0] && instList[0].nodeId) || "docker-host";
+    const isUp = app.healthyInstances > 0;
+    ctrlBtns += '<button type="button" class="btn-sm ' + (isUp ? "btn-ghost" : "btn-teal") + '" onclick="closeActionSheet();appNodeDockerAction(\'' + esc(primaryNode) + '\',\'' + esc(cName) + '\',\'' + (isUp ? "restart" : "start") + '\')">' + (isUp ? "Restart" : "Start") + '</button>';
+    if (isUp) {
+      ctrlBtns += '<button type="button" class="btn-sm btn-ghost" onclick="closeActionSheet();confirmDockerToggle(\'' + esc(primaryNode) + '\',\'' + esc(cName) + '\',\'' + esc(app.displayName || cName) + '\',true)">Stop</button>';
+    }
+    ctrlBtns += '<button type="button" class="btn-sm btn-ghost" onclick="closeActionSheet();appNodeDockerLogs(\'' + esc(primaryNode) + '\',\'' + esc(cName) + '\')">Logs</button>' +
+      '<button type="button" class="btn-sm btn-ghost" onclick="openInstanceActionSheet(\'' + esc(app.name) + '\',\'' + esc(primaryNode) + '\')">Options&hellip;</button>';
+  }
+  if (ctrlBtns) {
+    bodyHtml += '<div class="app-sheet-actions">' + ctrlBtns + '</div>';
+  }
+
+  let instancesHtml = "";
+  if (isSingleton) {
+    const activeInsts = instList.filter((i) => i.state === "run");
+    const standbyInsts = instList.filter((i) => i.state !== "run");
+    instancesHtml = activeInsts.map((i) => renderAppInstanceMiniRow(app, i, false)).join("");
+    if (standbyInsts.length) {
+      instancesHtml += '<details class="app-sheet-standby"><summary>' + standbyInsts.length + ' standby nodes</summary>' +
+        standbyInsts.map((i) => renderAppInstanceMiniRow(app, i, false)).join("") +
+        '</details>';
+    }
+  } else {
+    instancesHtml = instList.map((i) => renderAppInstanceMiniRow(app, i, isDocker)).join("");
+  }
+
+  bodyHtml += '<div class="app-sheet-instances">' +
+    '<div class="app-sheet-inst-title">Hosts (' + instList.length + ')</div>' +
+    (instancesHtml || '<div class="small">No node instances registered.</div>') +
+    '</div>';
+
+  bEl.innerHTML = bodyHtml;
+  sheet.style.display = "flex";
+}
+
 function renderAppInstanceMiniRow(app, inst, isDocker) {
   const isUp = inst.state === "run";
   const port = isDocker ? (app.webPort || app.port) : (app.system ? (inst.port || app.port) : app.port);
   const url = isDocker
     ? pickNodeDirectUrl(inst, inst.directUrl, port, inst.webScheme || app.webScheme || "http")
     : pickNodeDirectUrl(inst, inst.directUrl, port, "http", app.basePath || "");
-  const statusTxt = isDocker
-    ? (inst.dockerStatus || inst.dockerState || inst.state)
-    : (isUp ? "Active" : "Standby");
+  let statusTxt = "";
+  let dotCls = "";
+  if (isDocker) {
+    statusTxt = inst.dockerStatus || inst.dockerState || inst.state;
+    dotCls = isUp ? "" : "dot-muted";
+  } else if (isUp) {
+    statusTxt = "Active";
+    dotCls = "";
+  } else if (!inst.online) {
+    statusTxt = "Offline";
+    dotCls = "dot-muted";
+  } else if (inst.enabled === false) {
+    statusTxt = "Standby";
+    dotCls = "dot-muted";
+  } else {
+    statusTxt = "Down";
+    dotCls = "dot-red-static";
+  }
   return '<div class="row" style="justify-content:space-between;padding:7px 0;border-top:1px solid rgba(148,163,184,0.1);flex-wrap:nowrap">' +
     '<div class="row" style="min-width:0;flex:1;flex-wrap:nowrap;gap:8px">' +
-      '<span class="dot-sm ' + (isUp ? "" : (isDocker ? "dot-muted" : "dot-amber")) + '"></span>' +
+      '<span class="dot-sm' + (dotCls ? " " + dotCls : "") + '"></span>' +
       '<strong class="top-proc" style="font-size:0.84rem">' + esc(inst.nodeId) + '</strong>' +
       (!isUp || isDocker ? '<span class="small top-proc">' + esc(statusTxt) + '</span>' : '') +
     '</div>' +
@@ -3472,189 +4147,272 @@ function renderAppInstanceMiniRow(app, inst, isDocker) {
   '</div>';
 }
 
-function renderAppCard(app) {
+function renderAppTile(app, allApps, opts = {}) {
   const isDocker = app.runtime === "docker";
-  const isSingleton = isSingletonApp(app);
-  const instList = Array.isArray(app.instances) ? app.instances : [];
-  const open = isOpen("app:" + app.name, false);
   const openUrl = getAppOpenUrl(app);
-  const cName = app.containerName || app.name;
   const accent = app.color || (isDocker ? "#0ea5e9" : "#3b82f6");
-  const cat = classifyAppCategory(app);
-  const isDown = !isDocker && app.healthyInstances === 0;
-  const isStoppedDocker = isDocker && app.healthyInstances === 0;
+  const title = app.displayName || app.name;
+  const { state, statusLabel, hostLabel, countBadge } = getAppHealthSummary(app, allApps);
+  const tileCls = "app-tile" +
+    (state === "down" ? " is-down" : "") +
+    (state === "stopped" ? " is-stopped" : "") +
+    (opts.inSmartRow ? " is-smart" : "");
 
-  let statusPill = "";
-  if (isDocker) {
-    const primary = instList[0] || {};
-    if (app.healthyInstances > 0) {
-      statusPill = '<span class="pill pill-green"><span class="dot-sm"></span>Running</span>';
-    } else {
-      statusPill = '<span class="pill">Stopped</span>';
+  const pinBadge = opts.pinned
+    ? '<span class="app-tile-pin" title="Pinned to Quick Launch">&#9733;</span>'
+    : "";
+
+  const iconBox = '<span class="app-tile-icon" style="--app-accent:' + esc(accent) + '">' +
+    getAppSvgIcon(app) +
+    pinBadge +
+    '<span class="app-tile-dot is-' + esc(state) + '" title="' + esc(statusLabel) + '"></span>' +
+    (countBadge ? '<span class="app-tile-count mono">' + esc(countBadge) + '</span>' : '') +
+    '</span>';
+
+  const launchEl = openUrl
+    ? '<a class="app-tile-launch" href="' + esc(openUrl) + '" target="_blank" rel="noopener" title="' + esc(title + " \u00b7 " + statusLabel) + '" onclick="recordAppLaunch(\'' + esc(app.name) + '\')" oncontextmenu="event.preventDefault();openAppDrawerSheet(\'' + esc(app.name) + '\')">' +
+        iconBox +
+        '<span class="app-tile-name">' + esc(title) + '</span>' +
+      '</a>'
+    : '<button type="button" class="app-tile-launch" onclick="recordAppLaunch(\'' + esc(app.name) + '\');openAppDrawerSheet(\'' + esc(app.name) + '\')" title="' + esc(title + " \u00b7 " + statusLabel) + '">' +
+        iconBox +
+        '<span class="app-tile-name">' + esc(title) + '</span>' +
+      '</button>';
+
+  const hostBtn = '<button type="button" class="app-tile-host" onclick="openAppDrawerSheet(\'' + esc(app.name) + '\')" aria-label="Inspect ' + esc(title) + ' on ' + esc(hostLabel) + '">' +
+    '<span class="app-tile-host-label">' + esc(hostLabel) + '</span>' +
+    '</button>';
+
+  return '<article class="' + tileCls + '" data-app-name="' + esc(app.name) + '">' + launchEl + hostBtn + '</article>';
+}
+
+function renderSmartTopRow(allApps) {
+  const layout = getDrawerLayout();
+  if (!layout.smartRowEnabled) return "";
+  const limit = layout.smartRowLimit || 6;
+  const hiddenSet = new Set(layout.hiddenApps);
+  const pinnedOrder = layout.pinnedApps;
+  const eligible = (allApps || []).filter((a) => !a.system && !hiddenSet.has(getAppKey(a)));
+  if (!eligible.length) return "";
+
+  const appByKey = new Map(eligible.map((a) => [getAppKey(a), a]));
+  const selected = [];
+  const usedKeys = new Set();
+
+  for (const pk of pinnedOrder) {
+    if (selected.length >= limit) break;
+    const app = appByKey.get(pk);
+    if (!app || usedKeys.has(pk)) continue;
+    usedKeys.add(pk);
+    selected.push({ app, pinned: true });
+  }
+
+  const frequent = eligible
+    .filter((a) => !usedKeys.has(getAppKey(a)))
+    .map((a) => {
+      const u = getDrawerUsageEntry(a.name);
+      const opens = (Number(u.clicks) || 0) + (Number(u.proxyHits) || 0);
+      return { app: a, opens, score: getDrawerScore(a.name), lastUsedAt: u.lastUsedAt || "" };
+    })
+    .filter((x) => x.opens > 0)
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (b.lastUsedAt !== a.lastUsedAt) return String(b.lastUsedAt).localeCompare(String(a.lastUsedAt));
+      const ha = a.app.healthyInstances > 0 ? 0 : 1;
+      const hb = b.app.healthyInstances > 0 ? 0 : 1;
+      if (ha !== hb) return ha - hb;
+      return String(a.app.displayName || a.app.name).localeCompare(String(b.app.displayName || b.app.name));
+    });
+
+  let frequentCount = 0;
+  for (const item of frequent) {
+    if (selected.length >= limit) break;
+    const k = getAppKey(item.app);
+    usedKeys.add(k);
+    selected.push({ app: item.app, pinned: false });
+    frequentCount += 1;
+  }
+
+  let suggestedCount = 0;
+  if (selected.length < Math.min(4, limit)) {
+    for (const fk of SMART_ROW_FALLBACK_ORDER) {
+      if (selected.length >= Math.min(4, limit)) break;
+      const app = appByKey.get(fk);
+      if (!app || usedKeys.has(fk) || app.healthyInstances === 0) continue;
+      usedKeys.add(fk);
+      selected.push({ app, pinned: false });
+      suggestedCount += 1;
     }
-  } else if (isSingleton) {
-    const activeInst = instList.find((i) => i.state === "run");
-    if (activeInst) {
-      statusPill = '<span class="pill pill-green"><span class="dot-sm"></span>Active</span>';
-    } else {
-      statusPill = '<span class="pill pill-red"><span class="dot-sm dot-red-static"></span>Down</span>';
-    }
-  } else {
-    if (app.healthyInstances === 0) {
-      statusPill = '<span class="pill pill-red"><span class="dot-sm dot-red-static"></span>0/' + esc(app.totalInstances) + '</span>';
-    } else if (app.healthyInstances < app.totalInstances) {
-      statusPill = '<span class="pill pill-amber"><span class="dot-sm dot-amber"></span>' + esc(app.healthyInstances) + '/' + esc(app.totalInstances) + '</span>';
-    } else {
-      statusPill = '<span class="pill pill-green"><span class="dot-sm"></span>' + esc(app.healthyInstances) + '/' + esc(app.totalInstances) + '</span>';
+    for (const app of eligible) {
+      if (selected.length >= Math.min(4, limit)) break;
+      const k = getAppKey(app);
+      if (usedKeys.has(k) || app.healthyInstances === 0) continue;
+      usedKeys.add(k);
+      selected.push({ app, pinned: false });
+      suggestedCount += 1;
     }
   }
 
-  const activeNodes = instList.filter((i) => i.state === "run").map((i) => i.nodeId);
-  const hostChip = activeNodes.length
-    ? (activeNodes.length === 1 ? activeNodes[0] : activeNodes.length + " nodes")
-    : ((instList[0] && instList[0].nodeId) || "unassigned");
-  const portChip = (isDocker ? (app.webPort || app.port) : app.port) ? (":" + (isDocker ? (app.webPort || app.port) : app.port)) : null;
+  if (!selected.length) return "";
+  const metaParts = [];
+  if (pinnedOrder.length) metaParts.push(pinnedOrder.length + " pinned");
+  if (frequentCount > 0) metaParts.push("auto-ranked");
+  else if (suggestedCount > 0) metaParts.push("learns from your launches");
 
-  let actionsRight = '<div class="row" style="gap:6px">';
-  if (!app.system && !isDocker) {
-    actionsRight += '<button type="button" class="btn-sm btn-ghost" onclick="appClusterAction(\'' + esc(app.name) + '\',\'restart\')">Restart</button>' +
-      '<button type="button" class="btn-sm btn-ghost" onclick="openAppPrimaryLogs(\'' + esc(app.name) + '\')">Logs</button>';
-  } else if (isDocker) {
-    const primaryNode = (instList[0] && instList[0].nodeId) || "docker-host";
-    const isUp = app.healthyInstances > 0;
-    actionsRight += '<button type="button" class="btn-sm ' + (isUp ? "btn-ghost" : "btn-teal") + '" onclick="confirmDockerToggle(\'' + esc(primaryNode) + '\',\'' + esc(cName) + '\',\'' + esc(app.displayName || cName) + '\',' + (isUp ? "true" : "false") + ')">' + (isUp ? "Restart" : "Start") + '</button>' +
-      '<button type="button" class="btn-sm btn-ghost" onclick="appNodeDockerLogs(\'' + esc(primaryNode) + '\',\'' + esc(cName) + '\')">Logs</button>';
-  }
-  actionsRight += '<button type="button" class="btn-sm btn-ghost" onclick="toggleOpen(\'app:' + esc(app.name) + '\')">' + instList.length + ' ' + (open ? "&#9652;" : "&#9662;") + '</button>';
-  if (!app.system && !isDocker) {
-    actionsRight += '<button type="button" class="btn-sm btn-ghost" aria-label="App options" onclick="openAppActionSheet(\'' + esc(app.name) + '\')">&ctdot;</button>';
-  } else if (isDocker) {
-    const pNode = (instList[0] && instList[0].nodeId) || "docker-host";
-    actionsRight += '<button type="button" class="btn-sm btn-ghost" aria-label="Container options" onclick="openInstanceActionSheet(\'' + esc(app.name) + '\',\'' + esc(pNode) + '\')">&ctdot;</button>';
-  }
-  actionsRight += '</div>';
-
-  let expandedBody = "";
-  if (open) {
-    let instancesHtml = "";
-    if (isSingleton) {
-      const activeInsts = instList.filter((i) => i.state === "run");
-      const standbyInsts = instList.filter((i) => i.state !== "run");
-      const standbyOpen = isOpen("app:standby:" + app.name, false);
-      instancesHtml = activeInsts.map((i) => renderAppInstanceMiniRow(app, i, false)).join("") +
-        (standbyInsts.length
-          ? '<div style="margin-top:6px">' +
-              '<button type="button" class="btn-sm btn-ghost" style="width:100%;justify-content:space-between" onclick="toggleOpen(\'app:standby:' + esc(app.name) + '\')">' +
-                '<span>' + standbyInsts.length + ' standby nodes</span><span>' + (standbyOpen ? "&#9652;" : "&#9662;") + '</span>' +
-              '</button>' +
-              (standbyOpen ? '<div style="margin-top:4px">' + standbyInsts.map((i) => renderAppInstanceMiniRow(app, i, false)).join("") + '</div>' : '') +
-            '</div>'
-          : '');
-    } else {
-      instancesHtml = instList.map((i) => renderAppInstanceMiniRow(app, i, isDocker)).join("");
-    }
-    expandedBody = '<div class="app-card-instances">' + (instancesHtml || '<div class="small" style="padding:6px 0">No node instances registered.</div>') + '</div>';
-  }
-
-  const descText = app.description || (isDocker ? (app.dockerImage || "Docker service") : "Pocket Cloud hosted service");
-  return '<article class="app-card' + (isDown ? " is-down" : "") + (isStoppedDocker ? " is-stopped" : "") + '" style="--app-accent:' + esc(accent) + '">' +
-    '<div class="app-card-head">' +
-      '<div class="row" style="gap:11px;min-width:0;flex:1;flex-wrap:nowrap">' +
-        '<div class="app-badge" style="--app-accent:' + esc(accent) + '">' + getAppSvgIcon(app) + '</div>' +
-        '<div style="min-width:0;flex:1">' +
-          '<div class="app-card-title">' + esc(app.displayName || app.name) + '</div>' +
-          '<div class="app-card-sub">' + esc(cat) + (app.version ? ' &middot; v' + esc(app.version) : '') + '</div>' +
-        '</div>' +
+  return '<section class="app-smart-dock" aria-label="Quick Launch">' +
+    '<div class="app-smart-dock-head">' +
+      '<div class="app-smart-dock-title-wrap">' +
+        '<span class="app-smart-dock-title">Quick Launch</span>' +
+        (metaParts.length ? '<span class="app-smart-dock-meta">' + esc(metaParts.join(" \u00b7 ")) + '</span>' : '') +
       '</div>' +
-      statusPill +
+      '<button type="button" class="btn-sm btn-ghost app-smart-dock-edit" onclick="openDrawerCustomizeSheet()">Edit</button>' +
     '</div>' +
-    '<div class="app-card-desc">' + esc(descText) + '</div>' +
-    '<div class="app-card-meta">' +
-      '<span class="app-chip-tag">' + esc(hostChip) + '</span>' +
-      (portChip ? '<span class="app-chip-tag mono">' + esc(portChip) + '</span>' : '') +
-      (app.routePrefix && !app.system ? '<span class="app-chip-tag mono">' + esc(app.routePrefix) + '</span>' : '') +
-      (isDocker ? '<span class="app-chip-tag">docker</span>' : (isSingleton ? '<span class="app-chip-tag">HA singleton</span>' : '')) +
+    '<div class="app-smart-dock-row" data-hscroll="apps-smart-dock">' +
+      selected.map((s) => renderAppTile(s.app, allApps, { inSmartRow: true, pinned: s.pinned })).join("") +
     '</div>' +
-    '<div class="app-card-actions">' +
-      (openUrl ? '<a class="app-open-cta" href="' + esc(openUrl) + '" target="_blank" rel="noopener">Open &nearr;</a>' : '<span class="small">' + (isSingleton ? 'HA Standby' : (app.system ? 'Core' : 'Offline')) + '</span>') +
-      actionsRight +
-    '</div>' +
-    expandedBody +
-  '</article>';
+  '</section>';
 }
 
 function renderAppsCardsHtml() {
   const apps = (overview && overview.apps) || [];
   const f = appsUi.filter || "all";
   const q = String(appsUi.query || "").trim().toLowerCase();
+  const layout = getDrawerLayout();
+  const hiddenSet = new Set(layout.hiddenApps);
 
   const matchQuery = (a) => {
     if (!q) return true;
+    const grp = layout.groups.find((g) => g.id === getEffectiveAppGroupId(a, layout));
     const hay = [
       a.name,
       a.displayName,
       a.description,
       a.routePrefix,
-      classifyAppCategory(a),
+      grp ? grp.name : classifyAppCategory(a),
       ...(a.instances || []).map((i) => i.nodeId),
     ].join(" ").toLowerCase();
     return hay.includes(q);
   };
 
-  const hostedAll = apps.filter((a) => a.runtime !== "docker" && matchQuery(a));
-  const webApps = hostedAll.filter((a) => !a.system && !isSingletonApp(a)).slice().sort((a, b) => {
-    const ra = a.healthyInstances > 0 ? 0 : 1;
-    const rb = b.healthyInstances > 0 ? 0 : 1;
-    if (ra !== rb) return ra - rb;
-    return String(a.displayName || a.name).localeCompare(String(b.displayName || b.name));
-  });
-  const singletons = hostedAll.filter((a) => !a.system && isSingletonApp(a));
-  const coreApps = hostedAll.filter((a) => a.system);
-  const dockerAll = apps.filter((a) => a.runtime === "docker" && matchQuery(a));
-  const runningDocker = dockerAll.filter((a) => a.healthyInstances > 0);
-  const stoppedDocker = dockerAll.filter((a) => a.healthyInstances === 0);
-
-  let html = "";
-  if (f === "all" || f === "hosted") {
-    html += '<div class="apps-section-head"><div class="apps-section-title">Cluster Web Apps <span class="apps-section-count">' + webApps.length + '</span></div><div class="small hide-mobile">Reverse-proxied across HA VIP</div></div>';
-    html += webApps.length
-      ? '<div class="apps-card-grid">' + webApps.map(renderAppCard).join("") + '</div>'
-      : '<div class="card" style="margin-bottom:14px"><div class="small">No matching cluster web apps.</div></div>';
-  }
-
-  if ((f === "all" || f === "hosted" || f === "singletons") && singletons.length) {
-    html += '<div class="apps-section-head"><div class="apps-section-title">HA Smart-Home Singletons <span class="apps-section-count">' + singletons.length + '</span></div><div class="small hide-mobile">1 active leader + warm standbys</div></div>';
-    html += '<div class="apps-card-grid">' + singletons.map(renderAppCard).join("") + '</div>';
-  }
-
-  if (f === "all" || f === "docker") {
-    html += '<div class="apps-section-head"><div class="apps-section-title">Docker Services <span class="apps-section-count">' + runningDocker.length + '/' + dockerAll.length + ' up</span></div><div class="small hide-mobile">Auto-discovered containers</div></div>';
-    if (runningDocker.length) {
-      html += '<div class="apps-card-grid">' + runningDocker.map(renderAppCard).join("") + '</div>';
-    } else if (f === "docker" && !stoppedDocker.length) {
-      html += '<div class="card" style="margin-bottom:14px"><div class="small">No Docker containers found.</div></div>';
-    }
-    if (stoppedDocker.length) {
-      html += '<details class="card drawer-card" style="margin-bottom:14px"' + (isOpen("apps:docker-stopped", runningDocker.length === 0 || f === "docker") ? " open" : "") + ' ontoggle="setOpen(\'apps:docker-stopped\', this.open)">' +
-        '<summary><span>Stopped &amp; Standby Containers (' + stoppedDocker.length + ')</span><span class="small">&#9662;</span></summary>' +
-        '<div class="apps-card-grid" style="margin:12px 0 0">' + stoppedDocker.map(renderAppCard).join("") + '</div>' +
-      '</details>';
-    }
-  }
+  const smartDockHtml = (f === "all" && !q) ? renderSmartTopRow(apps) : "";
 
   if (f === "attention") {
-    const attentionApps = [...hostedAll, ...dockerAll].filter((a) => !a.system && a.healthyInstances === 0);
-    html = '<div class="apps-section-head"><div class="apps-section-title">Needs Attention / Stopped <span class="apps-section-count">' + attentionApps.length + '</span></div></div>' +
+    const attentionApps = apps.filter((a) => matchQuery(a) && isAppEffectivelyDown(a, apps));
+    return '<div class="app-drawer-section-head"><span class="app-drawer-section-title">Stopped / Issues</span><span class="app-drawer-section-count">' + attentionApps.length + '</span></div>' +
       (attentionApps.length
-        ? '<div class="apps-card-grid">' + attentionApps.map(renderAppCard).join("") + '</div>'
-        : '<div class="card"><div class="small" style="color:#86efac">Every service and app in the cluster is healthy.</div></div>');
+        ? '<div class="app-drawer-grid">' + attentionApps.map((a) => renderAppTile(a, apps)).join("") + '</div>'
+        : '<div class="card"><div class="small" style="color:#86efac">All apps and services are healthy.</div></div>');
+  }
+
+  const coreApps = apps.filter((a) => a.runtime !== "docker" && a.system && matchQuery(a));
+  const userVisible = apps.filter((a) => {
+    if (a.system) return false;
+    if (f === "hosted" && a.runtime === "docker") return false;
+    if (f === "docker" && a.runtime !== "docker") return false;
+    if (!matchQuery(a)) return false;
+    if (!q && hiddenSet.has(getAppKey(a))) return false;
+    return true;
+  });
+  const hiddenAppsList = apps.filter((a) => !a.system && hiddenSet.has(getAppKey(a)) && matchQuery(a));
+
+  const sortDrawerApps = (list) => list.slice().sort((a, b) => {
+    const ra = isAppEffectivelyDown(a, apps) ? 1 : 0;
+    const rb = isAppEffectivelyDown(b, apps) ? 1 : 0;
+    if (ra !== rb) return ra - rb;
+    const sa = getDrawerScore(a.name);
+    const sb = getDrawerScore(b.name);
+    if (sa !== sb) return sb - sa;
+    return String(a.displayName || a.name).localeCompare(String(b.displayName || b.name));
+  });
+
+  let html = smartDockHtml;
+
+  if (layout.viewMode === "grouped") {
+    const buckets = new Map(layout.groups.map((g) => [g.id, []]));
+    for (const app of userVisible) {
+      const gid = getEffectiveAppGroupId(app, layout);
+      if (!buckets.has(gid)) buckets.set(gid, []);
+      buckets.get(gid).push(app);
+    }
+
+    let renderedGroupCount = 0;
+    for (const grp of layout.groups) {
+      const items = sortDrawerApps(buckets.get(grp.id) || []);
+      if (!items.length) continue;
+      renderedGroupCount += 1;
+      const hasDown = items.some((a) => isAppEffectivelyDown(a, apps));
+      const openAttr = (q || !grp.collapsed) ? " open" : "";
+      html += '<details class="app-group-fold"' + openAttr + ' ontoggle="toggleGroupCollapsed(\'' + esc(grp.id) + '\', this.open)">' +
+        '<summary class="app-group-summary">' +
+          '<span class="app-group-title-wrap">' +
+            '<span class="app-drawer-section-title">' + esc(grp.name) + '</span>' +
+            (hasDown ? '<span class="app-group-issue-dot" title="Contains stopped or degraded apps"></span>' : '') +
+          '</span>' +
+          '<span class="app-group-right">' +
+            '<span class="app-drawer-section-count">' + items.length + '</span>' +
+            '<span class="app-group-chevron">&#9662;</span>' +
+          '</span>' +
+        '</summary>' +
+        '<div class="app-drawer-grid app-group-grid">' + items.map((a) => renderAppTile(a, apps)).join("") + '</div>' +
+      '</details>';
+    }
+
+    if (!renderedGroupCount) {
+      html += '<div class="card" style="margin-bottom:14px"><div class="small">No matching apps.</div></div>';
+    }
+  } else {
+    const hostedAll = userVisible.filter((a) => a.runtime !== "docker");
+    const webApps = sortDrawerApps(hostedAll.filter((a) => !isSingletonApp(a)));
+    const singletons = hostedAll.filter((a) => isSingletonApp(a));
+    const dockerAll = userVisible.filter((a) => a.runtime === "docker");
+    const runningDocker = dockerAll.filter((a) => a.healthyInstances > 0).slice().sort((a, b) => {
+      const wa = pickDockerAppUrl(a) ? 0 : 1;
+      const wb = pickDockerAppUrl(b) ? 0 : 1;
+      if (wa !== wb) return wa - wb;
+      return String(a.displayName || a.name).localeCompare(String(b.displayName || b.name));
+    });
+    const stoppedDocker = dockerAll.filter((a) => a.healthyInstances === 0);
+
+    if (f === "all" || f === "hosted") {
+      html += '<div class="app-drawer-section-head"><span class="app-drawer-section-title">Apps</span><span class="app-drawer-section-count">' + webApps.length + '</span></div>';
+      html += webApps.length
+        ? '<div class="app-drawer-grid">' + webApps.map((a) => renderAppTile(a, apps)).join("") + '</div>'
+        : '<div class="card" style="margin-bottom:14px"><div class="small">No matching apps.</div></div>';
+    }
+
+    if (f === "all" || f === "docker") {
+      html += '<div class="app-drawer-section-head"><span class="app-drawer-section-title">Docker</span><span class="app-drawer-section-count">' + runningDocker.length + '/' + dockerAll.length + '</span></div>';
+      if (runningDocker.length) {
+        html += '<div class="app-drawer-grid">' + runningDocker.map((a) => renderAppTile(a, apps)).join("") + '</div>';
+      } else if (f === "docker" && !stoppedDocker.length) {
+        html += '<div class="card" style="margin-bottom:14px"><div class="small">No Docker containers found.</div></div>';
+      }
+      if (stoppedDocker.length) {
+        html += '<details class="app-drawer-fold"' + (isOpen("apps:docker-stopped", runningDocker.length === 0 || f === "docker") ? " open" : "") + ' ontoggle="setOpen(\'apps:docker-stopped\', this.open)">' +
+          '<summary><span>Stopped Containers (' + stoppedDocker.length + ')</span><span class="small">&#9662;</span></summary>' +
+          '<div class="app-drawer-grid app-drawer-grid-sub">' + stoppedDocker.map((a) => renderAppTile(a, apps)).join("") + '</div>' +
+        '</details>';
+      }
+    }
+
+    if ((f === "all" || f === "hosted" || f === "singletons") && singletons.length) {
+      html += '<div class="app-drawer-section-head"><span class="app-drawer-section-title">HA Singletons</span><span class="app-drawer-section-count">' + singletons.length + '</span></div>';
+      html += '<div class="app-drawer-grid">' + singletons.map((a) => renderAppTile(a, apps)).join("") + '</div>';
+    }
   }
 
   if ((f === "all" || f === "hosted") && coreApps.length) {
-    html += '<div class="desktop-only">' +
-      '<div class="apps-section-head"><div class="apps-section-title">System Core <span class="apps-section-count">' + coreApps.length + '</span></div></div>' +
-      '<div class="apps-card-grid">' + coreApps.map(renderAppCard).join("") + '</div>' +
-    '</div>';
+    html += '<details class="app-drawer-fold"' + (isOpen("apps:core", false) ? " open" : "") + ' ontoggle="setOpen(\'apps:core\', this.open)">' +
+      '<summary><span>System Core (' + coreApps.length + ')</span><span class="small">&#9662;</span></summary>' +
+      '<div class="app-drawer-grid app-drawer-grid-sub">' + coreApps.map((a) => renderAppTile(a, apps)).join("") + '</div>' +
+    '</details>';
+  }
+
+  if (!q && hiddenAppsList.length) {
+    html += '<details class="app-drawer-fold"' + (isOpen("apps:hidden", false) ? " open" : "") + ' ontoggle="setOpen(\'apps:hidden\', this.open)">' +
+      '<summary><span>Hidden Apps (' + hiddenAppsList.length + ')</span><span class="small">&#9662;</span></summary>' +
+      '<div class="app-drawer-grid app-drawer-grid-sub">' + hiddenAppsList.map((a) => renderAppTile(a, apps)).join("") + '</div>' +
+    '</details>';
   }
 
   return html || '<div class="card"><div class="small">No apps match this filter.</div></div>';
@@ -3666,43 +4424,40 @@ function renderApps() {
   const userHosted = apps.filter((a) => a.runtime !== "docker" && !a.system);
   const dockerApps = apps.filter((a) => a.runtime === "docker");
   const allUser = [...userHosted, ...dockerApps];
-  const runningApps = allUser.filter((a) => a.healthyInstances > 0);
-  const downApps = allUser.filter((a) => a.healthyInstances === 0);
-  const totalUpInst = allUser.reduce((sum, a) => sum + (a.healthyInstances || 0), 0);
-  const webReadyCount = allUser.filter((a) => Boolean(getAppOpenUrl(a))).length;
+  const runningApps = allUser.filter((a) => !isAppEffectivelyDown(a, apps));
+  const downApps = allUser.filter((a) => isAppEffectivelyDown(a, apps));
   const f = appsUi.filter || "all";
+  const layout = getDrawerLayout();
   const hasLogOut = Boolean(lastAppsOut && lastAppsOut !== "Ready." && lastAppsOut !== "Cleared.");
 
-  const heroBar = '<div class="apps-hero">' +
-    '<div class="row" style="justify-content:space-between;align-items:flex-start">' +
-      '<div>' +
-        '<h2 style="font-size:1.25rem">Cluster App Studio</h2>' +
-        '<div class="sub">Launch hosted web apps, manage HA singletons, and control Docker containers across ' + nodes.length + ' online nodes.</div>' +
-      '</div>' +
-      '<div class="row">' +
-        '<button type="button" class="btn-sm ' + (hasLogOut ? "btn-primary" : "btn-ghost") + '" onclick="openLogsSheet(\'App output\', lastAppsOut)">Logs</button>' +
-        '<button type="button" class="btn-sm btn-teal" onclick="toggleOpen(\'apps:deploy\')">' + (isOpen("apps:deploy") ? "Close" : "+ Deploy App") + '</button>' +
-      '</div>' +
-    '</div>' +
-    '<div class="apps-kpi-row">' +
-      '<div class="apps-kpi"><div class="label">Running</div><div class="val num" style="color:#86efac">' + runningApps.length + '<span class="small"> / ' + allUser.length + '</span></div></div>' +
-      '<div class="apps-kpi"><div class="label">Live Instances</div><div class="val num">' + totalUpInst + '</div></div>' +
-      '<div class="apps-kpi"><div class="label">Web UIs Ready</div><div class="val num" style="color:#7dd3fc">' + webReadyCount + '</div></div>' +
-      '<div class="apps-kpi"><div class="label">Stopped / Idle</div><div class="val num" style="color:' + (downApps.length ? "#fde68a" : "#86efac") + '">' + downApps.length + '</div></div>' +
-    '</div>' +
-  '</div>';
+  const healthPill = downApps.length > 0
+    ? '<button type="button" class="pill pill-amber app-drawer-health" onclick="setAppsFilter(\'attention\')">' + runningApps.length + '/' + allUser.length + '<span class="hide-mobile"> up &middot; ' + downApps.length + ' down</span><span class="mobile-only">&nbsp;&middot;&nbsp;' + downApps.length + '!</span></button>'
+    : '<span class="pill pill-green app-drawer-health"><span class="dot-sm"></span>' + runningApps.length + '/' + allUser.length + '<span class="hide-mobile"> up</span></span>';
 
-  const toolbar = '<div class="apps-toolbar">' +
+  const topBar = '<div class="app-drawer-head">' +
     '<div class="apps-search-wrap">' +
       '<span class="apps-search-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg></span>' +
-      '<input id="appSearchInput" class="apps-search-input" placeholder="Search apps, nodes, routes..." value="' + esc(appsUi.query || "") + '" oninput="onAppSearchInput(this.value)" />' +
+      '<input id="appSearchInput" class="apps-search-input" aria-label="Search apps or hosts" placeholder="Search apps or hosts..." value="' + esc(appsUi.query || "") + '" oninput="onAppSearchInput(this.value)" />' +
       '<button id="appsSearchClear" type="button" class="apps-search-clear" style="display:' + (appsUi.query ? "inline-flex" : "none") + '" onclick="clearAppSearch()" aria-label="Clear search">&times;</button>' +
     '</div>' +
-    '<div class="seg-bar">' +
+    '<div class="app-drawer-head-actions">' +
+      healthPill +
+      (hasLogOut ? '<button type="button" class="btn-sm btn-primary app-head-btn" onclick="openLogsSheet(\'App output\', lastAppsOut)">Output</button>' : '') +
+      '<button type="button" class="btn-sm btn-ghost app-head-btn" onclick="openDrawerCustomizeSheet()" aria-label="Customize app drawer" title="Customize app drawer"><span class="hide-mobile">Customize</span><span class="mobile-only" aria-hidden="true">&#9881;</span></button>' +
+      '<button type="button" class="btn-sm btn-teal app-head-btn" onclick="toggleOpen(\'apps:deploy\')" aria-label="' + (isOpen("apps:deploy") ? "Close deploy panel" : "Deploy app") + '">' + (isOpen("apps:deploy") ? "Close" : '+<span class="hide-mobile"> Deploy</span>') + '</button>' +
+    '</div>' +
+  '</div>' +
+  '<div class="app-drawer-controls-bar">' +
+    '<div class="app-drawer-filters">' +
       '<button type="button" class="seg-btn ' + (f === "all" ? "active" : "") + '" onclick="setAppsFilter(\'all\')">All (' + allUser.length + ')</button>' +
-      '<button type="button" class="seg-btn ' + (f === "hosted" ? "active" : "") + '" onclick="setAppsFilter(\'hosted\')">Web Apps (' + userHosted.length + ')</button>' +
+      '<button type="button" class="seg-btn ' + (f === "hosted" ? "active" : "") + '" onclick="setAppsFilter(\'hosted\')">Apps (' + userHosted.length + ')</button>' +
       '<button type="button" class="seg-btn ' + (f === "docker" ? "active" : "") + '" onclick="setAppsFilter(\'docker\')">Docker (' + dockerApps.length + ')</button>' +
-      '<button type="button" class="seg-btn ' + (f === "attention" ? "active" : "") + '" onclick="setAppsFilter(\'attention\')">Stopped (' + downApps.length + ')</button>' +
+      '<button type="button" class="seg-btn ' + (f === "attention" ? "active" : "") + (downApps.length ? " has-issues" : "") + '" onclick="setAppsFilter(\'attention\')">Issues (' + downApps.length + ')</button>' +
+      '<button type="button" class="seg-btn mobile-only app-view-pill" onclick="setAppsViewMode(\'' + (layout.viewMode === "grouped" ? "runtime" : "grouped") + '\')" aria-label="Toggle Grouped or Runtime layout">' + (layout.viewMode === "grouped" ? "Grouped" : "Runtime") + ' &#8645;</button>' +
+    '</div>' +
+    '<div class="app-view-toggle desktop-only" role="group" aria-label="App layout view">' +
+      '<button type="button" class="seg-btn ' + (layout.viewMode === "grouped" ? "active" : "") + '" onclick="setAppsViewMode(\'grouped\')">Grouped</button>' +
+      '<button type="button" class="seg-btn ' + (layout.viewMode === "runtime" ? "active" : "") + '" onclick="setAppsViewMode(\'runtime\')">Runtime</button>' +
     '</div>' +
   '</div>';
 
@@ -3733,14 +4488,39 @@ function renderApps() {
       '</div>'
     : "";
 
-  return heroBar + toolbar + deployDrawer + '<div id="appsCardsWrap">' + renderAppsCardsHtml() + '</div>';
+  return topBar + deployDrawer + '<div id="appsCardsWrap">' + renderAppsCardsHtml() + '</div>';
 }
 
 function renderNodeDetails(nodeId) {
   const d = selectedDetails;
   if (!d || d.nodeId !== nodeId) return '<div class="card">Loading ' + esc(nodeId) + '...</div>';
   if (!d.online || !d.status) {
-    return '<div class="card"><button onclick="goBackFromNode()" class="btn-sm" style="margin-bottom:12px">&lsaquo; Back</button><h2>' + esc(nodeId) + '</h2><div class="small" style="color:#fca5a5;margin-top:4px">Offline: ' + esc(d.error || "unreachable") + '</div></div>';
+    const ovNode = ((overview && overview.nodes) || []).find((x) => x.nodeId === nodeId);
+    const isEp = Boolean(d.isEndpoint || isEndpointNode(d.peer) || isEndpointNode(ovNode));
+    if (isEp) {
+      const peer = d.peer || ovNode || {};
+      const model = peer.osModel || peer.model || peer.osName || peer.platform || "Mobile Endpoint";
+      const roles = Array.isArray(peer.roles) && peer.roles.length ? peer.roles.join(", ") : "endpoint";
+      const caps = Array.isArray(peer.capabilities) && peer.capabilities.length ? peer.capabilities.join(", ") : "—";
+      return '<div class="card">' +
+        '<button type="button" onclick="goBackFromNode()" class="btn-sm btn-ghost ep-back-btn">&lsaquo; Back</button>' +
+        '<div class="row ep-detail-head">' +
+          '<span class="dot-sm dot-sleep"></span>' +
+          '<h2>' + esc(nodeId) + '</h2>' +
+          '<span class="pill pill-sleep">Asleep</span>' +
+        '</div>' +
+        '<div class="small sleep-note">Battery-powered user endpoint &mdash; currently asleep / not actively in use to preserve battery. Cloud workloads and alerts stay off this device.</div>' +
+        '<div class="mob-kv-grid ep-detail-meta">' +
+          '<div><div class="label">Device</div><div class="small">' + esc(model) + '</div></div>' +
+          '<div><div class="label">Roles</div><div class="small">' + esc(roles) + '</div></div>' +
+          '<div><div class="label">LAN IP</div><div class="small mono">' + esc(peer.lanIp || "—") + '</div></div>' +
+          '<div><div class="label">Tailscale</div><div class="small mono">' + esc(peer.tailscaleIp || "—") + '</div></div>' +
+          '<div><div class="label">Power Mode</div><div class="small">' + esc(peer.powerMode || "battery-mobile") + '</div></div>' +
+          '<div><div class="label">Capabilities</div><div class="small">' + esc(caps) + '</div></div>' +
+        '</div>' +
+      '</div>';
+    }
+    return '<div class="card"><button type="button" onclick="goBackFromNode()" class="btn-sm ep-back-btn">&lsaquo; Back</button><h2>' + esc(nodeId) + '</h2><div class="small" style="color:#fca5a5;margin-top:4px">Offline: ' + esc(d.error || "unreachable") + '</div></div>';
   }
 
   const s = d.status;
@@ -3952,30 +4732,42 @@ function renderMesh() {
 
   const meshRows = nodes.map((n) => {
     const isAndroid = (n.platform || ((n.nodeId || "").startsWith("android-") ? "android" : "linux")) === "android";
+    const isEp = isEndpointNode(n);
+    const meshDotCls = n.online ? "" : (isEp ? "dot-sleep" : "dot-red-static");
+    const roleCell = isEp
+      ? (n.online ? '<span class="pill pill-purple">VIP Input</span>' : '<span class="pill pill-sleep">Asleep</span>')
+      : (n.isLeader ? '<span class="pill pill-amber">Leader</span>' : (n.online ? '<span class="small">Standby</span>' : '<span class="pill pill-red">Offline</span>'));
     const brCell = isAndroid
-      ? (n.bridge && n.bridge.available ? ("v" + esc(n.bridge.version) + " · " + (n.btPeerCount || 0) + " BT") : "offline")
+      ? (n.bridge && n.bridge.available ? ("v" + esc(n.bridge.version) + " · " + (n.btPeerCount || 0) + " BT") : (isEp && !n.online ? "asleep" : "offline"))
       : (renderCapPills(n) || esc(n.platform || "linux"));
     return '<tr class="clickable" onclick="goHash(\'#node/' + encodeURIComponent(n.nodeId) + '\')">' +
-      '<td><span class="dot-sm ' + (n.online ? "" : "dot-red-static") + '" style="margin-right:6px"></span><strong>' + esc(n.nodeId) + '</strong></td>' +
-      '<td>' + (n.isLeader ? '<span class="pill pill-amber">Leader</span>' : (n.online ? '<span class="small">Standby</span>' : '<span class="pill pill-red">Offline</span>')) + '</td>' +
+      '<td><span class="dot-sm ' + meshDotCls + '" style="margin-right:6px"></span><strong>' + esc(n.nodeId) + '</strong></td>' +
+      '<td>' + roleCell + '</td>' +
       '<td class="mono">' + esc(n.lanIp || "—") + '</td>' +
       '<td class="mono">' + esc(n.tailscaleIp || "—") + '</td>' +
       '<td class="mono">' + esc(n.hostname || "—") + '</td>' +
       '<td>' + brCell + '</td></tr>';
   }).join("");
 
-  const meshMob = nodes.map((n) =>
-    '<div class="list-row clickable" onclick="goHash(\'#node/' + encodeURIComponent(n.nodeId) + '\')">' +
+  const meshMob = nodes.map((n) => {
+    const isEp = isEndpointNode(n);
+    const meshDotCls = n.online ? "" : (isEp ? "dot-sleep" : "dot-red-static");
+    const rightCell = isEp
+      ? (n.online ? '<span class="pill pill-purple">VIP Input</span>' : '<span class="pill pill-sleep">Asleep</span>')
+      : (n.isLeader ? '<span class="pill pill-amber">Leader</span>' : (!n.online ? '<span class="pill pill-red">Offline</span>' : '<span class="small mono">' + esc(n.tailscaleIp || n.lanIp || "—") + '</span>'));
+    return '<div class="list-row clickable" onclick="goHash(\'#node/' + encodeURIComponent(n.nodeId) + '\')">' +
       '<div class="row" style="justify-content:space-between;flex-wrap:nowrap">' +
-        '<div class="row" style="gap:7px;min-width:0;flex:1"><span class="dot-sm ' + (n.online ? "" : "dot-red-static") + '"></span><strong>' + esc(n.nodeId) + '</strong></div>' +
-        (n.isLeader ? '<span class="pill pill-amber">Leader</span>' : (!n.online ? '<span class="pill pill-red">Offline</span>' : '<span class="small mono">' + esc(n.tailscaleIp || n.lanIp || "—") + '</span>')) +
+        '<div class="row" style="gap:7px;min-width:0;flex:1"><span class="dot-sm ' + meshDotCls + '"></span><strong>' + esc(n.nodeId) + '</strong></div>' +
+        rightCell +
       '</div>' +
       '<div class="small mono" style="margin-top:3px">LAN ' + esc(n.lanIp || "—") + (n.tailscaleIp ? " · TS " + esc(n.tailscaleIp) : "") + '</div>' +
-    '</div>'
-  ).join("");
+    '</div>';
+  }).join("");
 
   const singletonNames = new Set(["node-red", "zigbee2mqtt", "mosquitto"]);
-  const androidNodes = nodes.filter((n) => (n.platform || ((n.nodeId || "").startsWith("android-") ? "android" : "linux")) === "android");
+  const androidNodes = nodes.filter(
+    (n) => !isEndpointNode(n) && (n.platform || ((n.nodeId || "").startsWith("android-") ? "android" : "linux")) === "android"
+  );
   let bestGrabId = null;
   let bestGrabPct = null;
   let bestGrabScore = -Infinity;
@@ -4053,7 +4845,7 @@ function renderMesh() {
 }
 
 function renderBroadcast() {
-  return '<div class="split">' +
+  return '<div class="split console-cmd-split">' +
     '<div class="card">' +
       '<div class="label">Run on all nodes</div>' +
       '<div class="row" style="margin-top:8px">' +
@@ -4737,184 +5529,6 @@ function renderReadme() {
     "</div>";
 }
 
-// Ideas actions (open on trusted LAN without token)
-function renderIdeaComposerBody() {
-  const el = document.getElementById("ideaComposerBody");
-  if (!el) return;
-  el.innerHTML =
-    '<div class="field" style="margin-bottom:10px"><label>Title</label><input id="ideaTitleInput" placeholder="What should the cluster do?" value="' + esc(ideasUi.draftTitle) + '" oninput="ideasUi.draftTitle=this.value" /></div>' +
-    '<div class="field" style="margin-bottom:10px"><label>Details</label><textarea id="ideaSummaryInput" placeholder="Optional notes..." oninput="ideasUi.draftSummary=this.value">' + esc(ideasUi.draftSummary) + '</textarea></div>' +
-    '<details style="margin-bottom:12px"' + (ideasUi.composerMoreOpen ? " open" : "") + ' ontoggle="ideasUi.composerMoreOpen=this.open">' +
-      '<summary class="small clickable" style="color:#7dd3fc">More options &#9662;</summary>' +
-      '<div class="form-grid" style="margin-top:8px">' +
-        '<div class="field"><label>Category</label><select id="ideaCatInput" onchange="ideasUi.draftCategory=this.value">' +
-          ["app", "automation", "ai", "infra", "hardware", "ui"].map((c) => '<option value="' + c + '"' + (ideasUi.draftCategory === c ? " selected" : "") + '>' + c.toUpperCase() + '</option>').join("") +
-        '</select></div>' +
-        '<div class="field"><label>Priority</label><select id="ideaPrioInput" onchange="ideasUi.draftPriority=this.value">' +
-          ["high", "medium", "low"].map((p) => '<option value="' + p + '"' + (ideasUi.draftPriority === p ? " selected" : "") + '>' + p.charAt(0).toUpperCase() + p.slice(1) + '</option>').join("") +
-        '</select></div>' +
-        '<div class="field"><label>Resources</label><input id="ideaResInput" placeholder="~200 MB RAM" value="' + esc(ideasUi.draftResources) + '" oninput="ideasUi.draftResources=this.value" /></div>' +
-        '<div class="field"><label>Tags</label><input id="ideaTagsInput" placeholder="voice, web" value="' + esc(ideasUi.draftTags) + '" oninput="ideasUi.draftTags=this.value" /></div>' +
-      '</div>' +
-    '</details>' +
-    '<button type="button" class="btn-teal" style="width:100%" onclick="submitNewIdea()">Post</button>';
-}
-function openIdeaComposer() {
-  ideasUi.composerOpen = true;
-  renderIdeaComposerBody();
-  const sheet = document.getElementById("ideaComposerSheet");
-  if (sheet) sheet.style.display = "flex";
-  setTimeout(() => {
-    const inp = document.getElementById("ideaTitleInput");
-    if (inp) inp.focus();
-  }, 40);
-}
-function closeIdeaComposer() {
-  ideasUi.composerOpen = false;
-  const sheet = document.getElementById("ideaComposerSheet");
-  if (sheet) sheet.style.display = "none";
-}
-function setIdeaFilter(kind, val) {
-  if (kind === "status") {
-    ideasUi.statusFilter = val;
-    ideasUi.stageFilter = "all";
-  }
-  if (kind === "stage") ideasUi.stageFilter = val;
-  if (kind === "category") ideasUi.categoryFilter = val;
-  render(true);
-}
-function openIdeaAgySheet(id) {
-  openActionSheet("Send to AGY", "", [
-    { label: "Plan with AGY", sub: "Inspect repo & propose a plan", tone: "teal", onClick: () => queueIdeaWithAgy(id, "plan") },
-    { label: "Build with AGY", sub: "Implement & verify changes", onClick: () => queueIdeaWithAgy(id, "auto") },
-  ]);
-}
-async function submitNewIdea() {
-  const title = ideasUi.draftTitle.trim();
-  if (!title) { showToast("Enter a title first", { tone: "error" }); return; }
-  try {
-    const res = await fetch("/api/ideas", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title,
-        summary: ideasUi.draftSummary,
-        category: ideasUi.draftCategory,
-        priority: ideasUi.draftPriority,
-        resourceHint: ideasUi.draftResources,
-        tags: ideasUi.draftTags,
-        author: "user",
-        authorName: "Owner",
-      }),
-    });
-    const data = await res.json();
-    if (data.snapshot) ideasState = data.snapshot;
-    ideasUi.draftTitle = ""; ideasUi.draftSummary = ""; ideasUi.draftResources = ""; ideasUi.draftTags = "";
-    ideasUi.statusFilter = "active";
-    ideasUi.stageFilter = "all";
-    closeIdeaComposer();
-    syncIdeasBadges();
-    showToast("Posted", { tone: "ok" });
-    render(true);
-  } catch (e) { showToast(e.message, { tone: "error" }); }
-}
-async function voteIdea(id, delta) {
-  try {
-    const res = await fetch("/api/ideas/" + encodeURIComponent(id) + "/vote", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ delta }),
-    });
-    const data = await res.json();
-    if (data.snapshot) ideasState = data.snapshot;
-    syncIdeasBadges();
-    render(true);
-  } catch {}
-}
-async function changeIdeaStatus(id, status) {
-  const all = (ideasState && ideasState.ideas) || [];
-  const cur = all.find((x) => x.id === id);
-  const prevStatus = cur ? cur.status : null;
-  try {
-    const res = await fetch("/api/ideas/" + encodeURIComponent(id), {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status }),
-    });
-    const data = await res.json();
-    if (data.snapshot) ideasState = data.snapshot;
-    syncIdeasBadges();
-    render(true);
-    const movedOut =
-      (ideasUi.statusFilter === "active" && (status === "shipped" || status === "archived")) ||
-      (ideasUi.statusFilter !== "active" && ideasUi.statusFilter !== status);
-    if (movedOut && prevStatus && prevStatus !== status) {
-      const lbl = status.charAt(0).toUpperCase() + status.slice(1);
-      showToast(status === "archived" ? "Archived" : "Moved to " + lbl, {
-        tone: "ok",
-        actionLabel: "Undo",
-        onAction: () => changeIdeaStatus(id, prevStatus),
-      });
-    }
-  } catch {}
-}
-function confirmDeleteIdea(id) {
-  if (!confirm("Permanently delete this idea across the cluster?")) return;
-  deleteIdeaById(id);
-}
-async function postIdeaComment(id) {
-  const text = (ideasUi.commentDrafts[id] || "").trim();
-  if (!text) return;
-  try {
-    const res = await fetch("/api/ideas/" + encodeURIComponent(id) + "/comments", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, author: "user", authorName: "Owner" }),
-    });
-    const data = await res.json();
-    if (data.snapshot) ideasState = data.snapshot;
-    ideasUi.commentDrafts[id] = "";
-    setOpen("idea:open:" + id, true);
-    syncIdeasBadges();
-    render(true);
-  } catch {}
-}
-
-async function queueIdeaWithAgy(id, mode = "plan") {
-  const all = (ideasState && ideasState.ideas) || [];
-  const it = all.find((x) => x.id === id);
-  if (!it) return;
-  const cmts = Array.isArray(it.comments) ? it.comments.slice(-5) : [];
-  const promptLines = [
-    `Idea Title: ${it.title}`,
-    `Category: ${it.category || "app"} | Priority: ${it.priority || "medium"}${it.resourceHint ? ` | Resources: ${it.resourceHint}` : ""}`,
-    it.summary ? `Pitch / Notes: ${it.summary}` : "",
-    cmts.length ? "Recent Discussion:\n" + cmts.map((c) => `- ${c.authorName || c.author}: ${c.text}`).join("\n") : "",
-    mode === "plan"
-      ? "Task: Inspect the workspace and return a concise, concrete implementation plan for this idea."
-      : "Task: Implement this idea cleanly in the workspace and verify your changes.",
-  ].filter(Boolean);
-  showToast("Queueing with AGY (" + (mode === "plan" ? "Plan" : "Build") + ")...");
-  try {
-    const res = await apiAuthFetch("/api/agy/queue", "POST", {
-      title: (mode === "plan" ? "[Plan] " : "[Build] ") + it.title,
-      prompt: promptLines.join("\n\n"),
-      workspace: agyUi.selectedWorkspace || undefined,
-      model: agyUi.selectedModel || agyUi.defaultModel || undefined,
-      mode,
-      ideaId: it.id,
-      autoCommentIdea: true,
-      source: "brainstorm-ui",
-    });
-    if (!res || !res.ok) throw new Error((res && res.error) || "Failed to enqueue AGY task");
-    showToast("Queued for AGY on " + (res.hostNodeId || "workstation"), { tone: "ok" });
-    await loadAgyView();
-    render(true);
-  } catch (e) {
-    showToast("AGY queue failed: " + e.message, { tone: "error" });
-  }
-}
-
 function getAgyChatDistFromBottom(log) {
   if (!log) return 0;
   return Math.max(0, log.scrollHeight - log.scrollTop - log.clientHeight);
@@ -5076,18 +5690,95 @@ function bindAgyScrollListeners() {
   }
 }
 
+let agyKbSyncTimers = [];
+let agyBaseViewportH = 0;
+let agyVvRaf = 0;
+let lastAgySnapMs = 0;
+
+function isAgyTextInputFocused() {
+  const active = document.activeElement;
+  return Boolean(active && (active.id === "agyPromptInput" || active.id === "agyQueueInput" || active.id === "agySessionsSearchInput"));
+}
+
 function syncAgyVisualViewport() {
   const root = document.documentElement;
   const body = document.body;
-  const isAgy = body && body.classList.contains("agy-route-active");
-  const vv = window.visualViewport;
-  if (isAgy && vv && window.innerWidth <= 768 && (window.innerHeight - vv.height) > 120) {
-    root.style.setProperty("--agy-vh", Math.round(vv.height) + "px");
-    body.classList.add("agy-kb-open");
-    if (window.scrollY !== 0) window.scrollTo(0, 0);
-  } else {
+  const isAgy = Boolean(body && body.classList.contains("agy-route-active"));
+  const isMobile = window.innerWidth <= 768;
+  if (!isAgy || !isMobile) {
     root.style.removeProperty("--agy-vh");
     if (body) body.classList.remove("agy-kb-open");
+    return;
+  }
+
+  const vv = window.visualViewport;
+  const layoutH = window.innerHeight || document.documentElement.clientHeight || 0;
+  const vvH = vv ? vv.height : layoutH;
+  const vvTop = vv ? Math.max(0, vv.offsetTop || 0) : 0;
+  const focused = isAgyTextInputFocused();
+
+  if (!focused && vvH > 200) {
+    agyBaseViewportH = Math.max(agyBaseViewportH, Math.round(vvH));
+  }
+
+  const vvShrunk = Boolean(
+    vv && ((layoutH - vvH) > 100 || (agyBaseViewportH > 0 && (agyBaseViewportH - vvH) > 120))
+  );
+
+  const wasKb = body.classList.contains("agy-kb-open");
+  const kbOpen = vvShrunk;
+  if (kbOpen) {
+    root.style.setProperty("--agy-vh", Math.round(vvH) + "px");
+    body.classList.add("agy-kb-open");
+    if (agyUi.mobToolsOpen) {
+      agyUi.mobToolsOpen = false;
+      const shell = document.getElementById("agyShell");
+      if (shell) shell.classList.remove("agy-mob-tools-open");
+      const toolsBtn = document.getElementById("agyMobToolsBtn");
+      if (toolsBtn) {
+        toolsBtn.classList.remove("active");
+        toolsBtn.setAttribute("aria-expanded", "false");
+      }
+    }
+    if (window.scrollY !== 0 || vvTop > 1) {
+      window.scrollTo(0, 0);
+    }
+    if (vvTop > 2 && Date.now() - lastAgySnapMs > 60) {
+      lastAgySnapMs = Date.now();
+      const shell = document.getElementById("agyShell");
+      if (shell && typeof shell.scrollIntoView === "function") {
+        shell.scrollIntoView({ block: "start" });
+      }
+    }
+    if (!wasKb && agyUi.autoFollow) {
+      const log = document.getElementById("agyChatLog");
+      if (log) setAgyChatScrollTop(log, log.scrollHeight);
+    }
+  } else {
+    root.style.removeProperty("--agy-vh");
+    body.classList.remove("agy-kb-open");
+    if (wasKb && (window.scrollY !== 0 || vvTop > 1)) {
+      window.scrollTo(0, 0);
+    }
+  }
+}
+
+function requestAgyViewportSync() {
+  if (agyVvRaf) return;
+  agyVvRaf = requestAnimationFrame(() => {
+    agyVvRaf = 0;
+    syncAgyVisualViewport();
+  });
+}
+
+function scheduleAgyViewportSync(deferFirst = false) {
+  while (agyKbSyncTimers.length) {
+    clearTimeout(agyKbSyncTimers.pop());
+  }
+  if (!deferFirst) syncAgyVisualViewport();
+  const delays = [80, 220, 400];
+  for (const ms of delays) {
+    agyKbSyncTimers.push(setTimeout(syncAgyVisualViewport, ms));
   }
 }
 
@@ -5098,11 +5789,26 @@ window.addEventListener("blur", () => { agyUi.userPointerDown = false; agyUi.use
 window.addEventListener("pointermove", (e) => {
   if (agyUi.userPointerDown && e.buttons === 0) agyUi.userPointerDown = false;
 }, { passive: true });
-window.addEventListener("resize", syncAgyVisualViewport, { passive: true });
+window.addEventListener("resize", requestAgyViewportSync, { passive: true });
+window.addEventListener("orientationchange", () => {
+  agyBaseViewportH = 0;
+  scheduleAgyViewportSync(true);
+}, { passive: true });
 if (window.visualViewport) {
-  window.visualViewport.addEventListener("resize", syncAgyVisualViewport, { passive: true });
-  window.visualViewport.addEventListener("scroll", syncAgyVisualViewport, { passive: true });
+  window.visualViewport.addEventListener("resize", requestAgyViewportSync, { passive: true });
+  window.visualViewport.addEventListener("scroll", requestAgyViewportSync, { passive: true });
 }
+document.addEventListener("focusin", (e) => {
+  if (e && e.target && (e.target.id === "agyPromptInput" || e.target.id === "agyQueueInput" || e.target.id === "agySessionsSearchInput")) {
+    scheduleAgyViewportSync(false);
+    if (e.target.id === "agyPromptInput") autoResizeAgyInput(e.target);
+  }
+}, { passive: true });
+document.addEventListener("focusout", (e) => {
+  if (e && e.target && (e.target.id === "agyPromptInput" || e.target.id === "agyQueueInput" || e.target.id === "agySessionsSearchInput")) {
+    scheduleAgyViewportSync(true);
+  }
+}, { passive: true });
 
 function isAgySelectionOrTouchActive(container) {
   if (agyUi.userTouching || agyUi.userPointerDown) return true;
@@ -5117,6 +5823,7 @@ function setAgySubTab(tab) {
   if (agyUi.subTab === tab) return;
   saveCurrentAgyScrollPositions();
   agyUi.subTab = tab;
+  agyUi.mobToolsOpen = false;
   if (tab === "usage") ensureAgyUsageLoaded();
   updateAgyInPlace();
 }
@@ -5146,6 +5853,7 @@ function startNewAgyChat() {
   agyUi.selectedModel = localStorage.getItem("agyModel") || agyUi.defaultModel || "gemini-pro-orchestrator-neon";
   agyUi.selectedMode = localStorage.getItem("agyMode") || "auto";
   agyUi.subTab = "chat";
+  agyUi.mobToolsOpen = false;
   agyUi.msg = "";
   agyUi.autoFollow = true;
   agyUi.hasUnseenOutput = false;
@@ -5168,7 +5876,16 @@ async function selectAgySession(sessionId) {
     const data = await res.json();
     if (res.ok && data.session) {
       agyUi.activeSession = data.session;
-      if (data.session.workspaceName) agyUi.selectedWorkspace = data.session.workspaceName;
+      const wsMatch = (agyUi.workspaces || []).find(
+        (w) =>
+          (data.session.workspace && w.path === data.session.workspace) ||
+          (data.session.workspaceName && w.name === data.session.workspaceName)
+      );
+      if (wsMatch) {
+        agyUi.selectedWorkspace = wsMatch.name;
+      } else if (data.session.workspace || data.session.workspaceName) {
+        agyUi.selectedWorkspace = data.session.workspace || data.session.workspaceName;
+      }
       if (data.session.model) agyUi.selectedModel = data.session.model;
       if (data.session.mode) agyUi.selectedMode = data.session.mode;
       agyUi.subTab = "chat";
@@ -5212,12 +5929,209 @@ async function deleteAgySession(sessionId) {
       agyUi.scrollState.chat = 0;
     }
     delete agyUi.sessionScroll[sessionId];
+    delete agyUi.flagMap[sessionId];
+    persistAgyMaps();
+    const localTarget = (agyUi.sessions || []).find((s) => s && s.id === sessionId);
+    if (localTarget) {
+      localTarget.userHidden = true;
+      localTarget.hiddenAt = new Date().toISOString();
+      localTarget.flagged = false;
+      localTarget.needsAttention = false;
+    }
+    if (agyUi.defaultSessionId === sessionId) {
+      agyUi.defaultSessionId = null;
+    }
+    if (agyUi.sessionSearchQuery && agyUi.sessionSearchQuery.trim()) {
+      runAgySessionServerSearch(agyUi.sessionSearchQuery.trim());
+    }
     await loadAgyView();
     updateAgyInPlace({ forceChatRebuild: deletingActive });
+    showToast("Session hidden — search in Sessions to find it anytime", {
+      tone: "ok",
+      durationMs: 5500,
+      actionLabel: "Undo",
+      onAction: () => restoreAgySession(sessionId),
+    });
   } catch (e) {
     agyUi.msg = e.message;
     updateAgyInPlace();
   }
+}
+
+async function restoreAgySession(sessionId) {
+  if (!sessionId) return;
+  try {
+    await apiAuthFetch("/api/agy/sessions/" + encodeURIComponent(sessionId) + "/restore", "POST", {});
+    const localTarget = (agyUi.sessions || []).find((s) => s && s.id === sessionId);
+    if (localTarget) {
+      localTarget.userHidden = false;
+      localTarget.hiddenAt = null;
+    }
+    const remainingHidden = (agyUi.sessions || []).filter(isUserHiddenAgySession).length;
+    if (agyUi.dashFilter === "hidden" && remainingHidden === 0) {
+      agyUi.dashFilter = "all";
+    }
+    if (agyUi.sessionSearchQuery && agyUi.sessionSearchQuery.trim()) {
+      runAgySessionServerSearch(agyUi.sessionSearchQuery.trim());
+    }
+    await loadAgyView();
+    updateAgyInPlace();
+    showToast("Session restored", { tone: "ok" });
+  } catch (e) {
+    showToast("Failed restoring session: " + e.message, { tone: "err" });
+  }
+}
+
+function escapeRegExpAgy(str) {
+  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function highlightAgySearchText(text, query) {
+  const safe = esc(text || "");
+  const q = String(query || "").trim();
+  if (!q) return safe;
+  const terms = [...new Set(q.split(/\s+/).filter(Boolean))].sort((a, b) => b.length - a.length);
+  if (!terms.length) return safe;
+  try {
+    const re = new RegExp("(" + terms.map((t) => escapeRegExpAgy(esc(t))).join("|") + ")", "gi");
+    return safe.replace(re, '<mark class="agy-search-hl">$1</mark>');
+  } catch {
+    return safe;
+  }
+}
+
+function filterAgySessionsClient(list, rawQuery) {
+  const q = String(rawQuery || "").trim().toLowerCase();
+  if (!q) return [];
+  const terms = q.split(/\s+/).filter(Boolean);
+  if (!terms.length) return [];
+  return (list || []).filter((s) => {
+    if (!s) return false;
+    const hay = [
+      s.title || "",
+      s.workspaceName || "",
+      s.workspace || "",
+      s.model || "",
+      s.harness || "",
+      s.source || "",
+      s.lastMessagePreview || "",
+      s.attentionSnippet || "",
+      s.matchSnippet || "",
+      s.id || "",
+      s.conversationId || "",
+    ].join(" ").toLowerCase();
+    return terms.every((t) => hay.includes(t));
+  });
+}
+
+function getAgySessionSearchMatches(rawQuery) {
+  const q = String(rawQuery || "").trim();
+  if (!q) return [];
+  const showBg = Boolean(agyUi.showBackground);
+  const clientHits = filterAgySessionsClient(agyUi.sessions || [], q)
+    .filter((s) => showBg || !isBackgroundAgySession(s))
+    .map(enrichAgySession)
+    .filter(Boolean);
+  const serverHits = Array.isArray(agyUi.sessionSearchResults)
+    ? agyUi.sessionSearchResults
+        .filter((s) => s && (showBg || !isBackgroundAgySession(s)))
+        .map(enrichAgySession)
+        .filter(Boolean)
+    : null;
+  if (!serverHits) return clientHits;
+  const seen = new Set();
+  const merged = [];
+  for (const s of serverHits) {
+    if (!s || !s.id || seen.has(s.id)) continue;
+    seen.add(s.id);
+    merged.push(s);
+  }
+  for (const s of clientHits) {
+    if (!s || !s.id || seen.has(s.id)) continue;
+    seen.add(s.id);
+    merged.push(s);
+  }
+  return merged;
+}
+
+function rerenderAgySessionsListOnly() {
+  const sList = document.getElementById("agySessionsList");
+  if (!sList) return;
+  const sub = document.getElementById("agySubpane");
+  const prevTop = sub ? sub.scrollTop : 0;
+  sList.innerHTML = renderAgySessionsListHtml();
+  agyUi.domKeys.sessionsList = computeAgySessionsListKey();
+  if (sub) sub.scrollTop = prevTop;
+}
+
+async function runAgySessionServerSearch(rawQuery) {
+  const q = String(rawQuery || "").trim();
+  if (!q) {
+    agyUi.sessionSearchLoading = false;
+    agyUi.sessionSearchResults = null;
+    rerenderAgySessionsListOnly();
+    return;
+  }
+  const reqSeq = (agyUi.sessionSearchReqSeq = (agyUi.sessionSearchReqSeq || 0) + 1);
+  agyUi.sessionSearchLoading = true;
+  rerenderAgySessionsListOnly();
+  try {
+    const res = await fetch("/api/agy/sessions?includeHidden=1&q=" + encodeURIComponent(q), { cache: "no-store" });
+    const data = await res.json().catch(() => null);
+    if (reqSeq !== agyUi.sessionSearchReqSeq) return;
+    if (res.ok && data && Array.isArray(data.sessions)) {
+      agyUi.sessionSearchResults = data.sessions;
+    }
+  } catch {
+    if (reqSeq !== agyUi.sessionSearchReqSeq) return;
+  } finally {
+    if (reqSeq === agyUi.sessionSearchReqSeq) {
+      agyUi.sessionSearchLoading = false;
+      rerenderAgySessionsListOnly();
+    }
+  }
+}
+
+function onAgySessionSearchInput(val) {
+  const nextVal = String(val || "");
+  agyUi.sessionSearchQuery = nextVal;
+  const clr = document.getElementById("agySessionsSearchClear");
+  if (clr) clr.classList.toggle("is-visible", Boolean(nextVal.trim()));
+  if (agyUi.sessionSearchTimer) {
+    clearTimeout(agyUi.sessionSearchTimer);
+    agyUi.sessionSearchTimer = null;
+  }
+  const trimmed = nextVal.trim();
+  if (!trimmed) {
+    agyUi.sessionSearchReqSeq = (agyUi.sessionSearchReqSeq || 0) + 1;
+    agyUi.sessionSearchResults = null;
+    agyUi.sessionSearchLoading = false;
+    rerenderAgySessionsListOnly();
+    return;
+  }
+  agyUi.sessionSearchResults = null;
+  agyUi.sessionSearchLoading = true;
+  rerenderAgySessionsListOnly();
+  agyUi.sessionSearchTimer = setTimeout(() => {
+    agyUi.sessionSearchTimer = null;
+    runAgySessionServerSearch(trimmed);
+  }, 180);
+}
+
+function clearAgySessionSearch() {
+  if (agyUi.sessionSearchTimer) {
+    clearTimeout(agyUi.sessionSearchTimer);
+    agyUi.sessionSearchTimer = null;
+  }
+  agyUi.sessionSearchReqSeq = (agyUi.sessionSearchReqSeq || 0) + 1;
+  agyUi.sessionSearchQuery = "";
+  agyUi.sessionSearchResults = null;
+  agyUi.sessionSearchLoading = false;
+  const inp = document.getElementById("agySessionsSearchInput");
+  if (inp) inp.value = "";
+  const clr = document.getElementById("agySessionsSearchClear");
+  if (clr) clr.classList.remove("is-visible");
+  rerenderAgySessionsListOnly();
 }
 
 async function stopAgyRun() {
@@ -5583,11 +6497,16 @@ function renderAgyImageTrayHtml() {
 }
 
 function updateAgyComposerActionOnly() {
+  const ctx = getAgyRenderContext();
   const actWrap = document.getElementById("agyActionBtnWrap");
   if (actWrap) {
-    const ctx = getAgyRenderContext();
     const nextAct = renderAgyComposerActionHtml(ctx);
     if (actWrap.innerHTML !== nextAct) actWrap.innerHTML = nextAct;
+  }
+  const hasContent = Boolean((agyUi.promptDraft || "").trim() || (Array.isArray(agyUi.pendingImages) && agyUi.pendingImages.length));
+  const qBtn = document.getElementById("agyQueueFromChatBtn");
+  if (qBtn) {
+    qBtn.disabled = !(ctx.available && !agyUi.streaming && hasContent);
   }
 }
 
@@ -5771,6 +6690,11 @@ async function sendAgyChat() {
 
   agyUi.subTab = "chat";
   agyUi.msg = "";
+  const useBrowser = Boolean(agyUi.browserMode);
+  const displayPrompt = useBrowser && prompt && !/^\/browser(?:\s|$)/i.test(prompt)
+    ? "/browser " + prompt
+    : prompt;
+  agyUi.browserMode = false;
   agyUi.promptDraft = "";
   if (inp) {
     inp.value = "";
@@ -5780,7 +6704,7 @@ async function sendAgyChat() {
   if (!agyUi.activeSession) {
     agyUi.activeSession = {
       id: null,
-      title: (prompt || (imagesToSend.length ? "Image Analysis" : "New Chat")).split(/\r?\n/)[0].slice(0, 72),
+      title: (displayPrompt || (imagesToSend.length ? "Image Analysis" : "New Chat")).split(/\r?\n/)[0].slice(0, 72),
       workspaceName: agyUi.selectedWorkspace,
       model: agyUi.selectedModel || agyUi.defaultModel,
       mode: agyUi.selectedMode || "auto",
@@ -5791,7 +6715,7 @@ async function sendAgyChat() {
   const userMsg = {
     id: "u-" + Date.now(),
     role: "user",
-    text: prompt || (imagesToSend.length === 1 ? "Attached image" : "Attached " + imagesToSend.length + " images"),
+    text: displayPrompt || (imagesToSend.length === 1 ? "Attached image" : "Attached " + imagesToSend.length + " images"),
     images: imagesToSend,
     createdAt: new Date().toISOString(),
   };
@@ -5838,11 +6762,18 @@ async function sendAgyChat() {
       if (t) h["X-Cluster-Token"] = t;
       return h;
     };
+    const sessWs = targetSession && (targetSession.workspace || targetSession.workspaceName);
+    const sameExistingWs =
+      Boolean(targetSession && targetSession.id) &&
+      (!agyUi.selectedWorkspace ||
+        agyUi.selectedWorkspace === targetSession.workspaceName ||
+        agyUi.selectedWorkspace === targetSession.workspace);
     const chatBody = JSON.stringify({
       sessionId: targetSession.id || null,
-      prompt: prompt || (imagesToSend.length === 1 ? "Please inspect this image." : "Please inspect these images."),
+      prompt: displayPrompt || (imagesToSend.length === 1 ? "Please inspect this image." : "Please inspect these images."),
+      browser: useBrowser || undefined,
       images: imagesToSend.length ? imagesToSend : undefined,
-      workspace: agyUi.selectedWorkspace || undefined,
+      workspace: sameExistingWs ? (sessWs || undefined) : (agyUi.selectedWorkspace || undefined),
       model: agyUi.selectedModel || agyUi.defaultModel || undefined,
       mode: agyUi.selectedMode || "auto",
       source: "pocket-cloud-ui",
@@ -6031,43 +6962,489 @@ async function cancelAgyJob(jobId) {
   }
 }
 
-function startAgyVoice() {
+let agyVoiceMediaStream = null;
+let agyVoiceAudioCtx = null;
+let agyVoiceProcessor = null;
+let agyVoiceGainNode = null;
+let agyVoiceChunks = [];
+let agyVoiceTimer = null;
+let agyVoiceSpeechRec = null;
+let agyVoiceErrTimer = null;
+let agyVoiceCancelFlag = false;
+let agyVoiceInputRate = 16000;
+const AGY_VOICE_MAX_SEC = 90;
+
+function formatAgyVoiceDuration(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return m + ":" + String(rem).padStart(2, "0");
+}
+
+function setAgyVoiceError(message, durationMs = 6000) {
+  if (agyVoiceErrTimer) {
+    clearTimeout(agyVoiceErrTimer);
+    agyVoiceErrTimer = null;
+  }
+  agyUi.voiceError = String(message || "").trim();
+  syncAgyComposerChrome();
+  if (agyUi.voiceError && durationMs > 0) {
+    agyVoiceErrTimer = setTimeout(() => {
+      agyVoiceErrTimer = null;
+      agyUi.voiceError = "";
+      syncAgyComposerChrome();
+    }, durationMs);
+  }
+}
+
+function clearAgyVoiceError() {
+  if (agyVoiceErrTimer) {
+    clearTimeout(agyVoiceErrTimer);
+    agyVoiceErrTimer = null;
+  }
+  if (agyUi.voiceError) {
+    agyUi.voiceError = "";
+    syncAgyComposerChrome();
+  }
+}
+
+function encodeAgyPcmWav16k(chunks, inputSampleRate) {
+  let totalSamples = 0;
+  for (let i = 0; i < chunks.length; i += 1) {
+    totalSamples += chunks[i].length;
+  }
+  if (!totalSamples) return null;
+  const merged = new Float32Array(totalSamples);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i += 1) {
+    merged.set(chunks[i], offset);
+    offset += chunks[i].length;
+  }
+
+  const targetRate = 16000;
+  const inRate = Number(inputSampleRate) > 0 ? Number(inputSampleRate) : targetRate;
+  let pcmFloat = merged;
+  if (inRate !== targetRate) {
+    const ratio = inRate / targetRate;
+    const outLen = Math.max(1, Math.round(merged.length / ratio));
+    const resampled = new Float32Array(outLen);
+    for (let i = 0; i < outLen; i += 1) {
+      const srcIdx = i * ratio;
+      const idx0 = Math.floor(srcIdx);
+      const idx1 = Math.min(merged.length - 1, idx0 + 1);
+      const frac = srcIdx - idx0;
+      resampled[i] = merged[idx0] * (1 - frac) + merged[idx1] * frac;
+    }
+    pcmFloat = resampled;
+  }
+
+  const outLen = pcmFloat.length;
+  const buf = new ArrayBuffer(44 + outLen * 2);
+  const view = new DataView(buf);
+  const writeStr = (pos, str) => {
+    for (let i = 0; i < str.length; i += 1) view.setUint8(pos + i, str.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + outLen * 2, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, outLen * 2, true);
+  let p = 44;
+  for (let i = 0; i < outLen; i += 1) {
+    const s = Math.max(-1, Math.min(1, pcmFloat[i]));
+    view.setInt16(p, s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff), true);
+    p += 2;
+  }
+  return buf;
+}
+
+function releaseAgyVoiceHardware() {
+  if (agyVoiceTimer) {
+    clearInterval(agyVoiceTimer);
+    agyVoiceTimer = null;
+  }
+  if (agyVoiceProcessor) {
+    try { agyVoiceProcessor.onaudioprocess = null; } catch {}
+    try { agyVoiceProcessor.disconnect(); } catch {}
+    agyVoiceProcessor = null;
+  }
+  if (agyVoiceGainNode) {
+    try { agyVoiceGainNode.disconnect(); } catch {}
+    agyVoiceGainNode = null;
+  }
+  if (agyVoiceMediaStream) {
+    try { agyVoiceMediaStream.getTracks().forEach((t) => t.stop()); } catch {}
+    agyVoiceMediaStream = null;
+  }
+  if (agyVoiceAudioCtx) {
+    try { agyVoiceAudioCtx.close(); } catch {}
+    agyVoiceAudioCtx = null;
+  }
+}
+
+function updateAgyVoiceLevelDom(rms) {
+  const norm = Math.max(0.08, Math.min(1, Number(rms) * 8));
+  agyUi.voiceLevel = norm;
+  const barsWrap = document.getElementById("agyVoiceBars");
+  if (!barsWrap) return;
+  const bars = barsWrap.querySelectorAll(".agy-voice-bar-seg");
+  const weights = [0.55, 0.85, 1.0, 0.78, 0.5];
+  for (let i = 0; i < bars.length; i += 1) {
+    const jitter = 0.82 + Math.sin(Date.now() / 110 + i * 1.4) * 0.18;
+    const h = Math.max(4, Math.min(20, Math.round(4 + norm * 16 * (weights[i] || 0.7) * jitter)));
+    bars[i].style.height = h + "px";
+  }
+}
+
+function appendAgyTranscriptToComposer(transcript) {
+  const clean = String(transcript || "").trim();
+  if (!clean) {
+    setAgyVoiceError("No speech detected — try speaking closer to the mic.", 3800);
+    return;
+  }
+  const inp = document.getElementById("agyPromptInput");
+  const existing = inp ? inp.value : (agyUi.promptDraft || "");
+  const sep = existing && !/\s$/.test(existing) ? " " : "";
+  agyUi.promptDraft = existing + sep + clean;
+  if (inp) {
+    inp.value = agyUi.promptDraft;
+    autoResizeAgyInput(inp);
+    try { inp.focus(); } catch {}
+  }
+  updateAgyComposerActionOnly();
+}
+
+async function transcribeAgyWhisperAudio(wavBuffer) {
+  const host = agyUi.selectedHost ? ("?host=" + encodeURIComponent(agyUi.selectedHost)) : "";
+  let tok = await resolvePersistedToken();
+  const makeHeaders = (t) => {
+    const h = {
+      "Content-Type": "audio/wav",
+      "X-Sample-Rate": "16000",
+    };
+    if (t) h["X-Cluster-Token"] = t;
+    return h;
+  };
+  let res = await fetch("/api/agy/transcribe" + host, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: makeHeaders(tok),
+    body: wavBuffer,
+  });
+  if (res.status === 401 && tok) {
+    try {
+      const reauth = await fetch("/api/auth/session", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: tok }),
+      });
+      if (reauth.ok) {
+        res = await fetch("/api/agy/transcribe" + host, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: makeHeaders(tok),
+          body: wavBuffer,
+        });
+      }
+    } catch {}
+  }
+  let data = {};
+  try { data = await res.json(); } catch {}
+  if (!res.ok || !data.ok) {
+    throw new Error(data.error || ("Whisper transcription failed (HTTP " + res.status + ")"));
+  }
+  return data.transcript || "";
+}
+
+function formatAgyMicError(err) {
+  const name = err && err.name ? String(err.name) : "";
+  const msg = err && err.message ? String(err.message) : String(err || "Microphone error");
+  if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+    return "Microphone permission denied — allow mic access in browser/iOS Settings.";
+  }
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+    return "No microphone found on this device.";
+  }
+  if (!window.isSecureContext && location.hostname !== "localhost" && location.hostname !== "127.0.0.1") {
+    return "Mic requires HTTPS on this host — open via https:// or Pocket Cloud iOS.";
+  }
+  return msg;
+}
+
+function startAgySpeechFallback() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) return;
+  if (!SR) {
+    setAgyVoiceError(
+      !window.isSecureContext
+        ? "Mic requires HTTPS on this browser — open via https:// or Pocket Cloud iOS."
+        : "Voice dictation is not supported in this browser.",
+      6500
+    );
+    return;
+  }
+  agyVoiceCancelFlag = false;
+  let captured = "";
   const rec = new SR();
   rec.lang = "en-US";
-  rec.interimResults = false;
+  rec.interimResults = true;
+  rec.continuous = true;
+  agyVoiceSpeechRec = rec;
   agyUi.voiceActive = true;
-  updateAgyInPlace();
+  agyUi.voiceState = "recording";
+  agyUi.voiceEngine = "speech";
+  agyUi.voiceStartedAt = Date.now();
+  agyUi.voiceElapsedSec = 0;
+  clearAgyVoiceError();
+  syncAgyComposerChrome();
+
+  if (agyVoiceTimer) clearInterval(agyVoiceTimer);
+  agyVoiceTimer = setInterval(() => {
+    agyUi.voiceElapsedSec = Math.floor((Date.now() - agyUi.voiceStartedAt) / 1000);
+    const tEl = document.getElementById("agyVoiceTimer");
+    if (tEl) tEl.textContent = formatAgyVoiceDuration(agyUi.voiceElapsedSec);
+    updateAgyVoiceLevelDom(0.45);
+    if (agyUi.voiceElapsedSec >= AGY_VOICE_MAX_SEC) {
+      stopAgyVoice();
+    }
+  }, 250);
+
   rec.onresult = (e) => {
-    const txt = e.results && e.results[0] && e.results[0][0] ? e.results[0][0].transcript : "";
-    if (txt) {
-      agyUi.promptDraft = (agyUi.promptDraft ? agyUi.promptDraft + " " : "") + txt;
-      const inp = document.getElementById("agyPromptInput");
-      if (inp) {
-        inp.value = agyUi.promptDraft;
-        autoResizeAgyInput(inp);
+    let finalTxt = "";
+    for (let i = 0; i < (e.results ? e.results.length : 0); i += 1) {
+      if (e.results[i].isFinal && e.results[i][0]) {
+        finalTxt += (finalTxt ? " " : "") + e.results[i][0].transcript;
       }
-      updateAgyComposerActionOnly();
+    }
+    captured = finalTxt.trim();
+  };
+  rec.onerror = (e) => {
+    const code = e && e.error ? String(e.error) : "";
+    if (code === "aborted" || agyVoiceCancelFlag) return;
+    if (code === "not-allowed" || code === "service-not-allowed") {
+      setAgyVoiceError("Microphone access blocked — allow mic permission or open via HTTPS.", 6500);
+    } else if (code !== "no-speech") {
+      setAgyVoiceError("Voice error: " + code, 5500);
     }
   };
-  rec.onerror = () => { agyUi.voiceActive = false; updateAgyInPlace(); };
-  rec.onend = () => { agyUi.voiceActive = false; updateAgyInPlace(); };
-  rec.start();
+  rec.onend = () => {
+    agyVoiceSpeechRec = null;
+    if (agyVoiceTimer) { clearInterval(agyVoiceTimer); agyVoiceTimer = null; }
+    const wasCanceled = agyVoiceCancelFlag;
+    agyVoiceCancelFlag = false;
+    agyUi.voiceActive = false;
+    agyUi.voiceState = "idle";
+    agyUi.voiceEngine = "";
+    agyUi.voiceLevel = 0;
+    syncAgyComposerChrome();
+    if (!wasCanceled) {
+      appendAgyTranscriptToComposer(captured);
+    }
+  };
+  try {
+    rec.start();
+  } catch (err) {
+    agyVoiceSpeechRec = null;
+    if (agyVoiceTimer) { clearInterval(agyVoiceTimer); agyVoiceTimer = null; }
+    agyUi.voiceActive = false;
+    agyUi.voiceState = "idle";
+    agyUi.voiceEngine = "";
+    setAgyVoiceError(formatAgyMicError(err), 6500);
+  }
+}
+
+async function toggleAgyVoice() {
+  if (agyUi.voiceState === "transcribing") return;
+  if (agyUi.voiceState === "recording") {
+    stopAgyVoice();
+    return;
+  }
+  clearAgyVoiceError();
+
+  const canUseGetUserMedia = Boolean(
+    navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function"
+  );
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+
+  if (!canUseGetUserMedia || !AudioCtx) {
+    startAgySpeechFallback();
+    return;
+  }
+
+  agyVoiceCancelFlag = false;
+  agyVoiceChunks = [];
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+    const ctx = new AudioCtx();
+    if (ctx.state === "suspended") {
+      try { await ctx.resume(); } catch {}
+    }
+    const source = ctx.createMediaStreamSource(stream);
+    const processor = ctx.createScriptProcessor(4096, 1, 1);
+    const zeroGain = ctx.createGain();
+    zeroGain.gain.value = 0;
+
+    agyVoiceMediaStream = stream;
+    agyVoiceAudioCtx = ctx;
+    agyVoiceProcessor = processor;
+    agyVoiceGainNode = zeroGain;
+    agyVoiceInputRate = ctx.sampleRate || 16000;
+
+    processor.onaudioprocess = (ev) => {
+      if (agyUi.voiceState !== "recording") return;
+      const input = ev.inputBuffer.getChannelData(0);
+      agyVoiceChunks.push(new Float32Array(input));
+      let sum = 0;
+      for (let i = 0; i < input.length; i += 1) {
+        sum += input[i] * input[i];
+      }
+      const rms = Math.sqrt(sum / Math.max(1, input.length));
+      updateAgyVoiceLevelDom(rms);
+    };
+
+    source.connect(processor);
+    processor.connect(zeroGain);
+    zeroGain.connect(ctx.destination);
+
+    agyUi.voiceActive = true;
+    agyUi.voiceState = "recording";
+    agyUi.voiceEngine = "whisper";
+    agyUi.voiceStartedAt = Date.now();
+    agyUi.voiceElapsedSec = 0;
+    syncAgyComposerChrome();
+
+    agyVoiceTimer = setInterval(() => {
+      agyUi.voiceElapsedSec = Math.floor((Date.now() - agyUi.voiceStartedAt) / 1000);
+      const tEl = document.getElementById("agyVoiceTimer");
+      if (tEl) tEl.textContent = formatAgyVoiceDuration(agyUi.voiceElapsedSec);
+      if (agyUi.voiceElapsedSec >= AGY_VOICE_MAX_SEC) {
+        stopAgyVoice();
+      }
+    }, 250);
+  } catch (err) {
+    releaseAgyVoiceHardware();
+    agyUi.voiceActive = false;
+    agyUi.voiceState = "idle";
+    agyUi.voiceEngine = "";
+    const isIosApp = Boolean(window.__POCKET_CLOUD_IOS_APP__);
+    const hasSR = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+    if (!isIosApp && hasSR && err && err.name !== "NotAllowedError" && err.name !== "PermissionDeniedError") {
+      startAgySpeechFallback();
+    } else {
+      setAgyVoiceError(formatAgyMicError(err), 6500);
+    }
+  }
+}
+
+async function stopAgyVoice() {
+  if (agyUi.voiceState !== "recording") return;
+  if (agyUi.voiceEngine === "speech") {
+    try { if (agyVoiceSpeechRec) agyVoiceSpeechRec.stop(); } catch {}
+    return;
+  }
+
+  const chunks = agyVoiceChunks.slice();
+  const sampleRate = agyVoiceInputRate;
+  agyVoiceChunks = [];
+  releaseAgyVoiceHardware();
+
+  if (agyVoiceCancelFlag) {
+    agyVoiceCancelFlag = false;
+    agyUi.voiceActive = false;
+    agyUi.voiceState = "idle";
+    agyUi.voiceEngine = "";
+    agyUi.voiceLevel = 0;
+    syncAgyComposerChrome();
+    return;
+  }
+
+  const wavBuf = encodeAgyPcmWav16k(chunks, sampleRate);
+  if (!wavBuf) {
+    agyUi.voiceActive = false;
+    agyUi.voiceState = "idle";
+    agyUi.voiceEngine = "";
+    agyUi.voiceLevel = 0;
+    setAgyVoiceError("No audio captured — try again.", 3500);
+    return;
+  }
+
+  agyUi.voiceActive = false;
+  agyUi.voiceState = "transcribing";
+  agyUi.voiceLevel = 0;
+  syncAgyComposerChrome();
+
+  try {
+    const transcript = await transcribeAgyWhisperAudio(wavBuf);
+    agyUi.voiceState = "idle";
+    agyUi.voiceEngine = "";
+    syncAgyComposerChrome();
+    appendAgyTranscriptToComposer(transcript);
+  } catch (err) {
+    agyUi.voiceState = "idle";
+    agyUi.voiceEngine = "";
+    setAgyVoiceError(err && err.message ? err.message : String(err), 6500);
+  }
+}
+
+function cancelAgyVoice() {
+  agyVoiceCancelFlag = true;
+  if (agyUi.voiceEngine === "speech" && agyVoiceSpeechRec) {
+    try { agyVoiceSpeechRec.abort(); } catch {}
+    return;
+  }
+  agyVoiceChunks = [];
+  releaseAgyVoiceHardware();
+  agyUi.voiceActive = false;
+  agyUi.voiceState = "idle";
+  agyUi.voiceEngine = "";
+  agyUi.voiceLevel = 0;
+  syncAgyComposerChrome();
+}
+
+function startAgyVoice() {
+  return toggleAgyVoice();
 }
 
 function syncAgyPushInputsFromInfo() {
   const push = (agyUi.info && agyUi.info.push) || {};
   const enabledEl = document.getElementById("agyPushEnabled");
+  const openOnTapEl = document.getElementById("agyPushOpenUrlOnTap");
+  const openTargetEl = document.getElementById("agyPushOpenTarget");
   const topicEl = document.getElementById("agyPushTopic");
   const modeEl = document.getElementById("agyPushMode");
   const serverEl = document.getElementById("agyPushServerUrl");
+  const clickEl = document.getElementById("agyPushClickBaseUrl");
   const pillEl = document.getElementById("agyPushPill");
   const statusEl = document.getElementById("agyPushStatus");
   if (enabledEl) enabledEl.checked = Boolean(push.enabled);
+  if (openOnTapEl) openOnTapEl.checked = Boolean(push.openUrlOnTap);
+  if (openTargetEl && document.activeElement !== openTargetEl) {
+    openTargetEl.value = push.openTarget === "browser" ? "browser" : "ios_app";
+  }
   if (topicEl && document.activeElement !== topicEl) topicEl.value = push.topic || "";
   if (modeEl && document.activeElement !== modeEl) modeEl.value = push.mode === "attention" ? "attention" : "all";
   if (serverEl && document.activeElement !== serverEl) serverEl.value = push.serverUrl || "https://ntfy.sh";
+  if (clickEl && document.activeElement !== clickEl) {
+    clickEl.value = typeof push.clickBaseUrl === "string"
+      ? push.clickBaseUrl
+      : (push.defaultClickBaseUrl || "http://pocket-cloud.local:8080");
+  }
   if (pillEl) {
     const active = Boolean(push.enabled && push.topic);
     pillEl.className = "pill " + (active ? "pill-green" : "pill-amber");
@@ -6076,20 +7453,188 @@ function syncAgyPushInputsFromInfo() {
   if (statusEl) {
     statusEl.textContent = agyUi.pushStatusMsg || "";
   }
+  syncAgyWebPushUi();
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const rawData = window.atob(base64);
+  const out = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; i += 1) {
+    out[i] = rawData.charCodeAt(i);
+  }
+  return out;
+}
+
+function syncAgyWebPushUi() {
+  const pillEl = document.getElementById("agyWebPushPill");
+  const btnEl = document.getElementById("agyWebPushToggleBtn");
+  const metaEl = document.getElementById("agyWebPushMeta");
+  const subCount = Number(
+    (agyUi.info && agyUi.info.push && agyUi.info.push.webPush && agyUi.info.push.webPush.subscriptionCount) || 0
+  );
+  if (pillEl) {
+    pillEl.className = "pill " + (agyUi.webPushSubscribed ? "pill-green" : "pill-amber");
+    pillEl.textContent = agyUi.webPushSubscribed ? "Active" : agyUi.webPushSupported ? "Off" : "Unavailable";
+  }
+  if (btnEl) {
+    btnEl.disabled = Boolean(agyUi.webPushBusy || !agyUi.webPushSupported);
+    btnEl.textContent = agyUi.webPushBusy
+      ? "Working..."
+      : agyUi.webPushSubscribed
+        ? "Disable on This Device"
+        : "Enable Single-Tab Push";
+  }
+  if (metaEl) {
+    if (agyUi.webPushStatusMsg) {
+      metaEl.textContent = agyUi.webPushStatusMsg;
+    } else if (!agyUi.webPushSupported) {
+      metaEl.textContent = "Requires HTTPS or localhost with Service Worker & PushManager support.";
+    } else {
+      metaEl.textContent = subCount + " subscribed device" + (subCount === 1 ? "" : "s") + " (focuses existing tab on tap).";
+    }
+  }
+}
+
+async function syncAgyWebPushState() {
+  const supported = Boolean(
+    typeof window !== "undefined" &&
+    "serviceWorker" in navigator &&
+    "PushManager" in window &&
+    "Notification" in window
+  );
+  agyUi.webPushSupported = supported;
+  if (!supported) {
+    agyUi.webPushSubscribed = false;
+    syncAgyWebPushUi();
+    return;
+  }
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = reg && reg.pushManager ? await reg.pushManager.getSubscription() : null;
+    agyUi.webPushSubscribed = Boolean(sub);
+  } catch {
+    agyUi.webPushSubscribed = false;
+  }
+  syncAgyWebPushUi();
+}
+
+async function toggleAgyWebPush() {
+  if (agyUi.webPushBusy) return;
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
+    showToast("Web Push is unavailable in this browser context", { tone: "error" });
+    return;
+  }
+  agyUi.webPushBusy = true;
+  agyUi.webPushStatusMsg = "";
+  syncAgyWebPushUi();
+  try {
+    const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+    await navigator.serviceWorker.ready;
+    const existing = await reg.pushManager.getSubscription();
+    if (existing) {
+      await apiAuthFetch("/api/agy/push/unsubscribe", "POST", { endpoint: existing.endpoint }).catch(() => {});
+      await existing.unsubscribe().catch(() => {});
+      agyUi.webPushSubscribed = false;
+      agyUi.webPushStatusMsg = "Single-tab Web Push disabled for this browser.";
+      if (agyUi.info && agyUi.info.push && agyUi.info.push.webPush) {
+        agyUi.info.push.webPush.subscriptionCount = Math.max(0, Number(agyUi.info.push.webPush.subscriptionCount || 0) - 1);
+      }
+      showToast("Single-tab Web Push disabled", { tone: "ok" });
+      return;
+    }
+
+    const perm = Notification.permission === "granted" ? "granted" : await Notification.requestPermission();
+    if (perm !== "granted") {
+      agyUi.webPushStatusMsg = "Notification permission was denied.";
+      showToast("Allow notifications in browser settings first", { tone: "error" });
+      return;
+    }
+
+    const statusData = await apiAuthFetch("/api/agy/push/status", "GET");
+    const publicKey = statusData && statusData.publicKey ? String(statusData.publicKey) : "";
+    if (!publicKey) throw new Error("Server VAPID public key missing");
+
+    const sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(publicKey),
+    });
+    const res = await apiAuthFetch("/api/agy/push/subscribe", "POST", {
+      subscription: sub.toJSON(),
+    });
+    agyUi.webPushSubscribed = true;
+    agyUi.webPushStatusMsg = "Single-tab Web Push enabled on this device.";
+    if (agyUi.info && agyUi.info.push) {
+      agyUi.info.push.webPush = {
+        publicKey,
+        subscriptionCount: Number((res && res.subscriptionCount) || 1),
+      };
+    }
+    showToast("Single-tab Web Push enabled", { tone: "ok" });
+  } catch (e) {
+    agyUi.webPushStatusMsg = "Web Push setup failed: " + (e && e.message ? e.message : String(e));
+    showToast("Web Push failed: " + (e && e.message ? e.message : String(e)), { tone: "error" });
+  } finally {
+    agyUi.webPushBusy = false;
+    syncAgyWebPushUi();
+  }
+}
+
+function handleSwNotificationOpen(payload) {
+  if (!payload || typeof payload !== "object") return;
+  const data = payload.data && typeof payload.data === "object" ? payload.data : {};
+  if (data.sessionId) {
+    openAgySessionFromAlert(data.sessionId);
+    return;
+  }
+  const targetHash = payload.hash || "#agy";
+  if (targetHash && location.hash !== targetHash) {
+    goHash(targetHash);
+  }
+}
+
+function registerPocketCloudServiceWorker() {
+  if (typeof window === "undefined") return;
+  if ("launchQueue" in window && window.launchQueue && typeof window.launchQueue.setConsumer === "function") {
+    try {
+      window.launchQueue.setConsumer((launchParams) => {
+        if (launchParams && launchParams.targetURL) {
+          try {
+            const u = new URL(launchParams.targetURL);
+            if (u.hash && location.hash !== u.hash) goHash(u.hash);
+          } catch {}
+        }
+      });
+    } catch {}
+  }
+  if (!("serviceWorker" in navigator)) return;
+  navigator.serviceWorker.register("/sw.js", { scope: "/" })
+    .then(() => syncAgyWebPushState())
+    .catch(() => {});
+  navigator.serviceWorker.addEventListener("message", (event) => {
+    const msg = event && event.data;
+    if (msg && msg.type === "pocket-cloud:notification-open") {
+      handleSwNotificationOpen(msg);
+    }
+  });
 }
 
 function openAgySettings() {
   agyUi.settingsOpen = true;
   agyUi.pushStatusMsg = "";
+  agyUi.webPushStatusMsg = "";
   updateAgyInPlace();
   syncAgyPushInputsFromInfo();
-  if (!agyUi.info || !agyUi.info.push) {
-    fetch("/api/agy/notify", { cache: "no-store" })
+  syncAgyWebPushState();
+  if (!agyUi.info || !agyUi.info.push || !Array.isArray(agyUi.info.availableHarnesses)) {
+    fetch("/api/agy/info", { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
-        if (d && d.push) {
-          agyUi.info = { ...(agyUi.info || {}), push: d.push };
+        if (d && d.ok) {
+          agyUi.info = { ...(agyUi.info || {}), ...d };
           syncAgyPushInputsFromInfo();
+          updateAgyInPlace();
         }
       })
       .catch(() => {});
@@ -6133,19 +7678,69 @@ async function regenerateAgyPushTopic() {
   }
 }
 
+async function switchAgyHarness(harnessId) {
+  if (!harnessId || agyUi.harnessBusy) return;
+  agyUi.harnessBusy = true;
+  try {
+    const data = await apiAuthFetch("/api/agy/harness", "POST", { harness: harnessId });
+    if (data && data.ok) {
+      agyUi.info = {
+        ...(agyUi.info || {}),
+        activeHarness: data.activeHarness,
+        harness: data.harness || null,
+        availableHarnesses: data.harnesses || (agyUi.info && agyUi.info.availableHarnesses) || [],
+        defaultModel: data.defaultModel || (agyUi.info && agyUi.info.defaultModel),
+        binary: data.harness ? data.harness.binary : (agyUi.info && agyUi.info.binary),
+        agyVersion: data.harness ? data.harness.version : (agyUi.info && agyUi.info.agyVersion),
+        available: data.harness ? Boolean(data.harness.installed) : (agyUi.info && agyUi.info.available),
+      };
+      if (data.models && Array.isArray(data.models.models)) {
+        agyUi.models = data.models.models;
+        agyUi.defaultModel = data.models.defaultModel || data.defaultModel || agyUi.defaultModel;
+        agyUi.selectedModel = agyUi.defaultModel;
+        localStorage.setItem("agyModel", agyUi.selectedModel);
+      } else if (data.defaultModel) {
+        agyUi.defaultModel = data.defaultModel;
+        agyUi.selectedModel = data.defaultModel;
+        localStorage.setItem("agyModel", agyUi.selectedModel);
+      }
+      agyUi.usage = null;
+      agyUi.usageError = "";
+      agyUi.lastUsageFetchMs = 0;
+      const supportsUsage = !(data.harness && data.harness.capabilities && data.harness.capabilities.quotaUsage === false);
+      if (supportsUsage) {
+        fetchAgyUsage(false);
+      }
+      updateAgyInPlace();
+      showToast("Switched agent harness to " + (data.resolvedHarness || harnessId), { tone: "ok" });
+    }
+  } catch (e) {
+    showToast("Harness switch failed: " + e.message, { tone: "error" });
+    updateAgyInPlace();
+  } finally {
+    agyUi.harnessBusy = false;
+  }
+}
+
 async function saveAgyPushSettings() {
   if (agyUi.pushBusy) return;
   agyUi.pushBusy = true;
   const enabledEl = document.getElementById("agyPushEnabled");
+  const openOnTapEl = document.getElementById("agyPushOpenUrlOnTap");
+  const openTargetEl = document.getElementById("agyPushOpenTarget");
   const topicEl = document.getElementById("agyPushTopic");
   const modeEl = document.getElementById("agyPushMode");
   const serverEl = document.getElementById("agyPushServerUrl");
+  const clickEl = document.getElementById("agyPushClickBaseUrl");
   try {
     const payload = {
       enabled: Boolean(enabledEl && enabledEl.checked),
+      openUrlOnTap: Boolean(openOnTapEl && openOnTapEl.checked),
+      openTarget: openTargetEl && openTargetEl.value === "browser" ? "browser" : "ios_app",
       topic: topicEl ? topicEl.value.trim() : "",
       mode: modeEl ? modeEl.value : "all",
       serverUrl: serverEl ? serverEl.value.trim() : "https://ntfy.sh",
+      clickBaseUrl: clickEl ? clickEl.value.trim() : "",
     };
     const data = await apiAuthFetch("/api/agy/notify", "POST", payload);
     if (data && data.push) {
@@ -6167,15 +7762,23 @@ async function sendTestAgyPush() {
   agyUi.pushBusy = true;
   const topicEl = document.getElementById("agyPushTopic");
   const serverEl = document.getElementById("agyPushServerUrl");
+  const clickEl = document.getElementById("agyPushClickBaseUrl");
+  const openOnTapEl = document.getElementById("agyPushOpenUrlOnTap");
+  const openTargetEl = document.getElementById("agyPushOpenTarget");
   try {
     const data = await apiAuthFetch("/api/agy/notify/test", "POST", {
       topic: topicEl ? topicEl.value.trim() : "",
       serverUrl: serverEl ? serverEl.value.trim() : "",
+      clickBaseUrl: clickEl ? clickEl.value.trim() : "",
+      openUrlOnTap: Boolean(openOnTapEl && openOnTapEl.checked),
+      openTarget: openTargetEl && openTargetEl.value === "browser" ? "browser" : "ios_app",
     });
     if (data && data.ok) {
-      agyUi.pushStatusMsg = "Test alert sent to your iPhone!";
+      agyUi.pushStatusMsg = data.webPush && data.webPush.sent > 0
+        ? "Test alert sent (ntfy + single-tab Web Push)!"
+        : "Test alert sent to your iPhone!";
       syncAgyPushInputsFromInfo();
-      showToast("Sent test notification via ntfy", { tone: "ok" });
+      showToast("Sent test notification", { tone: "ok" });
     } else {
       throw new Error((data && data.error) || "Push failed");
     }
@@ -6200,11 +7803,27 @@ function useAgyQuickPrompt(txt) {
 function getAgyRenderContext() {
   const info = agyUi.info || {};
   const available = Boolean(info.available);
-  const pendingQ = (agyUi.queue || []).filter((j) => j.status === "queued" || j.status === "running").length;
-  const hasSpeech = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+  const pendingQ = (agyUi.queue || []).filter((j) => (j.status === "queued" || j.status === "running") && !isBackgroundAgyJob(j)).length;
+  const hasVoice = Boolean(
+    (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") ||
+    window.SpeechRecognition ||
+    window.webkitSpeechRecognition
+  );
+  const hasSpeech = hasVoice;
   const unlocked = isUnlocked();
-  const wsList = agyUi.workspaces.length ? agyUi.workspaces : [{ name: "pocket-cloud", path: "" }];
-  const curWs = agyUi.selectedWorkspace || (wsList[0] && wsList[0].name) || "workspace";
+  const wsListBase = agyUi.workspaces.length ? agyUi.workspaces : [{ name: "pocket-cloud", path: "" }];
+  const curWs = agyUi.selectedWorkspace || (wsListBase[0] && wsListBase[0].name) || "workspace";
+  const hasCurWs = wsListBase.some((w) => w.name === curWs || (w.path && w.path === curWs));
+  const wsList = hasCurWs
+    ? wsListBase
+    : [
+        ...wsListBase,
+        {
+          name: curWs,
+          path: (agyUi.activeSession && agyUi.activeSession.workspace) || curWs,
+          isGit: false,
+        },
+      ];
   const modList = agyUi.models.length ? agyUi.models : [{ id: agyUi.defaultModel, label: agyUi.defaultModel }];
   const curModelId = agyUi.selectedModel || agyUi.defaultModel || "gemini-pro-orchestrator-neon";
   const curModelObj = modList.find((m) => m.id === curModelId);
@@ -6228,6 +7847,17 @@ function getAgyRenderContext() {
     ["plan", "Plan (Read-Only)"],
     ["safe", "Safe (No Shell)"],
   ].map(([v, lbl]) => '<option value="' + v + '"' + (curMode === v ? " selected" : "") + ">" + lbl + "</option>").join("");
+  const harnessList = Array.isArray(info.availableHarnesses) && info.availableHarnesses.length
+    ? info.availableHarnesses
+    : [{ id: "agy", label: "Antigravity (AGY)", installed: available, active: true }];
+  const curHarnessId = info.activeHarness || (info.harness && info.harness.id) || "agy";
+  const harnessKey = curHarnessId + "|" + harnessList.map((h) => h.id + ":" + (h.installed ? "1" : "0")).join("|");
+  const harnessOpts =
+    '<option value="auto"' + (curHarnessId === "auto" ? " selected" : "") + ">Auto (first installed)</option>" +
+    harnessList.map((h) => {
+      const suffix = h.installed ? (h.version ? " (v" + h.version + ")" : "") : " (not installed)";
+      return '<option value="' + esc(h.id) + '"' + (curHarnessId === h.id ? " selected" : "") + ">" + esc((h.label || h.id) + suffix) + "</option>";
+    }).join("");
   return {
     info,
     available,
@@ -6241,12 +7871,15 @@ function getAgyRenderContext() {
     curModelLabel,
     shortModel,
     curMode,
+    curHarnessId,
     wsKey,
     modKey,
     modeKey,
+    harnessKey,
     wsOpts,
     modOpts,
     modeOpts,
+    harnessOpts,
   };
 }
 
@@ -6423,7 +8056,11 @@ function renderAgyMessageHtml(m, shortModel) {
     }
     return '<div class="agy-msg-row agy-msg-row-user"' + msgIdAttr + ">" +
       '<div class="agy-msg agy-msg-user">' +
-        (m.via === "whisper" ? '<div class="small" style="color:#fcd34d;font-weight:700;margin-bottom:4px">&#127908; Whisper Flow</div>' : "") +
+        (m.via === "whisper"
+          ? '<div class="small" style="color:#fcd34d;font-weight:700;margin-bottom:4px">&#127908; Whisper Flow</div>'
+          : m.via === "even-ai"
+            ? '<div class="small" style="color:#34d399;font-weight:700;margin-bottom:4px">&#128083; Even G2 AI</div>'
+            : "") +
         imgsHtml +
         (m.text ? '<div style="white-space:pre-wrap">' + esc(m.text) + "</div>" : "") +
       "</div>" +
@@ -6451,7 +8088,7 @@ function renderAgyMessageHtml(m, shortModel) {
   return '<div class="agy-msg-row agy-msg-row-assistant"' + msgIdAttr + ">" +
     '<div class="agy-msg agy-msg-assistant">' +
       '<div class="agy-msg-head">' +
-        '<span class="small" style="color:#5eead4;font-weight:700">&#10022; AGY &middot; ' + esc(m.model || shortModel) + "</span>" +
+        '<span class="small" style="color:#5eead4;font-weight:700">&#10022; Polly (AGY) &middot; ' + esc(m.model || shortModel) + "</span>" +
         '<span class="agy-msg-meta">' + tokBadge + durBadge + "</span>" +
       "</div>" +
       thinkingHtml +
@@ -6512,7 +8149,83 @@ function setAgyDashFilter(filter) {
 function openAgyDashWithFilter(filter) {
   agyUi.dashFilter = filter || "all";
   agyUi.subTab = "sessions";
+  agyUi.mobToolsOpen = false;
   updateAgyInPlace();
+}
+
+function toggleAgyMobTools(force) {
+  agyUi.mobToolsOpen = typeof force === "boolean" ? force : !agyUi.mobToolsOpen;
+  const shell = document.getElementById("agyShell");
+  if (shell) shell.classList.toggle("agy-mob-tools-open", agyUi.mobToolsOpen);
+  const btn = document.getElementById("agyMobToolsBtn");
+  if (btn) {
+    btn.classList.toggle("active", agyUi.mobToolsOpen);
+    btn.setAttribute("aria-expanded", agyUi.mobToolsOpen ? "true" : "false");
+  }
+}
+
+function renderAgyMobToolsSvg(pendingQ) {
+  return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="19" cy="12" r="1.4" fill="currentColor"/></svg>' +
+    (pendingQ > 0 ? '<span class="agy-mob-q-dot" aria-hidden="true"></span>' : '');
+}
+
+function renderAgyGearSvg() {
+  return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>';
+}
+
+function renderAgyMobDashBtnState(visibleSorted) {
+  const list = Array.isArray(visibleSorted) ? visibleSorted : getSortedAgySessions();
+  const total = list.length;
+  const att = list.filter((s) => s.needsAttention);
+  const attCount = att.length;
+  const errCount = att.filter((s) => s.attentionKind === "error" || s.attentionKind === "permission").length;
+  const runCount = list.filter((s) => !s.needsAttention && s.runStatus === "running").length;
+  const stateCls = errCount > 0 ? " err" : (attCount > 0 ? " warn" : (runCount > 0 ? " working" : ""));
+  const dotHtml = errCount > 0
+    ? '<span class="agy-dot-sm agy-dot-red"></span>'
+    : (attCount > 0 ? '<span class="agy-dot-sm agy-dot-amber"></span>' : (runCount > 0 ? '<span class="agy-dot-sm agy-dot-blue"></span>' : ''));
+  const iconHtml = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="14" y2="18"/></svg>';
+  const label = attCount > 0 ? (attCount + "!") : String(total);
+  return {
+    cls: "agy-mob-dash-btn" + stateCls,
+    html: iconHtml + dotHtml + '<span>' + esc(label) + '</span>',
+    title: "Sessions & Dashboard (" + total + (attCount ? ", " + attCount + " need attention" : (runCount ? ", " + runCount + " running" : "")) + ")",
+  };
+}
+
+function renderAgyMobCtxInnerHtml(ctx) {
+  return '<span class="dot-sm ' + (ctx.available ? "" : "dot-amber") + '"></span>' +
+    '<span class="agy-mob-ctx-ws">' + esc(ctx.curWs) + '</span>' +
+    '<span class="agy-ctx-pill-sep">&middot;</span>' +
+    '<span class="agy-mob-ctx-mod">' + esc(ctx.shortModel) + '</span>';
+}
+
+function renderAgyHostMetaInnerHtml(ctx) {
+  const info = ctx.info || {};
+  const available = ctx.available;
+  const harnessName = info.harness && info.harness.id && info.harness.id !== "agy"
+    ? (info.harness.label || info.harness.id) + " • "
+    : "";
+  return '<span class="pill ' + (available ? "pill-green" : "pill-amber") + '">' +
+    '<span class="dot ' + (available ? "" : "dot-amber") + '"></span>' +
+    (available ? esc(harnessName + (info.activeHost || "workstation") + (info.agyVersion ? " • v" + info.agyVersion : "")) : "No Online AGY Host") +
+  '</span>' +
+  (info.servedVia && info.activeHost && info.servedVia !== info.activeHost ? ' <span class="pill pill-blue">via ' + esc(info.servedVia) + '</span>' : '');
+}
+
+function renderAgySettingsUsageMetaHtml(ctx) {
+  const sum = getActiveAgyUsageSummary(ctx);
+  if (!sum.group || (!sum.fiveHour && !sum.weekly && sum.minPct == null)) {
+    return '<button type="button" class="agy-settings-usage-btn pill pill-blue" onclick="closeAgySettings();setAgySubTab(\'usage\')">View /usage quotas &rarr;</button>';
+  }
+  const bits = [];
+  if (sum.fiveHour) bits.push(sum.fiveHour.remainingPct + "% 5h");
+  if (sum.weekly) bits.push(sum.weekly.remainingPct + "% wk");
+  if (!bits.length && sum.minPct != null) bits.push(sum.minPct + "% left");
+  return '<button type="button" class="agy-settings-usage-btn pill ' + agyQuotaPillClass(sum.minPct) + '" onclick="closeAgySettings();setAgySubTab(\'usage\')">' +
+    '<span>' + esc(bits.join(" · ")) + '</span>' +
+    '<span style="opacity:0.8">Usage &rarr;</span>' +
+  '</button>';
 }
 
 function renderAgyBellSvg(enabled) {
@@ -6525,9 +8238,21 @@ function hasActiveAgyTickerSessions() {
   return getSortedAgySessions().some((s) => s.needsAttention || s.runStatus === "running");
 }
 
+function getAgyHarnessShortLabel(ctx) {
+  const info = (ctx && ctx.info) || agyUi.info || {};
+  const id = String((info.harness && info.harness.id) || info.activeHarness || "agy").toLowerCase();
+  if (id === "claude") return "Claude";
+  if (id === "codex") return "Codex";
+  if (id === "agy") return "AGY";
+  return (info.harness && info.harness.label) || id.toUpperCase();
+}
+
 function renderAgyCtxPillInnerHtml(ctx) {
   const modeShort = ctx.curMode === "auto" ? "Auto" : (ctx.curMode === "plan" ? "Plan" : "Safe");
+  const hLabel = getAgyHarnessShortLabel(ctx);
   return '<span class="dot-sm ' + (ctx.available ? "" : "dot-amber") + '"></span>' +
+    '<span class="agy-ctx-pill-mod" style="color:#5eead4;font-weight:700">' + esc(hLabel) + '</span>' +
+    '<span class="agy-ctx-pill-sep">&middot;</span>' +
     '<span class="agy-ctx-pill-ws">' + esc(ctx.curWs) + '</span>' +
     '<span class="agy-ctx-pill-sep">&middot;</span>' +
     '<span class="agy-ctx-pill-mod">' + esc(ctx.shortModel) + '</span>' +
@@ -6538,7 +8263,7 @@ function renderAgyCtxPillInnerHtml(ctx) {
 
 function getAgyCtxPillTitle(ctx) {
   const hostLabel = ctx.available ? (ctx.info.activeHost || "workstation") : "Offline";
-  return ctx.curWs + " · " + ctx.curModelLabel + " · " + ctx.curMode + " (" + hostLabel + ") — Click to change";
+  return getAgyHarnessShortLabel(ctx) + " · " + ctx.curWs + " · " + ctx.curModelLabel + " · " + ctx.curMode + " (" + hostLabel + ") — Click to change";
 }
 
 function renderAgyDashboardHtml() {
@@ -6590,7 +8315,7 @@ async function setDefaultAgySession(sessionId, currentlyDefault) {
       agyUi.activeSession.isDefault = Boolean(agyUi.defaultSessionId && agyUi.activeSession.id === agyUi.defaultSessionId);
     }
     if (document.getElementById("agyShell")) updateAgyInPlace();
-    showToast(enable ? "Pinned as default work session for Whisper Flow" : "Default work session cleared", { tone: "ok" });
+    showToast(enable ? "Pinned as default work session (Whisper Flow & Even AI)" : "Default work session cleared", { tone: "ok" });
   } catch (err) {
     showToast("Failed setting default session: " + err.message, { tone: "err" });
   }
@@ -6598,7 +8323,15 @@ async function setDefaultAgySession(sessionId, currentlyDefault) {
 
 function renderAgySidebarItemsHtml() {
   const sorted = getSortedAgySessions();
-  return sorted.length ? sorted.map((s) => {
+  const bgCount = (agyUi.sessions || []).filter((s) => !isUserHiddenAgySession(s) && isBackgroundAgySession(s)).length;
+  const bgToggleHtml = bgCount
+    ? '<div class="agy-side-bg-wrap"><button type="button" class="agy-dash-pill' +
+      (agyUi.showBackground ? " ok" : "") +
+      '" onclick="toggleAgyBackgroundSessions()">' +
+      (agyUi.showBackground ? "Hide background (" + bgCount + ")" : "Background (" + bgCount + ")") +
+      "</button></div>"
+    : "";
+  const itemsHtml = sorted.length ? sorted.map((s) => {
     const isAct = agyUi.activeSession && agyUi.activeSession.id === s.id;
     const isDef = Boolean(s.isDefault || (agyUi.defaultSessionId && agyUi.defaultSessionId === s.id));
     const st = agyStatusStyle(s);
@@ -6616,50 +8349,94 @@ function renderAgySidebarItemsHtml() {
         (s.runStatus !== "running"
           ? '<button type="button" class="agy-side-act" title="' + (s.needsAttention ? "Mark seen" : "Flag") + '" onclick="event.stopPropagation();toggleAgySessionFlag(\'' + esc(s.id) + '\',' + (s.needsAttention ? "true" : "false") + ')">' + (s.needsAttention ? "&#10003;" : "&#9873;") + '</button>'
           : '') +
-        '<button type="button" class="btn-sm btn-ghost agy-side-act" onclick="event.stopPropagation();deleteAgySession(\'' + esc(s.id) + '\')">&times;</button>' +
+        '<button type="button" class="btn-sm btn-ghost agy-side-act" title="Hide session" aria-label="Hide session" onclick="event.stopPropagation();deleteAgySession(\'' + esc(s.id) + '\')">&times;</button>' +
       '</div>' +
       '<div class="small" style="margin-top:2px;font-size:0.7rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:' + (s.needsAttention ? "#fde68a" : s.runStatus === "running" ? "#93c5fd" : "var(--muted)") + '">' +
         (s.needsAttention || s.runStatus === "running" ? '<strong>' + esc(s.attentionLabel) + ':</strong> ' : '') + esc(subLine) +
       '</div>' +
     '</div>';
   }).join("") : '<div class="small">No sessions yet.</div>';
+  return itemsHtml + bgToggleHtml;
 }
 
-function renderAgySessionDashRow(s) {
+function renderAgySessionDashRow(s, searchQuery = "") {
   const st = agyStatusStyle(s);
+  const isHidden = isUserHiddenAgySession(s);
   const isAct = agyUi.activeSession && agyUi.activeSession.id === s.id;
-  const isDef = Boolean(s.isDefault || (agyUi.defaultSessionId && agyUi.defaultSessionId === s.id));
+  const isDef = !isHidden && Boolean(s.isDefault || (agyUi.defaultSessionId && agyUi.defaultSessionId === s.id));
   const timeLbl = s.runStatus === "running"
     ? (fmtAgyAge(s.runStartedAt || s.updatedAt) || "live").replace(" ago", "")
-    : (fmtAgyAge(s.lastCompletedAt || s.updatedAt) || "");
+    : (fmtAgyAge(isHidden ? (s.hiddenAt || s.updatedAt) : (s.lastCompletedAt || s.updatedAt)) || "");
   const openLabel = s.runStatus === "running" ? "Watch live" : "Open";
-  const labelClr = s.needsAttention ? (st.cardCls === "state-error" ? "#fca5a5" : "#fde68a") : (s.runStatus === "running" ? "#93c5fd" : "var(--muted)");
-  return '<div class="agy-dcard ' + st.cardCls + (isAct ? " active" : "") + '" onclick="selectAgySession(\'' + esc(s.id) + '\')">' +
+  const labelClr = isHidden ? "var(--muted)" : (s.needsAttention ? (st.cardCls === "state-error" ? "#fca5a5" : "#fde68a") : (s.runStatus === "running" ? "#93c5fd" : "var(--muted)"));
+  const q = String(searchQuery || "").trim();
+  const titleHtml = q ? highlightAgySearchText(s.title, q) : esc(s.title);
+  const previewText = q
+    ? (s.matchSnippet || s.attentionSnippet || s.lastMessagePreview || "")
+    : (s.attentionSnippet || "");
+  const previewHtml = previewText ? (q ? highlightAgySearchText(previewText, q) : esc(previewText)) : "";
+  const matchTagHtml = q && s.matchSource === "message"
+    ? '<span class="pill agy-match-tag">Matched in chat</span>'
+    : "";
+  const actionsHtml = isHidden
+    ? '<button type="button" class="agy-dcard-btn" onclick="event.stopPropagation();selectAgySession(\'' + esc(s.id) + '\')">' + openLabel + '</button>' +
+      '<button type="button" class="agy-dcard-btn agy-dcard-restore-btn" title="Restore session to list" onclick="event.stopPropagation();restoreAgySession(\'' + esc(s.id) + '\')">Restore</button>'
+    : '<button type="button" class="agy-dcard-btn" onclick="event.stopPropagation();selectAgySession(\'' + esc(s.id) + '\')">' + openLabel + '</button>' +
+      '<button type="button" class="agy-dcard-ico" style="' + (isDef ? "color:#fbbf24;border-color:rgba(251,191,36,0.5)" : "") + '" title="' + (isDef ? "Unset default work session" : "Set as default work session") + '" onclick="event.stopPropagation();setDefaultAgySession(\'' + esc(s.id) + '\',' + (isDef ? "true" : "false") + ')">' + (isDef ? "&#9733;" : "&#9734;") + '</button>' +
+      (s.runStatus !== "running"
+        ? '<button type="button" class="agy-dcard-ico" title="' + (s.needsAttention ? "Mark seen" : "Flag") + '" onclick="event.stopPropagation();toggleAgySessionFlag(\'' + esc(s.id) + '\',' + (s.needsAttention ? "true" : "false") + ')">' + (s.needsAttention ? "&#10003;" : "&#9873;") + '</button>'
+        : '') +
+      '<button type="button" class="agy-dcard-ico" title="Hide session" aria-label="Hide session" onclick="event.stopPropagation();deleteAgySession(\'' + esc(s.id) + '\')">&times;</button>';
+  return '<div class="agy-dcard ' + (isHidden ? "state-hidden" : st.cardCls) + (isAct ? " active" : "") + '" onclick="selectAgySession(\'' + esc(s.id) + '\')">' +
     '<div class="agy-dcard-top">' +
       '<div class="row" style="gap:6px;flex-wrap:nowrap;min-width:0">' +
-        '<span class="agy-dot-sm ' + st.dotCls + '"></span>' +
-        '<span style="font-size:0.74rem;font-weight:700;color:' + labelClr + ';white-space:nowrap">' + esc(s.attentionLabel) + '</span>' +
+        '<span class="agy-dot-sm ' + (isHidden ? "agy-dot-dim" : st.dotCls) + '"></span>' +
+        (isHidden
+          ? '<span class="pill agy-hidden-pill">Hidden</span>'
+          : '<span style="font-size:0.74rem;font-weight:700;color:' + labelClr + ';white-space:nowrap">' + esc(s.attentionLabel) + '</span>') +
         (isDef ? '<span class="pill pill-amber" style="padding:1px 6px;font-size:0.66rem">&#9733; Default</span>' : '') +
+        matchTagHtml +
       '</div>' +
       (timeLbl ? '<span class="small mono" style="font-size:0.7rem;color:var(--dim);white-space:nowrap">' + esc(timeLbl) + '</span>' : '') +
     '</div>' +
-    '<div class="agy-dcard-title">' + esc(s.title) + '</div>' +
-    (s.attentionSnippet ? '<div class="agy-dcard-preview">' + esc(s.attentionSnippet) + '</div>' : '') +
+    '<div class="agy-dcard-title">' + titleHtml + '</div>' +
+    (previewHtml ? '<div class="agy-dcard-preview">' + previewHtml + '</div>' : '') +
     '<div class="agy-dcard-foot">' +
       '<span class="agy-dcard-meta mono">' + esc(s.workspaceName || "") + ' &bull; ' + esc(s.messageCount || 0) + 'm</span>' +
-      '<div class="agy-dcard-actions">' +
-        '<button type="button" class="agy-dcard-btn" onclick="event.stopPropagation();selectAgySession(\'' + esc(s.id) + '\')">' + openLabel + '</button>' +
-        '<button type="button" class="agy-dcard-ico" style="' + (isDef ? "color:#fbbf24;border-color:rgba(251,191,36,0.5)" : "") + '" title="' + (isDef ? "Unset default work session" : "Set as default work session") + '" onclick="event.stopPropagation();setDefaultAgySession(\'' + esc(s.id) + '\',' + (isDef ? "true" : "false") + ')">' + (isDef ? "&#9733;" : "&#9734;") + '</button>' +
-        (s.runStatus !== "running"
-          ? '<button type="button" class="agy-dcard-ico" title="' + (s.needsAttention ? "Mark seen" : "Flag") + '" onclick="event.stopPropagation();toggleAgySessionFlag(\'' + esc(s.id) + '\',' + (s.needsAttention ? "true" : "false") + ')">' + (s.needsAttention ? "&#10003;" : "&#9873;") + '</button>'
-          : '') +
-        '<button type="button" class="agy-dcard-ico" title="Delete session" onclick="event.stopPropagation();deleteAgySession(\'' + esc(s.id) + '\')">&times;</button>' +
-      '</div>' +
+      '<div class="agy-dcard-actions">' + actionsHtml + '</div>' +
     '</div>' +
   '</div>';
 }
 
 function renderAgySessionsListHtml() {
+  const rawQuery = String(agyUi.sessionSearchQuery || "").trim();
+  const bgCount = (agyUi.sessions || []).filter((s) => !isUserHiddenAgySession(s) && isBackgroundAgySession(s)).length;
+  const hiddenList = getSortedAgySessions({ onlyHidden: true });
+  const hiddenCount = hiddenList.length;
+
+  if (rawQuery) {
+    const matches = getAgySessionSearchMatches(rawQuery);
+    const hiddenMatches = matches.filter(isUserHiddenAgySession).length;
+    const statusText = matches.length + " match" + (matches.length === 1 ? "" : "es") +
+      (hiddenMatches ? " (" + hiddenMatches + " hidden)" : "") +
+      (agyUi.sessionSearchLoading ? " • Searching messages..." : "");
+    const metaBar = '<div class="agy-search-meta-bar">' +
+      '<span class="small agy-search-meta-text">' + esc(statusText) + '</span>' +
+      '<div class="row agy-search-meta-actions">' +
+        (bgCount ? '<button type="button" class="agy-dash-pill ' + (agyUi.showBackground ? "ok" : "") + '" onclick="toggleAgyBackgroundSessions()">' + (agyUi.showBackground ? "Hide background (" + bgCount + ")" : "Background (" + bgCount + ")") + '</button>' : '') +
+        '<button type="button" class="agy-dash-pill" onclick="clearAgySessionSearch()">Clear</button>' +
+      '</div>' +
+    '</div>';
+    if (!matches.length) {
+      return metaBar + '<div class="card"><div class="small">' +
+        (agyUi.sessionSearchLoading
+          ? 'Searching titles and full message history for "' + esc(rawQuery) + '"...'
+          : 'No sessions matched "' + esc(rawQuery) + '".') +
+      '</div></div>';
+    }
+    return metaBar + '<div class="agy-dash-grid">' + matches.map((s) => renderAgySessionDashRow(s, rawQuery)).join("") + '</div>';
+  }
+
   const sorted = getSortedAgySessions();
   const att = sorted.filter((s) => s.needsAttention);
   const running = sorted.filter((s) => !s.needsAttention && s.runStatus === "running");
@@ -6686,7 +8463,7 @@ function renderAgySessionsListHtml() {
   const bar = '<div class="agy-dash-bar">' +
     '<div class="row" style="gap:8px">' +
       '<span class="small" style="color:var(--muted)">' +
-        (filter === "attention" ? "Showing sessions needing your thoughts" : filter === "running" ? "Showing live running sessions" : "Prioritized by what needs your thoughts") +
+        (filter === "hidden" ? "Showing hidden sessions (search also includes them)" : filter === "attention" ? "Showing sessions needing your thoughts" : filter === "running" ? "Showing live running sessions" : "Prioritized by what needs your thoughts") +
       '</span>' +
       (defSession
         ? '<button type="button" class="agy-dash-pill warn" onclick="selectAgySession(\'' + esc(defSession.id) + '\')">&#9733; Default: ' + esc(defSession.title.slice(0, 32)) + '</button>'
@@ -6694,20 +8471,36 @@ function renderAgySessionsListHtml() {
     '</div>' +
     '<div class="row" style="gap:6px">' +
       (att.length ? '<button type="button" class="agy-dash-pill warn" onclick="ackAllAgySessions()">Mark all seen</button>' : '') +
+      (hiddenCount ? '<button type="button" class="agy-dash-pill ' + (filter === "hidden" ? "ok" : "") + '" onclick="setAgyDashFilter(\'hidden\')">Hidden (' + hiddenCount + ')</button>' : '') +
+      (bgCount ? '<button type="button" class="agy-dash-pill ' + (agyUi.showBackground ? "ok" : "") + '" onclick="toggleAgyBackgroundSessions()">' + (agyUi.showBackground ? "Hide background (" + bgCount + ")" : "Background (" + bgCount + ")") + '</button>' : '') +
       '<button type="button" class="agy-dash-pill ' + (agyUi.notifyEnabled ? "ok" : "") + '" onclick="toggleAgyAlerts()">' + (agyUi.notifyEnabled ? "Alerts: On" : "Alerts: Off") + '</button>' +
+      '<button type="button" class="agy-dash-pill ok" onclick="openAgySettings()">Harness: ' + esc(getAgyHarnessShortLabel()) + '</button>' +
       '<button type="button" class="agy-dash-pill ' + (agyUi.info && agyUi.info.push && agyUi.info.push.enabled && agyUi.info.push.topic ? "ok" : "") + '" onclick="openAgySettings()">iPhone Push</button>' +
     '</div>' +
   '</div>';
 
+  if (filter === "hidden") {
+    if (!hiddenList.length) {
+      return kpis + bar + '<div class="card"><div class="small">No hidden sessions.</div></div>';
+    }
+    return kpis + bar +
+      '<div class="agy-dash-section-hd"><span>Hidden Sessions (' + hiddenList.length + ')</span></div>' +
+      '<div class="agy-dash-grid">' + hiddenList.map((s) => renderAgySessionDashRow(s, "")).join("") + '</div>';
+  }
+
   if (!sorted.length) {
-    return kpis + bar + '<div class="card"><div class="small">No saved AGY conversations yet. Start chatting in the Chat tab!</div></div>';
+    return kpis + bar + '<div class="card"><div class="small">' +
+      (hiddenCount
+        ? 'No visible sessions. ' + hiddenCount + ' hidden session' + (hiddenCount === 1 ? "" : "s") + ' can be found via search or the Hidden filter above.'
+        : 'No saved AGY conversations yet. Start chatting in the Chat tab!') +
+    '</div></div>';
   }
 
   const sections = [];
   if (filter === "all" || filter === "attention") {
     if (att.length) {
       sections.push('<div class="agy-dash-section-hd"><span style="color:#fde68a">Needs Your Thoughts (' + att.length + ')</span></div>' +
-        '<div class="agy-dash-grid">' + att.map(renderAgySessionDashRow).join("") + '</div>');
+        '<div class="agy-dash-grid">' + att.map((s) => renderAgySessionDashRow(s, "")).join("") + '</div>');
     } else if (filter === "attention") {
       sections.push('<div class="card"><div class="small">Nothing needs your thoughts right now &mdash; all caught up.</div></div>');
     }
@@ -6715,27 +8508,34 @@ function renderAgySessionsListHtml() {
   if (filter === "all" || filter === "running") {
     if (running.length) {
       sections.push('<div class="agy-dash-section-hd"><span style="color:#93c5fd">Working Live (' + running.length + ')</span></div>' +
-        '<div class="agy-dash-grid">' + running.map(renderAgySessionDashRow).join("") + '</div>');
+        '<div class="agy-dash-grid">' + running.map((s) => renderAgySessionDashRow(s, "")).join("") + '</div>');
     } else if (filter === "running") {
       sections.push('<div class="card"><div class="small">No sessions currently running.</div></div>');
     }
   }
   if (filter === "all" && caughtUp.length) {
     sections.push('<div class="agy-dash-section-hd"><span>Caught Up (' + caughtUp.length + ')</span></div>' +
-      '<div class="agy-dash-grid">' + caughtUp.map(renderAgySessionDashRow).join("") + '</div>');
+      '<div class="agy-dash-grid">' + caughtUp.map((s) => renderAgySessionDashRow(s, "")).join("") + '</div>');
   }
   return kpis + bar + sections.join("");
 }
 
 function renderAgyQueueListHtml() {
-  const qJobs = agyUi.queue || [];
-  return qJobs.length ? qJobs.map((j) => {
+  const qJobs = getVisibleAgyQueueJobs();
+  const bgQCount = (agyUi.queue || []).filter(isBackgroundAgyJob).length;
+  const bgToggleHtml = bgQCount
+    ? '<div class="agy-side-bg-wrap"><button type="button" class="agy-dash-pill' +
+      (agyUi.showBackground ? " ok" : "") +
+      '" onclick="toggleAgyBackgroundSessions()">' +
+      (agyUi.showBackground ? "Hide background (" + bgQCount + ")" : "Background (" + bgQCount + ")") +
+      "</button></div>"
+    : "";
+  const listHtml = qJobs.length ? qJobs.map((j) => {
     const pCls = j.status === "done" ? "pill-green" : j.status === "running" ? "pill-blue" : j.status === "error" ? "pill-red" : "pill-amber";
     return '<div class="mob-item" style="margin-bottom:8px">' +
       '<div class="row" style="justify-content:space-between">' +
         '<strong>' + esc(j.title) + '</strong>' +
         '<div class="row">' +
-          (j.ideaId ? '<span class="pill pill-purple">Idea</span>' : '') +
           '<span class="pill ' + pCls + '">' + esc((j.status || "queued").toUpperCase()) + '</span>' +
           (j.sessionId ? '<button type="button" class="btn-sm btn-primary" onclick="selectAgySession(\'' + esc(j.sessionId) + '\')">Open chat</button>' : '') +
           '<button type="button" class="btn-sm btn-ghost" onclick="cancelAgyJob(\'' + esc(j.id) + '\')">' + (j.status === "running" ? "Stop" : "Remove") + '</button>' +
@@ -6745,7 +8545,8 @@ function renderAgyQueueListHtml() {
       (j.resultPreview ? '<div class="small" style="margin-top:6px;color:#cbd5e1;white-space:pre-wrap">' + esc(j.resultPreview) + '</div>' : '') +
       (j.error ? '<div class="small" style="margin-top:6px;color:#fca5a5">' + esc(j.error) + '</div>' : '') +
     '</div>';
-  }).join("") : '<div class="small">Queue is empty. Dispatch from here or click <strong>Plan w/ AGY</strong> on any Brainstorm idea.</div>';
+  }).join("") : '<div class="small">Queue is empty. Enqueue a task from here or via CLI/MCP.</div>';
+  return listHtml + bgToggleHtml;
 }
 
 function getAgyActiveSessionTokenTotals() {
@@ -6842,7 +8643,321 @@ function renderAgySidebarUsageHtml(ctx) {
       '<div class="bar" style="height:4px;margin-top:5px"><div class="bar-fill ' + agyQuotaBarClass(sum.minPct) + '" style="width:' + Math.max(0, Math.min(100, pct)) + '%"></div></div>' +
     '</button>';
   }).join("");
-  return header + items;
+  const w24 = u && u.breakdown && u.breakdown.windows && u.breakdown.windows["24h"];
+  const splitLine = w24 && w24.total && (w24.total.tokens > 0 || w24.total.calls > 0)
+    ? '<button type="button" class="agy-side-usage-item agy-side-usage-split" onclick="setAgySubTab(\'usage\')">' +
+        '<span class="agy-side-split-label">24h</span>' +
+        '<span class="agy-side-split-manual">' + esc(Math.round(w24.manual.sharePct)) + '% Manual</span>' +
+        '<span class="agy-side-split-dot">&middot;</span>' +
+        '<span class="agy-side-split-auto">' + esc(Math.round(w24.automation.sharePct)) + '% Auto</span>' +
+      '</button>'
+    : '';
+  return header + items + splitLine;
+}
+
+function formatCompactTokens(n) {
+  const v = Number(n || 0);
+  if (v >= 1e6) return (v / 1e6).toFixed(1) + "M";
+  if (v >= 1e3) return Math.round(v / 1e3) + "k";
+  return String(Math.round(v));
+}
+
+function setAgyUsageWindow(win) {
+  if (win !== "5h" && win !== "24h" && win !== "7d") return;
+  agyUi.usageWindow = win;
+  agyUi.usageSelBucket = null;
+  if (document.getElementById("agyShell")) updateAgyInPlace();
+  else render();
+}
+
+function setAgyUsageFilter(filter) {
+  if (filter !== "all" && filter !== "manual" && filter !== "automation") return;
+  agyUi.usageFilter = filter;
+  if (document.getElementById("agyShell")) updateAgyInPlace();
+  else render();
+}
+
+function toggleAgyUsageOpen(key) {
+  if (!agyUi.usageOpen) agyUi.usageOpen = {};
+  agyUi.usageOpen[key] = !agyUi.usageOpen[key];
+  if (document.getElementById("agyShell")) updateAgyInPlace();
+  else render();
+}
+
+function selectAgyUsageBucket(idx) {
+  agyUi.usageSelBucket = agyUi.usageSelBucket === idx ? null : idx;
+  if (document.getElementById("agyShell")) updateAgyInPlace();
+  else render();
+}
+
+function focusAgyUsageSource(key) {
+  agyUi.usageOpen = agyUi.usageOpen || {};
+  agyUi.usageOpen["src:" + key] = true;
+  agyUi.usageFilter = "all";
+  if (document.getElementById("agyShell")) updateAgyInPlace();
+  else render();
+  setTimeout(() => {
+    const el = document.querySelector('[data-usage-src="' + String(key).replace(/"/g, "") + '"]');
+    if (el && el.scrollIntoView) el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, 30);
+}
+
+function agyUsageBucketLabel(iso, winKey) {
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return "";
+  if (winKey === "7d") return d.toLocaleDateString([], { weekday: "short" }) + " " + d.toLocaleTimeString([], { hour: "numeric" });
+  return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+function renderAgyUsageSparkHtml(arr, cls) {
+  const a = Array.isArray(arr) ? arr : [];
+  const mx = a.reduce((m, v) => Math.max(m, Number(v) || 0), 0);
+  if (!mx) return "";
+  return '<div class="agy-spark" role="img" aria-label="Token activity over time">' + a.map((v) => {
+    const h = Math.max(v > 0 ? 6 : 0, Math.round(((Number(v) || 0) / mx) * 100));
+    return '<span class="agy-spark-bar ' + cls + '" style="height:' + h + '%"></span>';
+  }).join("") + '</div>';
+}
+
+function renderAgyUsageTimelineHtml(w, winKey) {
+  const tl = Array.isArray(w.timeline) ? w.timeline : [];
+  if (!tl.length) return "";
+  const mx = tl.reduce((m, b) => Math.max(m, b.manual + b.automation), 0);
+  if (!mx) return "";
+  const sel = agyUi.usageSelBucket;
+  const cols = tl.map((b, i) => {
+    const tot = b.manual + b.automation;
+    const hTot = Math.round((tot / mx) * 100);
+    const hMan = tot ? (b.manual / tot) * hTot : 0;
+    const hAuto = tot ? hTot - hMan : 0;
+    return '<button type="button" class="agy-tl-col' + (sel === i ? " active" : "") + '" aria-pressed="' + (sel === i ? "true" : "false") + '" aria-label="' +
+      esc(agyUsageBucketLabel(b.start, winKey) + ": " + formatCompactTokens(tot) + " tokens") + '" onclick="selectAgyUsageBucket(' + i + ')">' +
+      '<span class="agy-tl-stack">' +
+        (hAuto > 0 ? '<span class="agy-tl-seg is-auto" style="height:' + hAuto + '%"></span>' : '') +
+        (hMan > 0 ? '<span class="agy-tl-seg is-manual" style="height:' + hMan + '%"></span>' : '') +
+      '</span></button>';
+  }).join("");
+  let detail = '<div class="small agy-tl-hint">Tap a bar for details</div>';
+  if (sel != null && tl[sel]) {
+    const b = tl[sel];
+    const endIso = tl[sel + 1] ? tl[sel + 1].start : new Date(Date.parse(b.start) + (w.bucketMs || 0)).toISOString();
+    detail = '<div class="agy-tl-detail"><strong>' + esc(agyUsageBucketLabel(b.start, winKey)) + ' &rarr; ' + esc(agyUsageBucketLabel(endIso, winKey)) + '</strong>' +
+      '<span class="mono"><span class="agy-dot agy-dot-manual"></span> ' + esc(formatCompactTokens(b.manual)) + ' manual</span>' +
+      '<span class="mono"><span class="agy-dot agy-dot-auto"></span> ' + esc(formatCompactTokens(b.automation)) + ' auto</span>' +
+      '<span class="mono">' + esc(b.calls) + ' calls</span></div>';
+  }
+  const first = agyUsageBucketLabel(tl[0].start, winKey);
+  return '<div class="agy-tl">' +
+    '<div class="agy-tl-head"><span class="label">Token timeline</span><span class="small mono">peak ' + esc(formatCompactTokens(mx)) + ' / bucket</span></div>' +
+    '<div class="agy-tl-chart">' + cols + '</div>' +
+    '<div class="agy-tl-axis small mono"><span>' + esc(first) + '</span><span>now</span></div>' +
+    detail + '</div>';
+}
+
+function renderAgyUsageDonutHtml(sources) {
+  const list = (sources || []).filter((s) => Number(s.tokens) > 0).slice(0, 8);
+  const tot = list.reduce((a, s) => a + Number(s.tokens), 0);
+  if (!tot) return "";
+  const palette = ["#2dd4bf", "#fbbf24", "#60a5fa", "#f472b6", "#a78bfa", "#34d399", "#fb923c", "#94a3b8"];
+  const R = 38, C = 2 * Math.PI * R;
+  let off = 0;
+  const arcs = list.map((s, i) => {
+    const len = (Number(s.tokens) / tot) * C;
+    const el = '<circle class="agy-donut-seg" role="button" tabindex="0" aria-label="' + esc(s.label + " " + s.sharePct + "%") + '" cx="50" cy="50" r="' + R + '" fill="none" stroke="' + palette[i % palette.length] +
+      '" stroke-width="16" stroke-dasharray="' + len.toFixed(2) + " " + (C - len).toFixed(2) + '" stroke-dashoffset="' + (-off).toFixed(2) +
+      '" transform="rotate(-90 50 50)" onclick="focusAgyUsageSource(\'' + esc(s.key) + '\')" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();focusAgyUsageSource(\'' + esc(s.key) + '\')}"></circle>';
+    off += len;
+    return el;
+  }).join("");
+  const legend = list.map((s, i) => '<button type="button" class="agy-donut-leg" onclick="focusAgyUsageSource(\'' + esc(s.key) + '\')">' +
+    '<span class="agy-donut-sw" style="background:' + palette[i % palette.length] + '"></span>' + esc(s.label) + ' <strong class="mono">' + esc(s.sharePct) + '%</strong></button>').join("");
+  return '<div class="agy-donut-wrap"><svg class="agy-donut" viewBox="0 0 100 100" role="group" aria-label="Usage by source">' + arcs +
+    '<text x="50" y="48" text-anchor="middle" class="agy-donut-num">' + esc(formatCompactTokens(tot)) + '</text><text x="50" y="60" text-anchor="middle" class="agy-donut-sub">tokens</text></svg>' +
+    '<div class="agy-donut-legend">' + legend + '</div></div>';
+}
+
+function renderAgyUsageSourceDetailHtml(s, winKey) {
+  const t = Number(s.tokens) || 0;
+  const pct = (n) => (t > 0 ? Math.round((Number(n) / t) * 100) : 0);
+  const pl = s.pools || {};
+  const stat = (k, v) => '<div class="agy-src-stat"><span class="small">' + k + '</span><strong class="mono">' + esc(v) + '</strong></div>';
+  const convs = Array.isArray(s.topConversations) ? s.topConversations : [];
+  return '<div class="agy-src-detail">' +
+    '<div class="agy-src-stats">' +
+      stat("Input", formatCompactTokens(s.inputTokens)) + stat("Output", formatCompactTokens(s.outputTokens)) +
+      stat("Cache read", formatCompactTokens(s.cacheReadTokens)) + stat("Conversations", s.conversations) +
+      stat("Avg / call", s.calls ? formatCompactTokens(t / s.calls) : "—") + stat("Last active", s.lastAt ? fmtAgyAge(s.lastAt) : "—") +
+    '</div>' +
+    '<div class="small agy-src-sub">Model pool split</div>' +
+    '<div class="agy-breakdown-bar">' +
+      (pl.gemini ? '<div class="agy-pool-gem" style="width:' + pct(pl.gemini) + '%"></div>' : '') +
+      (pl.claude ? '<div class="agy-pool-cla" style="width:' + pct(pl.claude) + '%"></div>' : '') +
+      (pl.other ? '<div class="agy-pool-oth" style="width:' + pct(pl.other) + '%"></div>' : '') +
+    '</div>' +
+    '<div class="small mono agy-src-pools">Gemini ' + pct(pl.gemini) + '% &middot; Claude/GPT ' + pct(pl.claude) + '% &middot; Other ' + pct(pl.other) + '%</div>' +
+    (s.timeline ? '<div class="small agy-src-sub">Activity (' + esc(winKey) + ')</div>' + renderAgyUsageSparkHtml(s.timeline, s.bucket === "automation" ? "is-auto" : "is-manual") : '') +
+    (convs.length ? '<div class="small agy-src-sub">Top conversations</div>' + convs.map((c) =>
+      '<div class="agy-src-conv"><span class="mono agy-src-conv-id">' + esc(String(c.id).slice(0, 8)) + '</span>' +
+      '<span class="mono">' + esc(formatCompactTokens(c.tokens)) + ' tok &middot; ' + esc(c.calls) + 'c</span>' +
+      '<span class="small">' + esc(c.lastAt ? fmtAgyAge(c.lastAt) : "") + '</span></div>').join("") : '') +
+  '</div>';
+}
+
+function renderAgyPoolChipHtml(id, name, p) {
+  const open = Boolean(agyUi.usageOpen["pool:" + id]);
+  return '<div class="agy-breakdown-pool-chip' + (open ? " open" : "") + '">' +
+    '<button type="button" class="agy-ux-head agy-pool-head" aria-expanded="' + (open ? "true" : "false") + '" onclick="toggleAgyUsageOpen(\'pool:' + id + '\')">' +
+      '<span class="agy-breakdown-pool-name">' + esc(name) + '</span>' +
+      '<span class="mono agy-breakdown-pool-split">' + esc(p.manualPct) + '% man &middot; ' + esc(p.automationPct) + '% auto</span>' +
+      '<span class="agy-chev' + (open ? " open" : "") + '" aria-hidden="true">&#9662;</span>' +
+    '</button>' +
+    (open ? '<div class="agy-src-detail mono small">' +
+      '<div>Total: ' + esc(formatCompactTokens(p.totalTokens)) + ' tok</div>' +
+      '<div>Manual: ' + esc(formatCompactTokens(p.manualTokens)) + ' tok &middot; ' + esc(p.manualCalls) + ' calls</div>' +
+      '<div>Automation: ' + esc(formatCompactTokens(p.automationTokens)) + ' tok &middot; ' + esc(p.automationCalls) + ' calls</div>' +
+    '</div>' : '') +
+  '</div>';
+}
+
+function renderAgyUsageBreakdownHtml(breakdown) {
+  const winKey = agyUi.usageWindow === "5h" || agyUi.usageWindow === "7d" ? agyUi.usageWindow : "24h";
+  const filterKey = agyUi.usageFilter === "manual" || agyUi.usageFilter === "automation" ? agyUi.usageFilter : "all";
+  const winBtns = ["5h", "24h", "7d"].map((wk) => {
+    const isAct = winKey === wk;
+    return '<button type="button" class="agy-breakdown-win-btn' + (isAct ? " active" : "") + '" aria-pressed="' + (isAct ? "true" : "false") + '" onclick="setAgyUsageWindow(\'' + wk + '\')">' + wk + '</button>';
+  }).join("");
+
+  const head = '<div class="agy-breakdown-head">' +
+    '<div class="agy-breakdown-title-wrap">' +
+      '<span class="agy-breakdown-title">Manual vs Automation Usage</span>' +
+      '<span class="small agy-breakdown-sub">Local transcripts &amp; sessions</span>' +
+    '</div>' +
+    '<div class="agy-breakdown-seg" role="group" aria-label="Usage breakdown window">' + winBtns + '</div>' +
+  '</div>';
+
+  if (!breakdown || !breakdown.windows) {
+    return '<div class="card agy-breakdown-card">' + head +
+      '<div class="small agy-breakdown-empty">Refresh usage to load the Manual vs Automation breakdown.</div>' +
+    '</div>';
+  }
+
+  const w = breakdown.windows[winKey] || breakdown.windows["24h"];
+  if (!w || (!w.total.tokens && !w.total.calls)) {
+    return '<div class="card agy-breakdown-card">' + head +
+      '<div class="small agy-breakdown-empty">No recorded AI usage in the last ' + esc(winKey) + '.</div>' +
+    '</div>';
+  }
+
+  const manPct = Math.max(0, Math.min(100, Number(w.manual.sharePct) || 0));
+  const autoPct = Math.max(0, Math.min(100, Number(w.automation.sharePct) || 0));
+  const gemPool = w.pools && w.pools.gemini ? w.pools.gemini : null;
+  const claudePool = w.pools && w.pools.claude ? w.pools.claude : null;
+
+  const barHtml =
+    '<div class="agy-breakdown-bar" role="img" aria-label="' + esc(manPct + "% manual, " + autoPct + "% automation") + '">' +
+      (manPct > 0 ? '<div class="agy-breakdown-bar-manual" style="width:' + manPct + '%"></div>' : '') +
+      (autoPct > 0 ? '<div class="agy-breakdown-bar-auto" style="width:' + autoPct + '%"></div>' : '') +
+    '</div>' +
+    '<div class="agy-breakdown-legend">' +
+      '<span class="agy-breakdown-leg-item"><span class="agy-dot agy-dot-manual"></span>Manual <strong>' + esc(manPct) + '%</strong></span>' +
+      '<span class="agy-breakdown-leg-item"><span class="agy-dot agy-dot-auto"></span>Automation <strong>' + esc(autoPct) + '%</strong></span>' +
+      '<span class="agy-breakdown-leg-total mono">' + esc(formatCompactTokens(w.total.tokens)) + ' tok &middot; ' + esc(w.total.calls) + ' calls</span>' +
+    '</div>';
+
+  const kpiCard = (id, cls, label, pill, b, pc) => {
+    const open = Boolean(agyUi.usageOpen["kpi:" + id]);
+    return '<div class="agy-breakdown-kpi ' + cls + '">' +
+      '<button type="button" class="agy-ux-head" aria-expanded="' + (open ? "true" : "false") + '" onclick="toggleAgyUsageOpen(\'kpi:' + id + '\')">' +
+        '<div class="agy-breakdown-kpi-top"><span class="agy-breakdown-kpi-label">' + label + '</span><span class="pill ' + pill + '">' + esc(pc) + '%</span></div>' +
+        '<div class="agy-breakdown-kpi-val mono">' + esc(formatCompactTokens(b.tokens)) + ' <span class="agy-breakdown-kpi-unit">tok</span><span class="agy-chev' + (open ? " open" : "") + '" aria-hidden="true">&#9662;</span></div>' +
+        '<div class="agy-breakdown-kpi-meta">' + esc(b.calls) + ' calls &middot; ' + esc(b.conversations) + ' convs</div>' +
+      '</button>' +
+      (open ? '<div class="agy-src-detail">' +
+        '<div class="agy-src-stats">' +
+          '<div class="agy-src-stat"><span class="small">Input</span><strong class="mono">' + esc(formatCompactTokens(b.inputTokens)) + '</strong></div>' +
+          '<div class="agy-src-stat"><span class="small">Output</span><strong class="mono">' + esc(formatCompactTokens(b.outputTokens)) + '</strong></div>' +
+          '<div class="agy-src-stat"><span class="small">Cache read</span><strong class="mono">' + esc(formatCompactTokens(b.cacheReadTokens)) + '</strong></div>' +
+          '<div class="agy-src-stat"><span class="small">Avg / call</span><strong class="mono">' + (b.calls ? esc(formatCompactTokens(b.tokens / b.calls)) : "—") + '</strong></div>' +
+        '</div>' +
+        '<button type="button" class="agy-breakdown-filter-btn" onclick="setAgyUsageFilter(\'' + id + '\')">Show only ' + label.toLowerCase() + ' sources</button>' +
+      '</div>' : '') +
+    '</div>';
+  };
+  const kpiHtml = '<div class="agy-breakdown-kpis">' +
+    kpiCard("manual", "is-manual", "Manual", "pill-teal", w.manual, manPct) +
+    kpiCard("automation", "is-auto", "Automation", "pill-amber", w.automation, autoPct) +
+  '</div>';
+
+  const poolChips = [];
+  if (gemPool && (gemPool.totalTokens > 0 || gemPool.manualCalls + gemPool.automationCalls > 0)) {
+    poolChips.push(renderAgyPoolChipHtml("gemini", "Gemini", gemPool));
+  }
+  if (claudePool && (claudePool.totalTokens > 0 || claudePool.manualCalls + claudePool.automationCalls > 0)) {
+    poolChips.push(renderAgyPoolChipHtml("claude", "Claude / GPT", claudePool));
+  }
+  const poolsHtml = poolChips.length ? '<div class="agy-breakdown-pools">' + poolChips.join("") + '</div>' : '';
+
+  const allSources = Array.isArray(w.sources) ? w.sources : [];
+  const filteredSources = filterKey === "all"
+    ? allSources
+    : allSources.filter((s) => s.bucket === filterKey);
+  const maxSrcTokens = filteredSources.reduce((mx, s) => Math.max(mx, Number(s.tokens) || 0), 0);
+  const maxSrcCalls = filteredSources.reduce((mx, s) => Math.max(mx, Number(s.calls) || 0), 0);
+
+  const filterBtns = [
+    { id: "all", label: "All (" + allSources.length + ")" },
+    { id: "manual", label: "Manual" },
+    { id: "automation", label: "Automation" },
+  ].map((f) => {
+    const isAct = filterKey === f.id;
+    return '<button type="button" class="agy-breakdown-filter-btn' + (isAct ? " active" : "") + '" aria-pressed="' + (isAct ? "true" : "false") + '" onclick="setAgyUsageFilter(\'' + f.id + '\')">' + esc(f.label) + '</button>';
+  }).join("");
+
+  const rowsHtml = filteredSources.length
+    ? filteredSources.map((s) => {
+        const isAuto = s.bucket === "automation";
+        const barPct = maxSrcTokens > 0
+          ? Math.max(2, Math.round(((Number(s.tokens) || 0) / maxSrcTokens) * 100))
+          : maxSrcCalls > 0
+            ? Math.max(2, Math.round(((Number(s.calls) || 0) / maxSrcCalls) * 100))
+            : 0;
+        const sOpen = Boolean(agyUi.usageOpen["src:" + s.key]);
+        return '<div class="agy-breakdown-row' + (sOpen ? " open" : "") + '" data-usage-src="' + esc(s.key) + '">' +
+          '<button type="button" class="agy-ux-head" aria-expanded="' + (sOpen ? "true" : "false") + '" onclick="toggleAgyUsageOpen(\'src:' + esc(s.key) + '\')">' +
+          '<div class="agy-breakdown-row-top">' +
+            '<div class="agy-breakdown-row-name">' +
+              '<span class="agy-breakdown-tag ' + (isAuto ? "is-auto" : "is-manual") + '">' + (isAuto ? "AUTO" : "MAN") + '</span>' +
+              '<span class="agy-breakdown-source-label">' + esc(s.label) + '</span>' +
+            '</div>' +
+            '<div class="agy-breakdown-row-stats mono">' +
+              '<strong>' + esc(formatCompactTokens(s.tokens)) + '</strong>' +
+              '<span class="agy-breakdown-row-pct">' + esc(s.sharePct) + '%</span>' +
+              '<span class="agy-breakdown-row-calls">' + esc(s.calls) + 'c</span>' +
+              '<span class="agy-chev' + (sOpen ? " open" : "") + '" aria-hidden="true">&#9662;</span>' +
+            '</div>' +
+          '</div>' +
+          '<div class="agy-breakdown-row-bar">' +
+            '<div class="agy-breakdown-row-fill ' + (isAuto ? "is-auto" : "is-manual") + '" style="width:' + barPct + '%"></div>' +
+          '</div>' +
+          '</button>' +
+          (sOpen ? renderAgyUsageSourceDetailHtml(s, winKey) : '') +
+        '</div>';
+      }).join("")
+    : '<div class="small agy-breakdown-empty">No ' + esc(filterKey) + ' sources in the last ' + esc(winKey) + '.</div>';
+
+  return '<div class="card agy-breakdown-card">' +
+    head +
+    barHtml +
+    renderAgyUsageTimelineHtml(w, winKey) +
+    kpiHtml +
+    poolsHtml +
+    renderAgyUsageDonutHtml(allSources) +
+    '<div class="agy-breakdown-sources-head">' +
+      '<span class="label">By Source</span>' +
+      '<div class="agy-breakdown-filters" role="group" aria-label="Filter usage sources">' + filterBtns + '</div>' +
+    '</div>' +
+    '<div class="agy-breakdown-list">' + rowsHtml + '</div>' +
+  '</div>';
 }
 
 function renderAgyUsageViewHtml(ctx) {
@@ -6875,7 +8990,11 @@ function renderAgyUsageViewHtml(ctx) {
   '</div>';
 
   let groupsHtml = "";
-  if (!groups.length) {
+  if (u.supported === false) {
+    groupsHtml = '<div class="card"><div class="small">' +
+      esc(u.description || "This agent harness does not report quota usage.") +
+    '</div></div>';
+  } else if (!groups.length) {
     groupsHtml = '<div class="card"><div class="small">' +
       (agyUi.usageLoading
         ? "Fetching live /usage quotas from agy CLI..."
@@ -6897,7 +9016,10 @@ function renderAgyUsageViewHtml(ctx) {
         const winLabel = b.window === "5h" ? "5h rolling" : b.window === "weekly" ? "7-day weekly" : (b.window || "");
         const cd = fmtAgyCountdown(b.resetTime);
         const loc = fmtAgyResetLocal(b.resetTime);
+        const bKey = "q:" + g.name + ":" + (b.window || b.name || "");
+        const bOpen = Boolean(agyUi.usageOpen[bKey]);
         return '<div class="agy-bucket">' +
+          '<button type="button" class="agy-ux-head" aria-expanded="' + (bOpen ? "true" : "false") + '" onclick="toggleAgyUsageOpen(\'' + esc(bKey.replace(/'/g, "")) + '\')">' +
           '<div class="row" style="justify-content:space-between;align-items:baseline;gap:6px">' +
             '<div class="row" style="gap:6px;align-items:baseline">' +
               '<span style="font-weight:700;font-size:0.86rem">' + esc(b.name || b.window || "Quota") + '</span>' +
@@ -6911,7 +9033,18 @@ function renderAgyUsageViewHtml(ctx) {
               ? '<span style="color:#5eead4">Full &mdash; ' + (b.window === "5h" ? "5h " : b.window === "weekly" ? "7d " : "") + 'window starts on first use</span>'
               : ('<span>Resets in <strong>' + esc(cd) + '</strong></span>' + (loc ? '<span class="mono">' + esc(loc) + '</span>' : ''))) +
           '</div>' +
-          (desc ? '<div class="small" style="font-size:0.72rem;color:#94a3b8;margin-top:4px">' + esc(desc) + '</div>' : '') +
+          '<span class="small agy-bucket-toggle">' + (bOpen ? "less" : "details") + '<span class="agy-chev' + (bOpen ? " open" : "") + '" aria-hidden="true">&#9662;</span></span>' +
+          '</button>' +
+          (bOpen ? '<div class="agy-src-detail">' +
+            '<div class="agy-src-stats">' +
+              '<div class="agy-src-stat"><span class="small">Remaining</span><strong class="mono">' + esc(pct) + '%</strong></div>' +
+              '<div class="agy-src-stat"><span class="small">Used</span><strong class="mono">' + esc(used) + '%</strong></div>' +
+              '<div class="agy-src-stat"><span class="small">Window</span><strong class="mono">' + esc(winLabel || "—") + '</strong></div>' +
+              '<div class="agy-src-stat"><span class="small">Resets in</span><strong class="mono">' + esc(isUnusedFull ? "on first use" : cd || "—") + '</strong></div>' +
+              '<div class="agy-src-stat"><span class="small">Reset at</span><strong class="mono">' + esc(loc || "—") + '</strong></div>' +
+            '</div>' +
+            (desc ? '<div class="small">' + esc(desc) + '</div>' : '') +
+          '</div>' : '') +
         '</div>';
       }).join("");
       const models = Array.isArray(g.models) ? g.models : [];
@@ -6928,28 +9061,69 @@ function renderAgyUsageViewHtml(ctx) {
           (gSum.minPct != null ? '<span class="pill ' + agyQuotaPillClass(gSum.minPct) + '">' + esc(gSum.minPct) + '% min</span>' : '') +
         '</div>' +
         bucketsHtml +
-        modelsHtml +
+        (models.length ? '<button type="button" class="agy-ux-head small" aria-expanded="' + (agyUi.usageOpen["m:" + g.name] ? "true" : "false") + '" onclick="toggleAgyUsageOpen(\'m:' + esc(String(g.name).replace(/'/g, "")) + '\')">' + models.length + ' model' + (models.length === 1 ? "" : "s") + ' in this pool <span class="agy-chev' + (agyUi.usageOpen["m:" + g.name] ? " open" : "") + '" aria-hidden="true">&#9662;</span></button>' : '') +
+        ((agyUi.usageOpen["m:" + g.name] || isAct) ? modelsHtml : '') +
       '</div>';
     }).join("") + '</div>';
   }
 
   const sessTotals = getAgyActiveSessionTokenTotals();
+  const sessOpen = Boolean(agyUi.usageOpen["sess"]);
+  const sessPct = (n) => (sessTotals.total > 0 ? Math.round((Number(n) / sessTotals.total) * 100) : 0);
   const sessHtml = sessTotals.count > 0 && sessTotals.total > 0
     ? '<div class="card">' +
+        '<button type="button" class="agy-ux-head" aria-expanded="' + (sessOpen ? "true" : "false") + '" onclick="toggleAgyUsageOpen(\'sess\')">' +
         '<div class="row" style="justify-content:space-between;margin-bottom:8px">' +
           '<span class="label">Active Chat Session Tokens (' + esc(sessTotals.count) + ' turn' + (sessTotals.count === 1 ? "" : "s") + ')</span>' +
-          '<span class="pill pill-blue mono">' + esc(sessTotals.total.toLocaleString()) + ' total</span>' +
+          '<span><span class="pill pill-blue mono">' + esc(sessTotals.total.toLocaleString()) + ' total</span><span class="agy-chev' + (sessOpen ? " open" : "") + '" aria-hidden="true">&#9662;</span></span>' +
         '</div>' +
         '<div class="row" style="gap:8px">' +
           '<span class="chip">Input: <strong class="mono">' + esc(sessTotals.input.toLocaleString()) + '</strong></span>' +
           '<span class="chip">Output: <strong class="mono">' + esc(sessTotals.output.toLocaleString()) + '</strong></span>' +
           '<span class="chip">Thinking: <strong class="mono">' + esc(sessTotals.thinking.toLocaleString()) + '</strong></span>' +
           '<span class="chip">Cache read: <strong class="mono">' + esc(sessTotals.cacheRead.toLocaleString()) + '</strong></span>' +
-        '</div>' +
+        '</div></button>' +
+        (sessOpen ? '<div class="agy-src-detail">' +
+          '<div class="agy-breakdown-bar">' +
+            '<div class="agy-pool-gem" style="width:' + sessPct(sessTotals.input) + '%"></div>' +
+            '<div class="agy-pool-cla" style="width:' + sessPct(sessTotals.output) + '%"></div>' +
+            '<div class="agy-pool-oth" style="width:' + sessPct(sessTotals.thinking) + '%"></div>' +
+          '</div>' +
+          '<div class="small mono agy-src-pools">Input ' + sessPct(sessTotals.input) + '% &middot; Output ' + sessPct(sessTotals.output) + '% &middot; Thinking ' + sessPct(sessTotals.thinking) + '% &middot; Cache read ' + sessPct(sessTotals.cacheRead) + '%</div>' +
+          '<div class="small mono">Avg per turn: ' + esc(formatCompactTokens(sessTotals.total / sessTotals.count)) + ' tok</div>' +
+        '</div>' : '') +
       '</div>'
     : '';
 
-  return headerCard + groupsHtml + sessHtml;
+  const econ = (u && u.economy) || (ctx.info && ctx.info.economy) || null;
+  const econHtml = econ
+    ? '<div class="card agy-economy-card">' +
+        '<div class="agy-economy-head">' +
+          '<div class="row">' +
+            '<span class="agy-economy-title">Token Economy &amp; Quota Saver</span>' +
+            '<span class="pill ' + (econ.active ? "pill-amber" : "pill-green") + '">' +
+              esc(econ.mode === "on" ? "FORCED ON" : econ.mode === "off" ? "OFF" : econ.active ? "AUTO — ACTIVE" : "AUTO — STANDBY") +
+            '</span>' +
+          '</div>' +
+          '<div class="agy-economy-actions">' +
+            '<button type="button" class="btn-sm ' + (econ.mode === "auto" ? "btn-teal" : "btn-ghost") + '" onclick="setAgyEconomyMode(\'auto\')">Auto</button>' +
+            '<button type="button" class="btn-sm ' + (econ.mode === "on" ? "btn-teal" : "btn-ghost") + '" onclick="setAgyEconomyMode(\'on\')">Economy ON</button>' +
+            '<button type="button" class="btn-sm ' + (econ.mode === "off" ? "btn-teal" : "btn-ghost") + '" onclick="setAgyEconomyMode(\'off\')">Off</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="agy-economy-meta">' +
+          '<span class="chip">Gemini Wk: <strong>' + esc(econ.geminiWeeklyPct != null ? econ.geminiWeeklyPct + "%" : "—") + '</strong></span>' +
+          '<span class="chip">Claude Wk: <strong>' + esc(econ.claudeWeeklyPct != null ? econ.claudeWeeklyPct + "%" : "—") + '</strong></span>' +
+          '<span class="chip">Chat target: <strong class="mono">' + esc(econ.recommendedChatModel || "—") + '</strong></span>' +
+          '<span class="chip">Fast target: <strong class="mono">' + esc(econ.recommendedFastModel || "—") + '</strong></span>' +
+        '</div>' +
+        '<button type="button" class="agy-ux-head small" aria-expanded="' + (agyUi.usageOpen["econ"] ? "true" : "false") + '" onclick="toggleAgyUsageOpen(\'econ\')">How Auto mode decides <span class="agy-chev' + (agyUi.usageOpen["econ"] ? " open" : "") + '" aria-hidden="true">&#9662;</span></button>' +
+        (agyUi.usageOpen["econ"] ? '<div class="small agy-src-detail">Auto activates when Gemini weekly quota drops &le; ' + esc(econ.geminiLowPct) + '% (cross-pool routes heavy Gemini to Claude while Claude weekly &ge; ' + esc(econ.claudeMinPct) + '%).</div>' : '') +
+      '</div>'
+    : '';
+
+  const breakdownHtml = renderAgyUsageBreakdownHtml(u.breakdown);
+  return headerCard + breakdownHtml + econHtml + groupsHtml + sessHtml;
 }
 
 function handleAgyPromptKeydown(event) {
@@ -6966,49 +9140,231 @@ function handleAgyPromptKeydown(event) {
   }
 }
 
+const AGY_SVG_CAMERA = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>';
+const AGY_SVG_GLOBE = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>';
+const AGY_SVG_QUEUE = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>';
+const AGY_SVG_MIC = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>';
+const AGY_SVG_STOP = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>';
+const AGY_SVG_SEND = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>';
+const AGY_SVG_SPINNER = '<svg class="agy-spin" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>';
+
+function renderAgyComposerStatusHtml() {
+  if (agyUi.voiceState === "recording") {
+    const engineLabel = agyUi.voiceEngine === "whisper" ? "Whisper" : "Voice";
+    return '<div class="agy-voice-bar" role="status" aria-live="polite">' +
+      '<div class="agy-voice-meta">' +
+        '<span class="agy-voice-dot" aria-hidden="true"></span>' +
+        '<div class="agy-voice-bars" id="agyVoiceBars" aria-hidden="true">' +
+          '<span class="agy-voice-bar-seg"></span>' +
+          '<span class="agy-voice-bar-seg"></span>' +
+          '<span class="agy-voice-bar-seg"></span>' +
+          '<span class="agy-voice-bar-seg"></span>' +
+          '<span class="agy-voice-bar-seg"></span>' +
+        '</div>' +
+        '<span class="agy-voice-timer mono" id="agyVoiceTimer">' + esc(formatAgyVoiceDuration(agyUi.voiceElapsedSec)) + '</span>' +
+        '<span class="agy-voice-engine">' + esc(engineLabel) + '</span>' +
+      '</div>' +
+      '<div class="agy-voice-actions">' +
+        '<button type="button" class="agy-voice-btn-sm agy-voice-cancel" onclick="cancelAgyVoice()">Cancel</button>' +
+        '<button type="button" class="agy-voice-btn-sm agy-voice-done" onclick="stopAgyVoice()">Done</button>' +
+      '</div>' +
+    '</div>';
+  }
+  if (agyUi.voiceState === "transcribing") {
+    return '<div class="agy-voice-transcribing" role="status" aria-live="polite">' +
+      AGY_SVG_SPINNER +
+      '<span>Transcribing with Whisper...</span>' +
+    '</div>';
+  }
+  const parts = [];
+  if (agyUi.voiceError) {
+    parts.push(
+      '<div class="agy-voice-error" role="alert">' +
+        '<span>' + esc(agyUi.voiceError) + '</span>' +
+        '<button type="button" class="agy-mode-dismiss" onclick="clearAgyVoiceError()" aria-label="Dismiss voice notice">&times;</button>' +
+      '</div>'
+    );
+  }
+  if (agyUi.browserMode) {
+    parts.push(
+      '<div class="agy-mode-banner" role="status">' +
+        '<span class="agy-mode-banner-text">' + AGY_SVG_GLOBE + '<span>/browser armed for next turn</span></span>' +
+        '<button type="button" class="agy-mode-dismiss" onclick="toggleAgyBrowserMode()" aria-label="Disable /browser mode">&times;</button>' +
+      '</div>'
+    );
+  }
+  return parts.join("");
+}
+
+function renderAgyVoiceBtnInner() {
+  if (agyUi.voiceState === "recording") return AGY_SVG_STOP;
+  if (agyUi.voiceState === "transcribing") return AGY_SVG_SPINNER;
+  return AGY_SVG_MIC;
+}
+
+function renderAgyAttachBtnInner() {
+  const count = Array.isArray(agyUi.pendingImages) ? agyUi.pendingImages.length : 0;
+  return AGY_SVG_CAMERA +
+    '<span class="agy-tool-label">Photo</span>' +
+    (count > 0 ? '<span class="agy-tool-badge">' + count + '</span>' : '');
+}
+
 function renderAgyComposerActionHtml(ctx) {
   const hasContent = Boolean((agyUi.promptDraft || "").trim() || (Array.isArray(agyUi.pendingImages) && agyUi.pendingImages.length));
   return agyUi.streaming
-    ? '<button type="button" class="btn-sm btn-danger" onclick="stopAgyRun()">Stop &#9632;</button>'
-    : '<button type="button" class="agy-send-btn" onclick="sendAgyChat()" ' + (ctx.available && hasContent ? "" : "disabled") + '>Send &uarr;</button>';
+    ? '<button type="button" class="agy-send-btn agy-stop-btn" onclick="stopAgyRun()" aria-label="Stop generation" title="Stop">' + AGY_SVG_STOP + '<span class="agy-tool-label">Stop</span></button>'
+    : '<button type="button" class="agy-send-btn" onclick="sendAgyChat()" ' + (ctx.available && hasContent ? "" : "disabled") + ' aria-label="Send message" title="Send">' + AGY_SVG_SEND + '<span class="agy-tool-label">Send</span></button>';
+}
+
+function syncAgyComposerChrome(ctxArg) {
+  const ctx = ctxArg || getAgyRenderContext();
+  const hasImages = Array.isArray(agyUi.pendingImages) && agyUi.pendingImages.length > 0;
+  const hasContent = Boolean((agyUi.promptDraft || "").trim() || hasImages);
+
+  const compEl = document.getElementById("agyComposer");
+  if (compEl) {
+    compEl.classList.toggle("is-recording", agyUi.voiceState === "recording");
+    compEl.classList.toggle("is-browser-armed", Boolean(agyUi.browserMode));
+  }
+
+  const statusWrap = document.getElementById("agyComposerStatusWrap");
+  if (statusWrap) {
+    const nextStatus = renderAgyComposerStatusHtml();
+    if (statusWrap.innerHTML !== nextStatus) statusWrap.innerHTML = nextStatus;
+  }
+
+  const imgBtn = document.getElementById("agyAttachImgBtn");
+  if (imgBtn) {
+    imgBtn.className = "agy-tool-btn" + (hasImages ? " has-badge" : "");
+    const nextImgHtml = renderAgyAttachBtnInner();
+    if (imgBtn.innerHTML !== nextImgHtml) imgBtn.innerHTML = nextImgHtml;
+  }
+
+  const browserBtn = document.getElementById("agyBrowserBtn");
+  if (browserBtn) {
+    browserBtn.className = "agy-tool-btn" + (agyUi.browserMode ? " is-active" : "");
+    browserBtn.setAttribute("aria-pressed", agyUi.browserMode ? "true" : "false");
+  }
+
+  const vBtn = document.getElementById("agyVoiceBtn");
+  if (vBtn) {
+    const cls = "agy-mic-btn" +
+      (agyUi.voiceState === "recording" ? " is-recording" : "") +
+      (agyUi.voiceState === "transcribing" ? " is-transcribing" : "");
+    if (vBtn.className !== cls) vBtn.className = cls;
+    vBtn.disabled = (agyUi.voiceState === "transcribing");
+    vBtn.setAttribute("aria-pressed", agyUi.voiceState === "recording" ? "true" : "false");
+    vBtn.setAttribute(
+      "aria-label",
+      agyUi.voiceState === "recording"
+        ? "Stop recording and transcribe"
+        : (agyUi.voiceState === "transcribing" ? "Transcribing voice" : "Dictate with Whisper mic")
+    );
+    const nextVoiceHtml = renderAgyVoiceBtnInner();
+    if (vBtn.innerHTML !== nextVoiceHtml) vBtn.innerHTML = nextVoiceHtml;
+  }
+
+  const qBtn = document.getElementById("agyQueueFromChatBtn");
+  if (qBtn) {
+    qBtn.disabled = !(ctx.available && !agyUi.streaming && hasContent);
+  }
+
+  const metaEl = document.getElementById("agySessionMeta");
+  if (metaEl) {
+    metaEl.textContent = agyUi.activeSession && agyUi.activeSession.conversationId
+      ? "Session " + agyUi.activeSession.conversationId.slice(0, 8)
+      : "New chat";
+  }
+
+  const actWrap = document.getElementById("agyActionBtnWrap");
+  if (actWrap) {
+    const nextAct = renderAgyComposerActionHtml(ctx);
+    if (actWrap.innerHTML !== nextAct) actWrap.innerHTML = nextAct;
+  }
+
+  const trayWrap = document.getElementById("agyImageTrayWrap");
+  if (trayWrap) {
+    const nextTray = renderAgyImageTrayHtml();
+    if (trayWrap.innerHTML !== nextTray) trayWrap.innerHTML = nextTray;
+  }
+}
+
+function toggleAgyBrowserMode() {
+  agyUi.browserMode = !agyUi.browserMode;
+  syncAgyComposerChrome();
+  const inp = document.getElementById("agyPromptInput");
+  if (inp) {
+    inp.placeholder = agyUi.browserMode
+      ? "Describe a /browser task..."
+      : "Message Polly...";
+    inp.focus();
+  }
 }
 
 function renderAgyComposerHtml(ctx) {
   if (!ctx.unlocked) {
     return '<div class="agy-composer" id="agyComposer">' +
-      '<div class="row" style="justify-content:space-between;align-items:center">' +
-        '<span class="small" style="color:#cbd5e1">Unlock with your 6-digit PIN to send prompts or edit code.</span>' +
+      '<div class="agy-composer-unlock">' +
+        '<span class="agy-composer-unlock-msg">Unlock with your 6-digit PIN to send prompts or edit code.</span>' +
         '<button type="button" class="agy-send-btn" onclick="openAuthModal()">Unlock</button>' +
       '</div>' +
     '</div>';
   }
   const hasImages = Array.isArray(agyUi.pendingImages) && agyUi.pendingImages.length > 0;
-  return '<div class="agy-composer" id="agyComposer" ondragover="handleAgyDragOver(event)" ondragleave="handleAgyDragLeave(event)" ondrop="handleAgyDrop(event)">' +
+  const hasContent = Boolean((agyUi.promptDraft || "").trim() || hasImages);
+  const placeholderText = agyUi.browserMode
+    ? "Describe a /browser task..."
+    : "Message Polly...";
+  const compCls = "agy-composer" +
+    (agyUi.voiceState === "recording" ? " is-recording" : "") +
+    (agyUi.browserMode ? " is-browser-armed" : "");
+  const micCls = "agy-mic-btn" +
+    (agyUi.voiceState === "recording" ? " is-recording" : "") +
+    (agyUi.voiceState === "transcribing" ? " is-transcribing" : "");
+  return '<div class="' + compCls + '" id="agyComposer" ondragover="handleAgyDragOver(event)" ondragleave="handleAgyDragLeave(event)" ondrop="handleAgyDrop(event)">' +
+    '<div id="agyComposerStatusWrap">' + renderAgyComposerStatusHtml() + '</div>' +
     '<div id="agyImageTrayWrap">' + renderAgyImageTrayHtml() + '</div>' +
-    '<textarea id="agyPromptInput" rows="1" placeholder="Message AGY or attach / paste an image..." oninput="agyUi.promptDraft=this.value;autoResizeAgyInput(this);updateAgyComposerActionOnly()" onpaste="handleAgyPaste(event)" onkeydown="handleAgyPromptKeydown(event)">' + esc(agyUi.promptDraft) + '</textarea>' +
+    '<textarea id="agyPromptInput" rows="1" placeholder="' + esc(placeholderText) + '" oninput="agyUi.promptDraft=this.value;autoResizeAgyInput(this);updateAgyComposerActionOnly()" onpaste="handleAgyPaste(event)" onkeydown="handleAgyPromptKeydown(event)">' + esc(agyUi.promptDraft) + '</textarea>' +
     '<div class="agy-composer-bar">' +
-      '<div class="row" style="gap:6px">' +
-        '<input type="file" id="agyImageFileInput" accept="image/*" multiple style="display:none" onchange="handleAgyImageSelect(event)" />' +
-        '<button type="button" id="agyAttachImgBtn" class="btn-sm ' + (hasImages ? "btn-blue" : "btn-ghost") + '" onclick="document.getElementById(\'agyImageFileInput\').click()" title="Attach picture / take photo" aria-label="Attach picture">' +
-          '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg><span class="hide-mobile">Photo</span>' + (hasImages ? ' (' + agyUi.pendingImages.length + ')' : '') +
+      '<div class="agy-tool-group">' +
+        '<input type="file" id="agyImageFileInput" class="agy-hidden-input" accept="image/*" multiple onchange="handleAgyImageSelect(event)" />' +
+        '<button type="button" id="agyAttachImgBtn" class="agy-tool-btn' + (hasImages ? " has-badge" : "") + '" onclick="document.getElementById(\'agyImageFileInput\').click()" title="Attach photo or take picture" aria-label="Attach photo">' +
+          renderAgyAttachBtnInner() +
         '</button>' +
-        (ctx.hasSpeech ? '<button type="button" id="agyVoiceBtn" class="btn-sm ' + (agyUi.voiceActive ? "btn-amber" : "btn-ghost") + '" onclick="startAgyVoice()">' + (agyUi.voiceActive ? "Listening" : "Mic") + '</button>' : '') +
-        '<button type="button" id="agyQueueFromChatBtn" class="btn-sm btn-ghost" onclick="enqueueAgyTask(true)" ' + (ctx.available && !agyUi.streaming ? "" : "disabled") + '>Queue</button>' +
-        '<span class="small hide-mobile" id="agySessionMeta">' + (agyUi.activeSession && agyUi.activeSession.conversationId ? 'Session ' + esc(agyUi.activeSession.conversationId.slice(0, 8)) : 'New chat') + '</span>' +
+        '<button type="button" id="agyBrowserBtn" class="agy-tool-btn' + (agyUi.browserMode ? " is-active" : "") + '" onclick="toggleAgyBrowserMode()" aria-pressed="' + (agyUi.browserMode ? "true" : "false") + '" title="Run next turn with /browser pass-through" aria-label="Toggle /browser pass-through">' +
+          AGY_SVG_GLOBE + '<span class="agy-tool-label">Browser</span>' +
+        '</button>' +
+        '<button type="button" id="agyQueueFromChatBtn" class="agy-tool-btn" onclick="enqueueAgyTask(true)" ' + (ctx.available && !agyUi.streaming && hasContent ? "" : "disabled") + ' title="Send prompt to background worker queue" aria-label="Queue task">' +
+          AGY_SVG_QUEUE + '<span class="agy-tool-label">Queue</span>' +
+        '</button>' +
+        '<span class="agy-session-meta hide-mobile" id="agySessionMeta">' + (agyUi.activeSession && agyUi.activeSession.conversationId ? 'Session ' + esc(agyUi.activeSession.conversationId.slice(0, 8)) : 'New chat') + '</span>' +
       '</div>' +
-      '<div class="row" id="agyActionBtnWrap">' + renderAgyComposerActionHtml(ctx) + '</div>' +
+      '<div class="agy-action-group">' +
+        '<button type="button" id="agyVoiceBtn" class="' + micCls + '" onclick="toggleAgyVoice()" aria-pressed="' + (agyUi.voiceState === "recording" ? "true" : "false") + '" aria-label="' + (agyUi.voiceState === "recording" ? "Stop recording and transcribe" : "Dictate with Whisper mic") + '" title="Dictate with local Whisper" ' + (agyUi.voiceState === "transcribing" ? "disabled" : "") + '>' +
+          renderAgyVoiceBtnInner() +
+        '</button>' +
+        '<div id="agyActionBtnWrap">' + renderAgyComposerActionHtml(ctx) + '</div>' +
+      '</div>' +
     '</div>' +
   '</div>';
 }
 
 function renderAgyPaneHtml(ctx) {
   if (agyUi.subTab === "sessions") {
+    const qVal = agyUi.sessionSearchQuery || "";
     return '<div class="agy-subpane" id="agySubpane">' +
-      '<div id="agySessionsList" style="display:flex;flex-direction:column;gap:10px">' + renderAgySessionsListHtml() + '</div>' +
+      '<div id="agySessionsSearchBar" class="agy-sessions-search-bar">' +
+        '<div class="apps-search-wrap agy-sessions-search-wrap">' +
+          '<span class="apps-search-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg></span>' +
+          '<input id="agySessionsSearchInput" type="search" class="apps-search-input agy-sessions-search-input" aria-label="Search old and hidden sessions" placeholder="Search old &amp; hidden sessions..." autocomplete="off" spellcheck="false" value="' + esc(qVal) + '" oninput="onAgySessionSearchInput(this.value)" onkeydown="if(event.key===\'Escape\'){clearAgySessionSearch();this.blur();}" />' +
+          '<button type="button" id="agySessionsSearchClear" class="apps-search-clear agy-sessions-search-clear' + (qVal.trim() ? " is-visible" : "") + '" onclick="clearAgySessionSearch()" aria-label="Clear session search">&times;</button>' +
+        '</div>' +
+      '</div>' +
+      '<div id="agySessionsList" class="agy-sessions-list">' + renderAgySessionsListHtml() + '</div>' +
     '</div>';
   }
   if (agyUi.subTab === "queue") {
-    const qJobs = agyUi.queue || [];
+    const qJobs = getVisibleAgyQueueJobs();
     return '<div class="agy-subpane" id="agySubpane">' +
       '<div class="card">' +
         '<div class="label" style="margin-bottom:8px">Enqueue Headless Background Task</div>' +
@@ -7047,6 +9403,7 @@ function computeAgyDashboardKey() {
   const tick = hasRunning ? Math.floor(Date.now() / 15000) : Math.floor(Date.now() / 60000);
   return [
     "chat",
+    agyUi.showBackground ? "1" : "0",
     agyUi.notifyEnabled ? "1" : "0",
     activeId,
     tick,
@@ -7058,7 +9415,8 @@ function computeAgyDashboardKey() {
 
 function computeAgySidebarKey() {
   const activeId = agyUi.activeSession && agyUi.activeSession.id ? agyUi.activeSession.id : "";
-  return activeId + "|" + (agyUi.defaultSessionId || "") + "|" + getSortedAgySessions().map((s) =>
+  const bgCount = (agyUi.sessions || []).filter((s) => !isUserHiddenAgySession(s) && isBackgroundAgySession(s)).length;
+  return (agyUi.showBackground ? "1" : "0") + "|" + bgCount + "|" + activeId + "|" + (agyUi.defaultSessionId || "") + "|" + getSortedAgySessions().map((s) =>
     s.id + ":" + (s.isDefault ? "1" : "0") + ":" + (s.updatedAt || "") + ":" + (s.messageCount || 0) + ":" + (s.title || "") + ":" + (s.runStatus || "") + ":" + (s.needsAttention ? "1" : "0") + ":" + (s.attentionKind || "") + ":" + (s.attentionSnippet || "")
   ).join(";");
 }
@@ -7066,15 +9424,22 @@ function computeAgySidebarKey() {
 function computeAgySessionsListKey() {
   const sorted = getSortedAgySessions();
   const activeId = agyUi.activeSession && agyUi.activeSession.id ? agyUi.activeSession.id : "";
+  const bgCount = (agyUi.sessions || []).filter((s) => !isUserHiddenAgySession(s) && isBackgroundAgySession(s)).length;
+  const hiddenCount = (agyUi.sessions || []).filter(isUserHiddenAgySession).length;
   const hasRunning = sorted.some((s) => s.runStatus === "running");
   const tick = hasRunning ? Math.floor(Date.now() / 15000) : Math.floor(Date.now() / 60000);
-  return (agyUi.dashFilter || "all") + "|" + (agyUi.notifyEnabled ? "1" : "0") + "|" + activeId + "|" + (agyUi.defaultSessionId || "") + "|" + tick + "|" + sorted.map((s) =>
+  const q = String(agyUi.sessionSearchQuery || "").trim();
+  const srvIds = Array.isArray(agyUi.sessionSearchResults)
+    ? agyUi.sessionSearchResults.map((s) => s.id + ":" + (s.userHidden ? "H" : "V") + ":" + (s.matchSource || "") + ":" + (s.matchSnippet ? s.matchSnippet.length : 0)).join(",")
+    : "";
+  return (agyUi.dashFilter || "all") + "|" + getAgyHarnessShortLabel() + "|" + (agyUi.showBackground ? "1" : "0") + "|" + bgCount + "|" + hiddenCount + "|" + (agyUi.notifyEnabled ? "1" : "0") + "|" + activeId + "|" + (agyUi.defaultSessionId || "") + "|" + tick + "|q=" + q + "|l=" + (agyUi.sessionSearchLoading ? "1" : "0") + "|sr=" + srvIds + "|" + sorted.map((s) =>
     s.id + ":" + (s.isDefault ? "1" : "0") + ":" + (s.updatedAt || "") + ":" + (s.messageCount || 0) + ":" + (s.title || "") + ":" + (s.runStatus || "") + ":" + (s.needsAttention ? "1" : "0") + ":" + (s.attentionKind || "") + ":" + (s.attentionSnippet || "")
   ).join(";");
 }
 
 function computeAgyQueueListKey() {
-  return (agyUi.queue || []).map((j) =>
+  const bgQCount = (agyUi.queue || []).filter(isBackgroundAgyJob).length;
+  return (agyUi.showBackground ? "1" : "0") + "|" + bgQCount + "|" + getVisibleAgyQueueJobs().map((j) =>
     j.id + ":" + (j.status || "") + ":" + (j.durationSec ?? "") + ":" + (j.resultPreview || "") + ":" + (j.error || "")
   ).join(";");
 }
@@ -7084,9 +9449,11 @@ function computeAgyUsageBadgeKey(ctx) {
   return [
     u.fetchedAt || "",
     u.stale ? "1" : "0",
+    (u.breakdown && u.breakdown.generatedAt) || "",
     agyUi.usageLoading ? "1" : "0",
     agyUi.usageError || u.error || "",
     ctx.curModelId || "",
+    ctx.curHarnessId || "",
     ctx.curMode || "",
     ctx.curWs || "",
     ctx.available ? "1" : "0",
@@ -7100,6 +9467,11 @@ function computeAgyUsageKey(ctx) {
   return [
     u.fetchedAt || "",
     u.stale ? "1" : "0",
+    (u.breakdown && u.breakdown.generatedAt) || "",
+    agyUi.usageWindow || "24h",
+    agyUi.usageFilter || "all",
+    Object.keys(agyUi.usageOpen || {}).filter((k) => agyUi.usageOpen[k]).sort().join(","),
+    agyUi.usageSelBucket == null ? "" : agyUi.usageSelBucket,
     agyUi.usageLoading ? "1" : "0",
     agyUi.usageError || u.error || "",
     ctx.curModelId || "",
@@ -7127,6 +9499,7 @@ function renderAgy() {
     wsSelect: ctx.wsKey,
     modSelect: ctx.modKey,
     modeSelect: ctx.modeKey,
+    harnessSelect: ctx.harnessKey,
     sessionsList: agyUi.subTab === "sessions" ? computeAgySessionsListKey() : "",
     queueList: agyUi.subTab === "queue" ? computeAgyQueueListKey() : "",
     usageView: agyUi.subTab === "usage" ? computeAgyUsageKey(ctx) : "",
@@ -7143,14 +9516,10 @@ function renderAgy() {
           '<div style="font-weight:800;font-size:1.05rem">AGY Workspace &amp; Model</div>' +
           '<button type="button" class="btn-sm btn-primary" onclick="closeAgySettings()">Done</button>' +
         '</div>' +
-        '<div class="small" id="agyMobHostMeta" style="margin-bottom:4px">' +
-          '<span class="pill ' + (available ? "pill-green" : "pill-amber") + '">' +
-            '<span class="dot ' + (available ? "" : "dot-amber") + '"></span>' +
-            (available ? esc((info.activeHost || "workstation") + (info.agyVersion ? " • v" + info.agyVersion : "")) : "No Online AGY Host") +
-          '</span>' +
-          (info.servedVia && info.activeHost && info.servedVia !== info.activeHost ? ' <span class="pill pill-blue">via ' + esc(info.servedVia) + '</span>' : '') +
-        '</div>' +
+        '<div class="small" id="agyMobHostMeta" style="margin-bottom:4px">' + renderAgyHostMetaInnerHtml(ctx) + '</div>' +
+        '<div id="agySettingsUsageMeta" style="margin-bottom:4px">' + renderAgySettingsUsageMetaHtml(ctx) + '</div>' +
         '<div class="agy-settings-grid">' +
+          '<div class="field"><label for="agyHarnessSelect">Agent Harness</label><select id="agyHarnessSelect" onchange="switchAgyHarness(this.value)">' + ctx.harnessOpts + '</select></div>' +
           '<div class="field"><label for="agyWsSelect">Repo / Workspace</label><select id="agyWsSelect" onchange="agyUi.selectedWorkspace=this.value;localStorage.setItem(\'agyWorkspace\',this.value);render();">' + ctx.wsOpts + '</select></div>' +
           '<div class="field"><label for="agyModelSelect">Model</label><select id="agyModelSelect" onchange="agyUi.selectedModel=this.value;localStorage.setItem(\'agyModel\',this.value);render();">' + ctx.modOpts + '</select></div>' +
           '<div class="field"><label for="agyModeSelect">Mode</label><select id="agyModeSelect" onchange="agyUi.selectedMode=this.value;localStorage.setItem(\'agyMode\',this.value);render();">' + ctx.modeOpts + '</select></div>' +
@@ -7164,7 +9533,18 @@ function renderAgy() {
             '<input type="checkbox" id="agyPushEnabled"' + (pushCfg.enabled ? " checked" : "") + '>' +
             '<span>Enable iPhone push notifications (ntfy)</span>' +
           '</label>' +
+          '<label class="agy-push-toggle" for="agyPushOpenUrlOnTap">' +
+            '<input type="checkbox" id="agyPushOpenUrlOnTap"' + (pushCfg.openUrlOnTap ? " checked" : "") + '>' +
+            '<span>Open automatically when tapping ntfy alert (best with Pocket Cloud iOS App — no extra browser tabs)</span>' +
+          '</label>' +
           '<div class="agy-settings-grid">' +
+            '<div class="field">' +
+              '<label for="agyPushOpenTarget">Notification Tap Target</label>' +
+              '<select id="agyPushOpenTarget">' +
+                '<option value="ios_app"' + (pushCfg.openTarget !== "browser" ? " selected" : "") + '>Pocket Cloud iOS App (pocketcloud://)</option>' +
+                '<option value="browser"' + (pushCfg.openTarget === "browser" ? " selected" : "") + '>Web Browser (Chrome / Safari)</option>' +
+              '</select>' +
+            '</div>' +
             '<div class="field">' +
               '<label for="agyPushTopic">ntfy Topic</label>' +
               '<div class="agy-push-row">' +
@@ -7184,6 +9564,10 @@ function renderAgy() {
               '<label for="agyPushServerUrl">ntfy Server URL</label>' +
               '<input type="url" id="agyPushServerUrl" value="' + esc(pushCfg.serverUrl || "https://ntfy.sh") + '" placeholder="https://ntfy.sh">' +
             '</div>' +
+            '<div class="field">' +
+              '<label for="agyPushClickBaseUrl">Open URL on tap</label>' +
+              '<input type="url" id="agyPushClickBaseUrl" value="' + esc(typeof pushCfg.clickBaseUrl === "string" ? pushCfg.clickBaseUrl : (pushCfg.defaultClickBaseUrl || "http://pocket-cloud.local:8080")) + '" placeholder="' + esc(pushCfg.defaultClickBaseUrl || "https://your-cluster.pocket-cloud.dev") + '">' +
+            '</div>' +
           '</div>' +
           '<div class="agy-push-actions">' +
             '<button type="button" class="btn-sm btn-primary" onclick="saveAgyPushSettings()">Save</button>' +
@@ -7191,17 +9575,41 @@ function renderAgy() {
             '<span class="agy-push-status" id="agyPushStatus">' + esc(agyUi.pushStatusMsg || "") + '</span>' +
           '</div>' +
           '<div class="agy-push-hint">Install <strong>ntfy</strong> on your iPhone, tap <strong>+</strong>, paste the topic name above, and tap <strong>Subscribe</strong>.</div>' +
+          '<div class="agy-webpush-box">' +
+            '<div class="agy-push-head">' +
+              '<span class="agy-push-title">Single-Tab Web Push (No Extra Tabs)</span>' +
+              '<span id="agyWebPushPill" class="pill ' + (agyUi.webPushSubscribed ? "pill-green" : "pill-amber") + '">' + (agyUi.webPushSubscribed ? "Active" : agyUi.webPushSupported ? "Off" : "Unavailable") + '</span>' +
+            '</div>' +
+            '<div class="agy-push-actions">' +
+              '<button type="button" class="btn-sm btn-primary" id="agyWebPushToggleBtn" onclick="toggleAgyWebPush()"' + (!agyUi.webPushSupported ? " disabled" : "") + '>' + (agyUi.webPushSubscribed ? "Disable on This Device" : "Enable Single-Tab Push") + '</button>' +
+              '<span class="agy-webpush-meta" id="agyWebPushMeta"></span>' +
+            '</div>' +
+            '<div class="agy-push-hint">Tapping focuses your existing Pocket Cloud window instead of opening a new tab. On iPhone: Share &rarr; <strong>Add to Home Screen</strong>, open the icon, and enable here.</div>' +
+          '</div>' +
         '</div>' +
       '</div>' +
     '</div>';
 
-  const attCountMob = getSortedAgySessions().filter((s) => s.needsAttention).length;
+  const visibleSorted = getSortedAgySessions();
+  const attCountMob = visibleSorted.filter((s) => s.needsAttention).length;
+  const mobDash = renderAgyMobDashBtnState(visibleSorted);
   const showTicker = agyUi.subTab === "chat" && hasActiveAgyTickerSessions();
   const topBar = '<div class="agy-topbar">' +
+    '<div class="agy-mob-chatbar" id="agyMobChatbar">' +
+      '<button type="button" id="agyMobDashBtn" class="' + mobDash.cls + '" title="' + esc(mobDash.title) + '" aria-label="Open AGY sessions dashboard" onclick="setAgySubTab(\'sessions\')">' + mobDash.html + '</button>' +
+      '<button type="button" id="agyMobCtxBtn" class="agy-mob-ctx-btn" title="' + esc(getAgyCtxPillTitle(ctx)) + '" onclick="openAgySettings()">' +
+        '<span id="agyMobCtxText" class="agy-mob-ctx-inner">' + renderAgyMobCtxInnerHtml(ctx) + '</span>' +
+        '<span class="agy-mob-ctx-caret" aria-hidden="true">&#9662;</span>' +
+      '</button>' +
+      '<div class="agy-mob-chatbar-right">' +
+        '<button type="button" id="agyMobToolsBtn" class="agy-mob-icon-btn' + (agyUi.mobToolsOpen ? " active" : "") + '" onclick="toggleAgyMobTools()" title="Show Chat / Dash / Queue / Usage tabs" aria-label="Toggle AGY navigation tabs" aria-expanded="' + (agyUi.mobToolsOpen ? "true" : "false") + '">' + renderAgyMobToolsSvg(ctx.pendingQ) + '</button>' +
+        '<button type="button" class="btn-sm btn-teal agy-new-btn agy-mob-new-btn" onclick="startNewAgyChat()" aria-label="New AGY chat">+ New</button>' +
+      '</div>' +
+    '</div>' +
     '<div class="agy-topbar-row">' +
       '<div class="agy-seg">' +
         '<button type="button" id="agySegChat" class="agy-seg-btn ' + (agyUi.subTab === "chat" ? "active" : "") + '" onclick="setAgySubTab(\'chat\')">Chat</button>' +
-        '<button type="button" id="agySegSessions" class="agy-seg-btn ' + (agyUi.subTab === "sessions" ? "active" : "") + '" onclick="setAgySubTab(\'sessions\')"><span class="hide-mobile">Dashboard</span><span class="mobile-only">Dash</span> (' + agyUi.sessions.length + (attCountMob ? ' · ' + attCountMob + '!' : '') + ')</button>' +
+        '<button type="button" id="agySegSessions" class="agy-seg-btn ' + (agyUi.subTab === "sessions" ? "active" : "") + '" onclick="setAgySubTab(\'sessions\')"><span class="hide-mobile">Dashboard</span><span class="mobile-only">Dash</span> (' + visibleSorted.length + (attCountMob ? ' · ' + attCountMob + '!' : '') + ')</button>' +
         '<button type="button" id="agySegQueue" class="agy-seg-btn ' + (agyUi.subTab === "queue" ? "active" : "") + '" onclick="setAgySubTab(\'queue\')">Queue' + (ctx.pendingQ ? ' (' + ctx.pendingQ + ')' : '') + '</button>' +
         '<button type="button" id="agySegUsage" class="agy-seg-btn ' + (agyUi.subTab === "usage" ? "active" : "") + '" onclick="setAgySubTab(\'usage\')">Usage</button>' +
       '</div>' +
@@ -7210,6 +9618,7 @@ function renderAgy() {
           '<span id="agyCtxPillText" class="agy-ctx-pill-inner">' + renderAgyCtxPillInnerHtml(ctx) + '</span>' +
         '</button>' +
         '<button type="button" class="' + pillState.cls + '" id="agyUsagePill" title="' + esc(pillState.title) + '" onclick="setAgySubTab(\'usage\')">' + pillState.html + '</button>' +
+        '<button type="button" id="agyTopSettingsBtn" class="agy-ticker-icon mobile-only" onclick="openAgySettings()" title="Workspace, model &amp; push settings" aria-label="AGY settings">' + renderAgyGearSvg() + '</button>' +
         '<button type="button" id="agyTopBellBtn" class="agy-ticker-icon ' + (agyUi.notifyEnabled ? "on" : "") + '" onclick="toggleAgyAlerts()" title="' + (agyUi.notifyEnabled ? "Sound &amp; browser alerts On" : "Sound &amp; browser alerts Off") + '" aria-label="Toggle AGY alerts">' + renderAgyBellSvg(agyUi.notifyEnabled) + '</button>' +
         '<button type="button" class="btn-sm btn-teal agy-new-btn" onclick="startNewAgyChat()">+ New</button>' +
       '</div>' +
@@ -7226,14 +9635,14 @@ function renderAgy() {
 
   const sidebarHtml = '<aside class="agy-sidebar">' +
     '<div class="row" style="justify-content:space-between;align-items:center">' +
-      '<span class="label" id="agySidebarCount">Sessions (' + agyUi.sessions.length + ')</span>' +
+      '<span class="label" id="agySidebarCount">Sessions (' + visibleSorted.length + ')</span>' +
       '<button type="button" class="btn-sm btn-teal" onclick="startNewAgyChat()">+ New</button>' +
     '</div>' +
     '<div class="agy-sidebar-list" id="agySidebarList">' + renderAgySidebarItemsHtml() + '</div>' +
     '<div class="agy-side-usage" id="agySidebarUsage">' + renderAgySidebarUsageHtml(ctx) + '</div>' +
   '</aside>';
 
-  return '<div class="agy-shell" id="agyShell">' +
+  return '<div class="agy-shell agy-subtab-' + esc(agyUi.subTab) + (agyUi.mobToolsOpen ? ' agy-mob-tools-open' : '') + '" id="agyShell">' +
     topBar +
     '<div class="agy-ticker" id="agyDashboardStrip" style="display:' + (showTicker ? "flex" : "none") + '">' + renderAgyDashboardHtml() + '</div>' +
     '<div class="agy-studio' + (agyUi.subTab === "sessions" ? " dash-full" : "") + '" id="agyStudio">' +
@@ -7307,15 +9716,41 @@ function updateAgyInPlace(opts = {}) {
   const available = ctx.available;
   const usageBadgeKey = computeAgyUsageBadgeKey(ctx);
 
+  const nextShellCls = "agy-shell agy-subtab-" + esc(agyUi.subTab) + (agyUi.mobToolsOpen ? " agy-mob-tools-open" : "");
+  if (shell.className !== nextShellCls) shell.className = nextShellCls;
+
   const segChat = document.getElementById("agySegChat");
   const segSess = document.getElementById("agySegSessions");
   const segQueue = document.getElementById("agySegQueue");
   const segUsage = document.getElementById("agySegUsage");
-  const attCountNow = getSortedAgySessions().filter((s) => s.needsAttention).length;
+  const visibleNow = getSortedAgySessions();
+  const attCountNow = visibleNow.filter((s) => s.needsAttention).length;
+  const mobDashBtn = document.getElementById("agyMobDashBtn");
+  if (mobDashBtn) {
+    const mobDash = renderAgyMobDashBtnState(visibleNow);
+    if (mobDashBtn.className !== mobDash.cls) mobDashBtn.className = mobDash.cls;
+    if (mobDashBtn.innerHTML !== mobDash.html) mobDashBtn.innerHTML = mobDash.html;
+    if (mobDashBtn.title !== mobDash.title) mobDashBtn.title = mobDash.title;
+  }
+  const mobCtxBtn = document.getElementById("agyMobCtxBtn");
+  const mobCtxText = document.getElementById("agyMobCtxText");
+  if (mobCtxBtn) mobCtxBtn.title = getAgyCtxPillTitle(ctx);
+  if (mobCtxText) {
+    const nextMobCtxHtml = renderAgyMobCtxInnerHtml(ctx);
+    if (mobCtxText.innerHTML !== nextMobCtxHtml) mobCtxText.innerHTML = nextMobCtxHtml;
+  }
+  const mobToolsBtn = document.getElementById("agyMobToolsBtn");
+  if (mobToolsBtn) {
+    const nextToolsCls = "agy-mob-icon-btn" + (agyUi.mobToolsOpen ? " active" : "");
+    if (mobToolsBtn.className !== nextToolsCls) mobToolsBtn.className = nextToolsCls;
+    mobToolsBtn.setAttribute("aria-expanded", agyUi.mobToolsOpen ? "true" : "false");
+    const nextToolsHtml = renderAgyMobToolsSvg(ctx.pendingQ);
+    if (mobToolsBtn.innerHTML !== nextToolsHtml) mobToolsBtn.innerHTML = nextToolsHtml;
+  }
   if (segChat) segChat.className = "agy-seg-btn " + (agyUi.subTab === "chat" ? "active" : "");
   if (segSess) {
     segSess.className = "agy-seg-btn " + (agyUi.subTab === "sessions" ? "active" : "");
-    segSess.innerHTML = '<span class="hide-mobile">Dashboard</span><span class="mobile-only">Dash</span> (' + agyUi.sessions.length + (attCountNow ? " &middot; " + attCountNow + "!" : "") + ")";
+    segSess.innerHTML = '<span class="hide-mobile">Dashboard</span><span class="mobile-only">Dash</span> (' + visibleNow.length + (attCountNow ? " &middot; " + attCountNow + "!" : "") + ")";
   }
   if (segQueue) {
     segQueue.className = "agy-seg-btn " + (agyUi.subTab === "queue" ? "active" : "");
@@ -7368,16 +9803,17 @@ function updateAgyInPlace(opts = {}) {
 
   const mobHostMeta = document.getElementById("agyMobHostMeta");
   if (mobHostMeta) {
-    mobHostMeta.innerHTML = '<span class="pill ' + (available ? "pill-green" : "pill-amber") + '">' +
-      '<span class="dot ' + (available ? "" : "dot-amber") + '"></span>' +
-      (available ? esc((info.activeHost || "workstation") + (info.agyVersion ? " • v" + info.agyVersion : "")) : "No Online AGY Host") +
-    '</span>' +
-    (info.servedVia && info.activeHost && info.servedVia !== info.activeHost ? ' <span class="pill pill-blue">via ' + esc(info.servedVia) + '</span>' : '');
+    mobHostMeta.innerHTML = renderAgyHostMetaInnerHtml(ctx);
   }
 
   const ctxBarText = document.getElementById("agyCtxBarText");
   if (ctxBarText) {
     ctxBarText.innerHTML = renderAgyCtxBarInnerHtml(ctx);
+  }
+  const settingsUsageMeta = document.getElementById("agySettingsUsageMeta");
+  if (settingsUsageMeta) {
+    const nextUsageMeta = renderAgySettingsUsageMetaHtml(ctx);
+    if (settingsUsageMeta.innerHTML !== nextUsageMeta) settingsUsageMeta.innerHTML = nextUsageMeta;
   }
 
   const settingsWrap = document.getElementById("agySettingsWrap");
@@ -7389,6 +9825,7 @@ function updateAgyInPlace(opts = {}) {
       pillEl.className = "pill " + (pushActive ? "pill-green" : "pill-amber");
       pillEl.textContent = pushActive ? "On" : "Off";
     }
+    syncAgyWebPushUi();
   }
 
   const msgBanner = document.getElementById("agyMsgBanner");
@@ -7413,6 +9850,14 @@ function updateAgyInPlace(opts = {}) {
     }
     if (modEl.value !== ctx.curModelId) modEl.value = ctx.curModelId;
   }
+  const harnessEl = document.getElementById("agyHarnessSelect");
+  if (harnessEl && document.activeElement !== harnessEl) {
+    if (ctx.harnessKey !== agyUi.domKeys.harnessSelect) {
+      harnessEl.innerHTML = ctx.harnessOpts;
+      agyUi.domKeys.harnessSelect = ctx.harnessKey;
+    }
+    if (harnessEl.value !== ctx.curHarnessId) harnessEl.value = ctx.curHarnessId;
+  }
   const modeEl = document.getElementById("agyModeSelect");
   if (modeEl && document.activeElement !== modeEl) {
     if (ctx.modeKey !== agyUi.domKeys.modeSelect) {
@@ -7423,7 +9868,7 @@ function updateAgyInPlace(opts = {}) {
   }
 
   const sideCount = document.getElementById("agySidebarCount");
-  if (sideCount) sideCount.textContent = "Sessions (" + agyUi.sessions.length + ")";
+  if (sideCount) sideCount.textContent = "Sessions (" + visibleNow.length + ")";
   const sideList = document.getElementById("agySidebarList");
   const sideKey = computeAgySidebarKey();
   if (sideList && sideKey !== agyUi.domKeys.sidebar) {
@@ -7471,7 +9916,7 @@ function updateAgyInPlace(opts = {}) {
     const enqBtn = document.getElementById("agyEnqueueSubmitBtn");
     if (enqBtn) enqBtn.disabled = !ctx.available;
     const qHead = document.getElementById("agyQueueHeading");
-    if (qHead) qHead.textContent = "Worker Queue (" + (agyUi.queue || []).length + ")";
+    if (qHead) qHead.textContent = "Worker Queue (" + getVisibleAgyQueueJobs().length + ")";
     const qList = document.getElementById("agyQueueList");
     const qKey = computeAgyQueueListKey();
     if (qList && qKey !== agyUi.domKeys.queueList && !isAgySelectionOrTouchActive(qList)) {
@@ -7504,35 +9949,7 @@ function updateAgyInPlace(opts = {}) {
     const inp = document.getElementById("agyPromptInput");
     if (inp && agyUi.promptDraft) autoResizeAgyInput(inp);
   } else if (ctx.unlocked) {
-    const vBtn = document.getElementById("agyVoiceBtn");
-    if (vBtn) {
-      vBtn.className = "btn-sm " + (agyUi.voiceActive ? "btn-amber" : "btn-ghost");
-      vBtn.textContent = agyUi.voiceActive ? "Listening" : "Mic";
-    }
-    const qBtn = document.getElementById("agyQueueFromChatBtn");
-    if (qBtn) qBtn.disabled = !(ctx.available && !agyUi.streaming);
-    const metaEl = document.getElementById("agySessionMeta");
-    if (metaEl) {
-      metaEl.textContent = agyUi.activeSession && agyUi.activeSession.conversationId
-        ? "Session " + agyUi.activeSession.conversationId.slice(0, 8)
-        : "New chat";
-    }
-    const actWrap = document.getElementById("agyActionBtnWrap");
-    if (actWrap) {
-      const nextAct = renderAgyComposerActionHtml(ctx);
-      if (actWrap.innerHTML !== nextAct) actWrap.innerHTML = nextAct;
-    }
-    const trayWrap = document.getElementById("agyImageTrayWrap");
-    if (trayWrap) {
-      const nextTray = renderAgyImageTrayHtml();
-      if (trayWrap.innerHTML !== nextTray) trayWrap.innerHTML = nextTray;
-    }
-    const imgBtn = document.getElementById("agyAttachImgBtn");
-    if (imgBtn) {
-      const hasImgs = Array.isArray(agyUi.pendingImages) && agyUi.pendingImages.length > 0;
-      imgBtn.className = "btn-sm " + (hasImgs ? "btn-blue" : "btn-ghost");
-      imgBtn.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg><span class="hide-mobile">Photo</span>' + (hasImgs ? ' (' + agyUi.pendingImages.length + ')' : '');
-    }
+    syncAgyComposerChrome(ctx);
   }
 
   const log = document.getElementById("agyChatLog");
@@ -7562,16 +9979,6 @@ function updateAgyInPlace(opts = {}) {
       setAgyChatScrollTop(log, prevTop);
     }
   }
-}
-async function deleteIdeaById(id) {
-  try {
-    const res = await fetch("/api/ideas/" + encodeURIComponent(id), { method: "DELETE" });
-    const data = await res.json();
-    if (data.snapshot) ideasState = data.snapshot;
-    syncIdeasBadges();
-    showToast("Deleted", { tone: "ok" });
-    render(true);
-  } catch (e) { showToast(e.message, { tone: "error" }); }
 }
 
 function setAppsOut(txt) {
@@ -8067,6 +10474,8 @@ function renderGuardian() {
     if (state === "roaming") return ["pill-purple", "Roaming"];
     if (state === "degraded") return ["pill-amber", "Degraded"];
     if (state === "absent_accepted") return ["pill-teal", "Retired"];
+    if (state === "endpoint_asleep") return ["pill-sleep", "Asleep"];
+    if (state === "endpoint_active") return ["pill-purple", "VIP Active"];
     return ["pill-red", "Offline"];
   };
 
@@ -8110,21 +10519,27 @@ function renderGuardian() {
     (guardianUi.err ? '<div class="small" style="color:#fca5a5;margin-top:8px">' + esc(guardianUi.err) + '</div>' : '') +
   '</div>';
 
-  const alertCogs = cogs.filter((c) => c.state !== "healthy");
-  const healthyCogs = cogs.filter((c) => c.state === "healthy");
+  const isCalmCog = (c) => c.state === "healthy" || c.state === "endpoint_asleep" || c.state === "endpoint_active";
+  const alertCogs = cogs.filter((c) => !isCalmCog(c));
+  const healthyCogs = cogs.filter(isCalmCog);
   const renderCogRow = (c) => {
     const curN = curNodeMap.get(c.nodeId) || {};
     const isHealthy = c.state === "healthy";
+    const isEpAsleep = c.state === "endpoint_asleep";
+    const isEpActive = c.state === "endpoint_active";
     const [pCls, pTxt] = isHealthy ? ["", ""] : cogPill(c.state);
+    const cogDotCls = isHealthy || isEpActive ? "" : (isEpAsleep ? "dot-sleep" : (c.state === "degraded" ? "dot-amber" : "dot-red-static"));
     return '<div class="list-row">' +
       '<div class="row" style="justify-content:space-between;flex-wrap:nowrap">' +
         '<div class="row" style="min-width:0;flex:1;gap:7px;flex-wrap:nowrap">' +
-          '<span class="dot-sm ' + (isHealthy ? "" : (c.state === "degraded" ? "dot-amber" : "dot-red-static")) + '"></span>' +
+          '<span class="dot-sm ' + cogDotCls + '"></span>' +
           '<strong class="top-proc">' + esc(c.nodeId) + '</strong>' +
         '</div>' +
         (!isHealthy ? '<span class="pill ' + pCls + '">' + esc(pTxt) + '</span>' : '<span class="small num">' + esc(fmtGB(curN.availRamMB)) + ' free</span>') +
       '</div>' +
-      (!isHealthy ? (
+      (isEpAsleep ? (
+        '<div class="small sleep-note">User endpoint asleep</div>'
+      ) : (!isHealthy && !isEpActive ? (
         '<div class="small mono" style="margin-top:4px">' +
           (curN.online
             ? 'RAM ' + esc(fmtGB(curN.availRamMB)) + ' free · Swap ' + esc(curN.swapUsedPct || 0) + '% · Disk ' + esc(curN.diskUsedPct || 0) + '%'
@@ -8133,11 +10548,11 @@ function renderGuardian() {
         (!curN.online ? (
           '<div class="row" style="margin-top:8px">' +
             (c.state !== "absent_accepted"
-              ? '<button class="btn-sm btn-teal" onclick="acceptAbsentCog(\'' + esc(c.nodeId) + '\')">Retire</button>'
-              : '<button class="btn-sm btn-ghost" onclick="resetCogState(\'' + esc(c.nodeId) + '\')">Re-watch</button>') +
+              ? '<button type="button" class="btn-sm btn-teal" onclick="acceptAbsentCog(\'' + esc(c.nodeId) + '\')">Retire</button>'
+              : '<button type="button" class="btn-sm btn-ghost" onclick="resetCogState(\'' + esc(c.nodeId) + '\')">Re-watch</button>') +
           '</div>'
         ) : '')
-      ) : '') +
+      ) : '')) +
     '</div>';
   };
 
@@ -8236,18 +10651,23 @@ function render(force = false) {
   if (tabGrd) tabGrd.className = "tab" + (route.view === "guardian" ? " active" : "");
   document.getElementById("tabResources").className = "tab" + (route.view === "resources" ? " active" : "");
   document.getElementById("tabEnergy").className = "tab" + (route.view === "energy" ? " active" : "");
-  document.getElementById("tabIdeas").className = "tab" + (route.view === "ideas" ? " active" : "");
   document.getElementById("tabApps").className = "tab" + (route.view === "apps" ? " active" : "");
   document.getElementById("tabMesh").className = "tab" + (route.view === "mesh" ? " active" : "");
   document.getElementById("tabBroadcast").className = "tab" + (route.view === "broadcast" ? " active" : "");
   const tabReadme = document.getElementById("tabReadme");
   if (tabReadme) tabReadme.className = "tab" + (route.view === "readme" ? " active" : "");
 
+  const navTabs = document.querySelector(".top-chrome .tabs");
+  const navGlider = document.getElementById("navTabGlider");
+  const activeNavTab = navTabs && navTabs.querySelector(".tab.active");
+  if (navTabs && activeNavTab && navGlider && window.PocketUI && window.PocketUI.motion) {
+    requestAnimationFrame(() => window.PocketUI.motion.glideIndicator(navTabs, activeNavTab, navGlider));
+  }
+
   const mobTabs = {
     mobTabFleet: route.view === "fleet" || route.view === "node",
     mobTabApps: route.view === "apps",
     mobTabAgy: isAgy,
-    mobTabIdeas: route.view === "ideas",
     mobTabMore: ["resources", "guardian", "energy", "mesh", "broadcast", "readme"].includes(route.view),
   };
   for (const [id, active] of Object.entries(mobTabs)) {
@@ -8283,7 +10703,6 @@ function render(force = false) {
   else if (route.view === "guardian") nextHtml = renderGuardian();
   else if (route.view === "resources") nextHtml = renderResources();
   else if (route.view === "energy") nextHtml = renderEnergy();
-  else if (route.view === "ideas") nextHtml = renderIdeas();
   else if (route.view === "apps") nextHtml = renderApps();
   else if (route.view === "mesh") nextHtml = renderMesh();
   else if (route.view === "broadcast") nextHtml = renderBroadcast();
@@ -8312,6 +10731,9 @@ function render(force = false) {
   el.innerHTML = nextHtml;
   uiState.lastRenderedView = routeKey;
   uiState.lastRenderedHtml = nextHtml;
+  if (window.PocketUI && window.PocketUI.motion) {
+    window.PocketUI.motion.pulse(el, "pc-stage-enter");
+  }
 
   el.querySelectorAll("[data-hscroll]").forEach((row) => {
     const key = row.getAttribute("data-hscroll");
@@ -8326,13 +10748,13 @@ async function refreshAll(force = false) {
     const route = parseRoute();
     const now = Date.now();
     const needOverview = force || !overview || route.view !== "agy" || (now - lastOverviewMs >= 30000);
-    const needIdeas = force || !ideasState || route.view === "ideas" || (now - lastIdeasMs >= 30000);
+    const needDrawer = force || !appDrawerState || route.view === "apps" || (now - lastAppDrawerMs >= 30000);
     const needGuardian = force || !guardianUi.status || route.view === "guardian" || (now - lastGuardianMs >= 30000);
     const needAgyQuick = force || !agyUi.info || (now - lastAgyInfoMs >= 20000);
 
     await Promise.all([
       needOverview ? fetchOverview() : Promise.resolve(),
-      needIdeas ? fetchIdeas() : Promise.resolve(),
+      needDrawer ? fetchAppDrawer() : Promise.resolve(),
       route.view === "guardian" ? loadGuardianView() : (needGuardian ? fetchGuardianStatus() : Promise.resolve()),
       route.view === "agy"
         ? (agyUi.streaming || agyUi.loaded ? refreshAgyDashboardOnly() : loadAgyView(force))
@@ -8376,8 +10798,8 @@ window.addEventListener("hashchange", async () => {
   closeMoreSheet();
   closeActionSheet();
   closeLogsSheet();
-  closeIdeaComposer();
   closeReadmeTocSheet();
+  closeDrawerCustomizeSheet();
   if (uiState.currentRouteKey && uiState.currentRouteKey !== "agy") {
     uiState.routeScroll[uiState.currentRouteKey] = window.scrollY;
   }
@@ -8392,11 +10814,12 @@ window.addEventListener("hashchange", async () => {
   } else if (route.view === "agy") {
     if (!agyUi.loaded) render(true);
     await loadAgyView();
+    if (route.sessionId) openAgyDeepLinkSession(route.sessionId);
   } else if (route.view === "guardian") {
     if (!guardianUi.loaded) render(true);
     await loadGuardianView();
-  } else if (route.view === "ideas") {
-    await fetchIdeas();
+  } else if (route.view === "apps") {
+    await fetchAppDrawer();
   } else if (route.view === "readme") {
     if (!readmeUi.loaded) render(true);
     await loadReadmeView(false);
@@ -8424,8 +10847,17 @@ window.addEventListener("pageshow", (ev) => {
 window.addEventListener("online", () => {
   ensureSessionAlive({ force: true }).catch(() => {});
 });
+window.addEventListener("resize", () => {
+  const navTabs = document.querySelector(".top-chrome .tabs");
+  const navGlider = document.getElementById("navTabGlider");
+  const activeNavTab = navTabs && navTabs.querySelector(".tab.active");
+  if (navTabs && activeNavTab && navGlider && window.PocketUI && window.PocketUI.motion) {
+    window.PocketUI.motion.glideIndicator(navTabs, activeNavTab, navGlider);
+  }
+});
 
 (async () => {
+  registerPocketCloudServiceWorker();
   await initAuthAndHash();
   await refreshAll(true);
   setInterval(() => {

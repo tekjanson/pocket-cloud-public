@@ -21,6 +21,9 @@ fi
 
 SERIAL="${ADB_SERIAL:-}"
 ROLES="worker"
+ROLES_EXPLICIT=0
+NODE_CLASS=""
+POWER_MODE=""
 AGENT_PORT="8080"
 EXTRA_PREP_FLAGS=()
 SKIP_TS_WAIT=0
@@ -37,7 +40,13 @@ while [ "$#" -gt 0 ]; do
       ;;
     --role|--roles)
       ROLES="${2:-worker}"
+      ROLES_EXPLICIT=1
       shift 2
+      ;;
+    --endpoint)
+      NODE_CLASS="endpoint"
+      POWER_MODE="battery-mobile"
+      shift
       ;;
     --port)
       AGENT_PORT="${2:-8080}"
@@ -96,6 +105,10 @@ if [ -z "$SERIAL" ]; then
   SERIAL="${SERIALS[0]}"
 fi
 
+if [ "$NODE_CLASS" = "endpoint" ] && [ "$ROLES_EXPLICIT" -eq 0 ]; then
+  ROLES="endpoint"
+fi
+
 MDNS_HOSTNAME="${NODE_ID}.local"
 echo "=== Onboarding Android Cluster Node: ${NODE_ID} (serial=${SERIAL}) ==="
 "$SCRIPT_DIR/preflight-device.sh" --serial "$SERIAL" || true
@@ -134,7 +147,7 @@ fi
 
 HA_ELIGIBLE_VAL=""
 HA_PRIORITY_VAL=""
-if [ -n "$LAN_IP_OVERRIDE" ]; then
+if [ -n "$LAN_IP_OVERRIDE" ] || [ "$NODE_CLASS" = "endpoint" ]; then
   HA_ELIGIBLE_VAL="0"
   HA_PRIORITY_VAL="10"
 fi
@@ -182,6 +195,18 @@ if [ -n "$TS_IP" ]; then
   ADD_SSH_ARGS+=(--tailscale-ip "$TS_IP")
 fi
 "$SCRIPT_DIR/add-ssh-host.sh" "${ADD_SSH_ARGS[@]}"
+
+if [ "$NODE_CLASS" = "endpoint" ]; then
+  "$LOCAL_NODE_BIN" -e '
+    const path = require("path");
+    const { upsertNode } = require(path.join(process.argv[1], "controller", "lib", "cluster"));
+    upsertNode({ id: process.argv[2], nodeClass: "endpoint", powerMode: "battery-mobile", haEligible: false });
+  ' "$REPO_ROOT" "$NODE_ID" 2>/dev/null || node -e '
+    const path = require("path");
+    const { upsertNode } = require(path.join(process.argv[1], "controller", "lib", "cluster"));
+    upsertNode({ id: process.argv[2], nodeClass: "endpoint", powerMode: "battery-mobile", haEligible: false });
+  ' "$REPO_ROOT" "$NODE_ID" 2>/dev/null || true
+fi
 
 echo ""
 echo "=== Syncing Cluster Peers & Verifying Node '${NODE_ID}' ==="

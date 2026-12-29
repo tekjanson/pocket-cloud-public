@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "deliver-single-tab-web-push",
+      "user_intent": "Manage P-256 VAPID keys, register browser PushManager subscriptions, and send RFC 8291 aes128gcm notifications that focus an existing Pocket Cloud window instead of opening extra tabs",
+      "trigger": "web-push:subscribe_and_deliver",
+      "steps": [
+        "validate:https_endpoint_p256dh_and_auth_keys",
+        "external:encrypt_aes128gcm_and_post_vapid_push",
+        "emit:pruned_stale_subscriptions_and_delivery_counts"
+      ],
+      "outcome": "Subscribed browsers receive encrypted push alerts and focus the existing Pocket Cloud or Pocket Call tab on tap"
+    }
+  ]
+}

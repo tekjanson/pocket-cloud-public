@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "knowledge-graph-code-bridge",
+      "user_intent": "Scan cluster repositories to extract routes, MQTT topics, schemas, and cross-boundary code bridges into the code graph",
+      "trigger": "code_bridge:index_codebase",
+      "steps": [
+        "scan:walk_repo_files_and_extract_cross_boundary_artifacts",
+        "link:match_routes_mqtt_topics_env_configs_and_schemas",
+        "audit:return_bridges_and_contract_audit_findings"
+      ],
+      "outcome": "Deterministic software dependency and contract bridges indexed alongside the Knowledge Graph"
+    }
+  ]
+}

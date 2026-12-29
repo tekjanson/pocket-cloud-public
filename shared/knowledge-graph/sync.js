@@ -3,10 +3,14 @@
 const fs = require("fs");
 const http = require("http");
 const https = require("https");
+const os = require("os");
 const path = require("path");
 const { execFileSync } = require("child_process");
 const { CRITICAL_PLUG_IDS, isCriticalDeviceTarget, slugify } = require("./schema");
+const { getNodeClass, isUserEndpoint, getPowerMode, getNodePresence } = require("../app-kit");
 const { runInferenceEngine } = require("./inference");
+const { collectorRegistry } = require("./collectors");
+const { applyTemporalScoring } = require("./temporal");
 
 const FALLBACK_APP_SHARED_LIBS = {
   "home-hub": ["event-bus"],
@@ -122,6 +126,344 @@ function getKgSyncSiteConfig() {
   }
 }
 
+function resolveWaymarkBaseUrl(siteConfig) {
+  const waymarkCfg = (siteConfig && siteConfig.waymark) || {};
+  const raw = String(waymarkCfg.baseUrl || process.env.POCKET_CLOUD_WAYMARK_URL || "").trim();
+  if (raw) return raw.replace(/\/+$/, "");
+  const redir = String((siteConfig && siteConfig.endpoints && siteConfig.endpoints.waymarkRedirectUri) || "").trim();
+  if (redir) {
+    try {
+      const u = new URL(redir);
+      const basePath = u.pathname.replace(/\/(?:auth|oauth|callback).*$/i, "").replace(/\/+$/, "") || "/waymark";
+      return `${u.origin}${basePath}`;
+    } catch {}
+  }
+  return "http://pocket-cloud.local:8080/waymark";
+}
+
+function httpsJsonRequest(urlStr, { method = "GET", headers = {}, body = null, timeoutMs = 6000 } = {}) {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(urlStr);
+    } catch (err) {
+      return reject(err);
+    }
+    const req = https.request(
+      parsed,
+      { method, timeout: timeoutMs, headers: { Accept: "application/json", ...headers } },
+      (res) => {
+        let raw = "";
+        res.on("data", (chunk) => {
+          raw += chunk;
+        });
+        res.on("end", () => {
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            return reject(new Error(`HTTP ${res.statusCode} for ${urlStr}`));
+          }
+          try {
+            resolve(raw ? JSON.parse(raw) : {});
+          } catch (err) {
+            reject(err);
+          }
+        });
+      }
+    );
+    req.on("timeout", () => req.destroy(new Error(`Timeout after ${timeoutMs}ms: ${urlStr}`)));
+    req.on("error", reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+function extractWaymarkSheetId(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  const hashMatch = s.match(/(?:\/#|%23)\/(?:sheet|public)\/([a-zA-Z0-9_-]{15,64})/);
+  if (hashMatch) return hashMatch[1];
+  const docsMatch = s.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]{15,64})/);
+  if (docsMatch) return docsMatch[1];
+  if (/^[a-zA-Z0-9_-]{20,64}$/.test(s)) return s;
+  return null;
+}
+
+function inferWaymarkTemplateHint(name, headers = []) {
+  const lowerName = String(name || "").toLowerCase();
+  const lowerHeaders = (Array.isArray(headers) ? headers : []).map((h) => String(h || "").trim().toLowerCase());
+  const has = (re) => lowerHeaders.some((h) => re.test(h));
+  if (lowerName.includes("mental palace")) return "mental-palace";
+  if (has(/^(link|url)$/) && has(/^(name|title)$/)) return "linker";
+  if (has(/^(title|headline|post)$/) && has(/^(doc|document|google.?doc)$/)) return "blog";
+  if (has(/^(task|item|issue)$/) && has(/^(stage|status|column|state)$/)) return "kanban";
+  if (has(/^(title|topic)$/) && has(/^(content|body|answer)$/)) return "knowledge";
+  if (lowerName.includes("vault") || lowerName.includes("password")) return "vault";
+  if (lowerName.includes("floor plan") || lowerName.includes("floorplan")) return "floorplan";
+  if (lowerName.includes("tracker") || lowerName.includes("calorie") || lowerName.includes("budget") || lowerName.includes("weight")) return "tracker";
+  if (lowerName.includes("recipe") || lowerName.includes("taco") || lowerName.includes("salmon") || lowerName.includes("cookie")) return "recipe";
+  if (lowerName.includes("social")) return "social";
+  if (lowerName.includes("arcade")) return "arcade";
+  if (lowerName.includes("blog")) return "blog";
+  if (lowerName.includes("work board") || lowerName.includes("roadmap") || lowerName.includes("upgrades")) return "kanban";
+  return "sheet";
+}
+
+function summarizeWaymarkRows(templateHint, headers = [], rows = []) {
+  const dataRows = Array.isArray(rows) ? rows.slice(1).filter((r) => Array.isArray(r) && r.some((c) => String(c || "").trim())) : [];
+  if (templateHint === "blog") {
+    const titleIdx = Math.max(0, headers.findIndex((h) => /title|headline|post/i.test(h)));
+    const statusIdx = headers.findIndex((h) => /status|state|published/i.test(h));
+    const recent = dataRows.slice(-4).reverse().map((r) => {
+      const t = String(r[titleIdx] || "").trim().replace(/\s+/g, " ");
+      const st = statusIdx >= 0 ? String(r[statusIdx] || "Draft").trim() : "";
+      return st ? `${t} (${st})` : t;
+    }).filter(Boolean);
+    return `${dataRows.length} posts${recent.length ? `: ${recent.join(" | ")}` : ""}`.slice(0, 280);
+  }
+  if (templateHint === "kanban") {
+    const taskIdx = Math.max(0, headers.findIndex((h) => /task|title|name/i.test(h)));
+    const stageIdx = headers.findIndex((h) => /stage|status|state/i.test(h));
+    const active = dataRows.filter((r) => stageIdx < 0 || !/^(done|rejected|archived|closed)$/i.test(String(r[stageIdx] || "").trim()));
+    const sample = active.slice(0, 3).map((r) => String(r[taskIdx] || "").trim().slice(0, 48)).filter(Boolean);
+    return `${dataRows.length} items (${active.length} active)${sample.length ? `: ${sample.join(" | ")}` : ""}`.slice(0, 280);
+  }
+  if (templateHint === "linker") {
+    const nameIdx = Math.max(0, headers.findIndex((h) => /name|title/i.test(h)));
+    const names = dataRows.map((r) => String(r[nameIdx] || "").trim()).filter(Boolean);
+    return `${names.length} linked sheets${names.length ? `: ${names.join(", ")}` : ""}`.slice(0, 280);
+  }
+  if (templateHint === "knowledge") {
+    const titleIdx = Math.max(0, headers.findIndex((h) => /title|topic/i.test(h)));
+    const titles = dataRows.map((r) => String(r[titleIdx] || "").trim()).filter(Boolean).slice(0, 4);
+    return `${dataRows.length} entries${titles.length ? `: ${titles.join(" | ")}` : ""}`.slice(0, 280);
+  }
+  return `${dataRows.length} rows (${headers.slice(0, 6).join(", ")})`.slice(0, 280);
+}
+
+async function resolveGoogleTokenFromFile(tokenPath, hostTokenData = {}) {
+  const tokenData = readJsonIfExists(tokenPath);
+  if (!tokenData) return null;
+  const expiryMs = Number(tokenData.expiry_date || 0);
+  let accessToken = tokenData.access_token || null;
+  if (!accessToken || !Number.isFinite(expiryMs) || Date.now() >= expiryMs - 60_000) {
+    const clientId = tokenData.client_id || hostTokenData.client_id;
+    const clientSecret = tokenData.client_secret || hostTokenData.client_secret;
+    if (!tokenData.refresh_token || !clientId || !clientSecret) return accessToken;
+    const body = new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: tokenData.refresh_token,
+      client_id: clientId,
+      client_secret: clientSecret,
+    }).toString();
+    const refreshed = await httpsJsonRequest("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body,
+      timeoutMs: 6000,
+    });
+    if (refreshed && refreshed.access_token) accessToken = refreshed.access_token;
+  }
+  if (!accessToken) return null;
+  const about = await httpsJsonRequest("https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)", {
+    headers: { Authorization: `Bearer ${accessToken}` },
+    timeoutMs: 5000,
+  });
+  return {
+    email: (about && about.user && about.user.emailAddress) || tokenData.account_email || "unknown",
+    accessToken,
+  };
+}
+
+async function collectWaymarkDriveData({ siteConfig = null, gcloudDir = path.join(os.homedir(), ".config", "gcloud") } = {}) {
+  if (!fs.existsSync(gcloudDir)) return { ok: false, reason: "gcloud dir missing" };
+  const waymarkCfg = (siteConfig && siteConfig.waymark) || {};
+  const waymarkBaseUrl = resolveWaymarkBaseUrl(siteConfig);
+  const primaryLinkerSheetId = waymarkCfg.primaryLinkerSheetId || null;
+  const primaryAccount = waymarkCfg.primaryAccount || null;
+  const blogSheetId = waymarkCfg.blogSheetId || null;
+
+  const hostTokenData = readJsonIfExists(path.join(gcloudDir, "waymark-oauth-token.json")) || {};
+  const tokenFiles = fs.readdirSync(gcloudDir)
+    .filter((f) => f.startsWith("waymark-oauth-token") && f.endsWith(".json"))
+    .map((f) => path.join(gcloudDir, f));
+  if (!tokenFiles.length) return { ok: false, reason: "no waymark oauth tokens" };
+
+  const accounts = [];
+  for (const tf of tokenFiles) {
+    try {
+      const resolved = await resolveGoogleTokenFromFile(tf, hostTokenData);
+      if (resolved && resolved.accessToken && !accounts.some((a) => a.email === resolved.email)) {
+        accounts.push(resolved);
+      }
+    } catch {}
+  }
+  if (!accounts.length) return { ok: false, reason: "no valid waymark oauth accounts" };
+  if (primaryAccount) {
+    accounts.sort((a, b) => (a.email === primaryAccount ? -1 : b.email === primaryAccount ? 1 : 0));
+  }
+
+  const sheetsById = new Map();
+  const linkerLinks = [];
+  const tokenBySheetId = new Map();
+
+  for (const acc of accounts) {
+    try {
+      const q = encodeURIComponent("mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false");
+      const fields = encodeURIComponent("files(id,name,modifiedTime,webViewLink)");
+      const list = await httpsJsonRequest(
+        `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=100&orderBy=modifiedTime%20desc&fields=${fields}`,
+        { headers: { Authorization: `Bearer ${acc.accessToken}` }, timeoutMs: 7000 }
+      );
+      for (const f of Array.isArray(list.files) ? list.files : []) {
+        if (!f || !f.id || !f.name) continue;
+        if (String(f.name).startsWith(".waymark-")) continue;
+        const isPinned = f.id === primaryLinkerSheetId || f.id === blogSheetId;
+        if (!isPinned && /(?:\btests?\b|^abe test$)/i.test(String(f.name).trim())) continue;
+        if (!tokenBySheetId.has(f.id)) tokenBySheetId.set(f.id, acc.accessToken);
+        if (!sheetsById.has(f.id)) {
+          sheetsById.set(f.id, {
+            id: f.id,
+            name: f.name,
+            account: acc.email,
+            modifiedTime: f.modifiedTime || null,
+            sheetsUrl: f.webViewLink || `https://docs.google.com/spreadsheets/d/${f.id}/edit`,
+            waymarkUrl: `${waymarkBaseUrl}/#/sheet/${f.id}`,
+            isPrimaryLinker: f.id === primaryLinkerSheetId,
+            isPrimaryBlog: f.id === blogSheetId,
+            linkedFromPrimaryLinker: false,
+            templateHint: inferWaymarkTemplateHint(f.name, []),
+            headers: [],
+            rowCount: null,
+            summary: null,
+            description: null,
+          });
+        }
+      }
+    } catch {}
+  }
+
+  const primaryToken = (primaryLinkerSheetId && tokenBySheetId.get(primaryLinkerSheetId)) || accounts[0].accessToken;
+  if (primaryLinkerSheetId && primaryToken) {
+    try {
+      let linkerName = null;
+      if (!sheetsById.has(primaryLinkerSheetId)) {
+        try {
+          const meta = await httpsJsonRequest(
+            `https://sheets.googleapis.com/v4/spreadsheets/${primaryLinkerSheetId}?fields=properties.title`,
+            { headers: { Authorization: `Bearer ${primaryToken}` }, timeoutMs: 5000 }
+          );
+          linkerName = meta && meta.properties && meta.properties.title ? meta.properties.title : null;
+        } catch {}
+      }
+      const linkerVals = await httpsJsonRequest(
+        `https://sheets.googleapis.com/v4/spreadsheets/${primaryLinkerSheetId}/values/A1:H100`,
+        { headers: { Authorization: `Bearer ${primaryToken}` }, timeoutMs: 6000 }
+      );
+      const rows = Array.isArray(linkerVals.values) ? linkerVals.values : [];
+      const headers = Array.isArray(rows[0]) ? rows[0] : [];
+      const nameIdx = Math.max(0, headers.findIndex((h) => /name|title/i.test(h)));
+      const descIdx = headers.findIndex((h) => /desc/i.test(h));
+      const linkIdx = headers.findIndex((h) => /link|url/i.test(h));
+      const typeIdx = headers.findIndex((h) => /type/i.test(h));
+      const tagsIdx = headers.findIndex((h) => /tag/i.test(h));
+      if (!sheetsById.has(primaryLinkerSheetId)) {
+        sheetsById.set(primaryLinkerSheetId, {
+          id: primaryLinkerSheetId,
+          name: linkerName || "Waymark Primary Linker",
+          account: primaryAccount || accounts[0].email,
+          modifiedTime: null,
+          sheetsUrl: `https://docs.google.com/spreadsheets/d/${primaryLinkerSheetId}/edit`,
+          waymarkUrl: `${waymarkBaseUrl}/#/sheet/${primaryLinkerSheetId}`,
+          isPrimaryLinker: true,
+          isPrimaryBlog: false,
+          linkedFromPrimaryLinker: false,
+          templateHint: "linker",
+          headers: [],
+          rowCount: null,
+          summary: null,
+          description: "Primary Waymark Linker hub",
+        });
+      }
+      const existingLinker = sheetsById.get(primaryLinkerSheetId);
+      if (existingLinker) {
+        existingLinker.isPrimaryLinker = true;
+        existingLinker.templateHint = "linker";
+        existingLinker.headers = headers;
+        existingLinker.rowCount = Math.max(0, rows.length - 1);
+        existingLinker.summary = summarizeWaymarkRows("linker", headers, rows);
+      }
+      for (const r of rows.slice(1)) {
+        if (!Array.isArray(r) || linkIdx < 0) continue;
+        const targetId = extractWaymarkSheetId(r[linkIdx]);
+        if (!targetId) continue;
+        const linkName = String(r[nameIdx] || "").trim() || targetId;
+        const description = descIdx >= 0 ? String(r[descIdx] || "").trim() : "";
+        const linkType = typeIdx >= 0 ? String(r[typeIdx] || "").trim() : "";
+        const tags = tagsIdx >= 0 ? String(r[tagsIdx] || "").split(",").map((s) => s.trim()).filter(Boolean) : [];
+        linkerLinks.push({ sheetId: targetId, name: linkName, description, linkType, tags });
+        const existing = sheetsById.get(targetId);
+        if (existing) {
+          existing.linkedFromPrimaryLinker = true;
+          if (description) existing.description = description;
+        } else {
+          sheetsById.set(targetId, {
+            id: targetId,
+            name: linkName,
+            account: primaryAccount || accounts[0].email,
+            modifiedTime: null,
+            sheetsUrl: `https://docs.google.com/spreadsheets/d/${targetId}/edit`,
+            waymarkUrl: `${waymarkBaseUrl}/#/sheet/${targetId}`,
+            isPrimaryLinker: false,
+            isPrimaryBlog: targetId === blogSheetId,
+            linkedFromPrimaryLinker: true,
+            templateHint: inferWaymarkTemplateHint(linkName, []),
+            headers: [],
+            rowCount: null,
+            summary: null,
+            description: description || null,
+          });
+        }
+      }
+    } catch {}
+  }
+
+  const highSignalRe = /(blog|work board|roadmap|upgrades|knowledge|vault|floor plan|calorie|mental palace|grocery|recipe|organizer|community|social|arcade|ai context|brainstorm inbox)/i;
+  const priorityRe = /(ai context|brainstorm inbox)/i;
+  const inspectCandidates = [...sheetsById.values()]
+    .filter((s) => !s.isPrimaryLinker && (s.isPrimaryBlog || s.linkedFromPrimaryLinker || highSignalRe.test(s.name)))
+    .sort((a, b) => {
+      const pa = priorityRe.test(a.name) ? 0 : a.isPrimaryBlog ? 1 : a.linkedFromPrimaryLinker ? 2 : 3;
+      const pb = priorityRe.test(b.name) ? 0 : b.isPrimaryBlog ? 1 : b.linkedFromPrimaryLinker ? 2 : 3;
+      return pa - pb;
+    })
+    .slice(0, 20);
+
+  for (const sh of inspectCandidates) {
+    const tok = tokenBySheetId.get(sh.id) || primaryToken;
+    if (!tok) continue;
+    try {
+      const vals = await httpsJsonRequest(
+        `https://sheets.googleapis.com/v4/spreadsheets/${sh.id}/values/A1:H35`,
+        { headers: { Authorization: `Bearer ${tok}` }, timeoutMs: 5000 }
+      );
+      const rows = Array.isArray(vals.values) ? vals.values : [];
+      const headers = Array.isArray(rows[0]) ? rows[0] : [];
+      sh.headers = headers;
+      sh.rowCount = Math.max(0, rows.length - 1);
+      sh.templateHint = inferWaymarkTemplateHint(sh.name, headers);
+      sh.summary = summarizeWaymarkRows(sh.templateHint, headers, rows);
+    } catch {}
+  }
+
+  return {
+    ok: true,
+    primaryLinkerSheetId,
+    blogSheetId,
+    primaryAccount,
+    sheets: [...sheetsById.values()],
+    linkerLinks,
+  };
+}
+
 function getDefaultSingletons() {
   const siteNodes = (getKgSyncSiteConfig().nodes) || {};
   return [
@@ -203,7 +545,6 @@ const KNOWN_MCP_TOOLS = [
   "cluster_verify",
   "cluster_apps",
   "cluster_energy",
-  "cluster_ideas",
   "cluster_cleanup",
   "cluster_agy",
   "cluster_guardian",
@@ -244,14 +585,24 @@ function normalizeFleetNode(n, invHost) {
     Array.isArray(n.capabilities) && n.capabilities.length ? n.capabilities : inv.capabilities || [];
   const agentPort = n.port || n.agentPort || s.port || inv.agentPort || 8080;
 
+  const nodeClass = n.nodeClass || s.nodeClass || inv.nodeClass || getNodeClass({ roles });
+  const powerMode = n.powerMode || s.powerMode || inv.powerMode || getPowerMode({ nodeClass, roles });
+  const isEndpoint = Boolean(n.isEndpoint || s.isEndpoint || isUserEndpoint({ nodeClass, roles }));
+  const online = Boolean(n.online);
+  const presence = n.presence || getNodePresence({ online, nodeClass, roles }).state;
+
   return {
     nodeId,
-    online: Boolean(n.online),
+    online,
     platform,
     lanIp,
     tailscaleIp,
     mdnsHost: n.hostname || inv.mdnsHost || null,
     roles,
+    nodeClass,
+    powerMode,
+    isEndpoint,
+    presence,
     capabilities,
     agentPort,
     ramMB: s.ramMB || (n.mem && n.mem.totalMB) || null,
@@ -468,6 +819,10 @@ async function syncKnowledgeGraph({
   bim = null,
   gameCasterOverview = null,
   cadPrinterStatus = null,
+  commandCatalog = null,
+  palaceData = null,
+  waymarkDriveData = null,
+  agentStudioChrono = null,
   clusterAgentUrl = process.env.CLUSTER_AGENT_URL || null,
   homeHubUrl = process.env.HOME_HUB_URL || null,
   discCasterUrl = process.env.DISC_CASTER_URL || null,
@@ -476,7 +831,15 @@ async function syncKnowledgeGraph({
   nodeRedUrl = process.env.NODERED_URL || null,
   gameCasterUrl = process.env.GAME_CASTER_URL || null,
   cadStudioUrl = process.env.CAD_STUDIO_URL || null,
+  evenCasterUrl = process.env.EVEN_CASTER_URL || null,
   fetchJson = defaultFetchJson,
+  runCollectors = null,
+  disableLocalCollectors = false,
+  riddlesDiaryDbPath = null,
+  evenCasterPalacePath = null,
+  driveIndexDbPath = null,
+  householdContactsRows = null,
+  householdContactsCachePath = null,
 } = {}) {
   if (!store) throw new Error("syncKnowledgeGraph requires store");
   store.resetTopology();
@@ -485,7 +848,9 @@ async function syncKnowledgeGraph({
     catalog: false,
     houseModel: false,
     fleetLive: false,
+    commandBusLive: false,
     homeHubLive: false,
+    homeAssistantLive: false,
     discCasterLive: false,
     soundCasterLive: false,
     mqttProfilerLive: false,
@@ -494,6 +859,9 @@ async function syncKnowledgeGraph({
     bimLive: false,
     gameCasterLive: false,
     cadStudioLive: false,
+    waymarkPalaceLive: false,
+    waymarkDriveLive: false,
+    agentStudioChrono: false,
   };
 
   // --- Layer 1: Deterministic Local Repo Ingestion ---
@@ -504,15 +872,27 @@ async function syncKnowledgeGraph({
     for (const n of inv.nodes) {
       if (!n || !n.id) continue;
       hostsById.set(n.id, n);
+      const nodeClass = getNodeClass(n);
+      const powerMode = getPowerMode(n);
+      const isEndpoint = isUserEndpoint(n);
       store.upsertNode({
         id: `host:${n.id}`,
         type: "host",
         label: n.id,
         aliases: [n.mdnsHost, n.lanIp, n.tailscaleIp].filter(Boolean),
-        tags: [n.platform || "android", ...(n.roles || []), ...(n.capabilities || [])],
+        tags: [
+          n.platform || "android",
+          ...(n.roles || []),
+          ...(n.capabilities || []),
+          isEndpoint ? "user_endpoint" : null,
+          isEndpoint && powerMode === "battery-mobile" ? "mobile_battery" : null,
+        ].filter(Boolean),
         attrs: {
           nodeId: n.id,
           platform: n.platform || "android",
+          nodeClass,
+          powerMode,
+          isEndpoint,
           roles: n.roles || [],
           capabilities: n.capabilities || [],
           lanIp: n.lanIp || null,
@@ -573,11 +953,17 @@ async function syncKnowledgeGraph({
     }
   }
 
-  // Ensure Cluster Power POWERS edges ONLY to Android cluster phones
+  // Ensure Cluster Power POWERS edges ONLY to always-on Android cluster phones (not battery-powered mobile endpoints)
   for (const [hostId, h] of hostsById.entries()) {
-    if ((h.platform || "android") === "android") {
+    const endpoint = isUserEndpoint(h);
+    if ((h.platform || "android") === "android" && !endpoint) {
       ensureClusterPowerNode(store);
       store.upsertEdge({ from: "device:cluster_power", to: `host:${hostId}`, type: "POWERS" });
+    } else if (endpoint && Array.isArray(store.state.edges)) {
+      const targetId = `host:${hostId}`;
+      store.state.edges = store.state.edges.filter(
+        (e) => !(e && e.from === "device:cluster_power" && e.to === targetId && e.type === "POWERS")
+      );
     }
   }
 
@@ -748,6 +1134,52 @@ async function syncKnowledgeGraph({
     }
   }
 
+  // Canonical Polly (Polly Pocket Cloud) AI Assistant & Voice Copilot Identity
+  const pollyAppTargets = [
+    ["app:pocket-call", "SERVES"],
+    ["app:even-caster", "SERVES"],
+    ["app:paper-caster", "SERVES"],
+    ["app:knowledge-graph", "SERVES"],
+    ["shared_lib:context-router", "DEPENDS_ON"],
+  ].filter(([targetId]) => Boolean(store.getNode(targetId)));
+  const pollyFallbackHost =
+    pollyAppTargets.length === 0
+      ? Object.values(store.state.nodes).find((n) => n && n.type === "host")
+      : null;
+  if (pollyAppTargets.length > 0 || pollyFallbackHost) {
+    store.upsertNode({
+      id: "integration:polly_ai",
+      type: "integration",
+      label: "Polly (Polly Pocket Cloud)",
+      aliases: [
+        "Polly",
+        "Polly Pocket Cloud",
+        "Pocket Cloud AI",
+        "Pocket Call AI",
+        "AI Assistant",
+        "AI Copilot",
+      ],
+      tags: ["ai", "assistant", "copilot", "polly", "voice", "pocket-cloud"],
+      namespace: "cluster",
+      privacyScope: "lan",
+      attrs: {
+        name: "Polly",
+        fullName: "Polly Pocket Cloud",
+        role: "Pocket Cloud AI Voice Assistant & Copilot",
+        surfaces: ["pocket-call", "even-ai", "even-hud", "paper-caster", "web-agy"],
+        summary:
+          "Polly (Polly Pocket Cloud) is the canonical AI voice assistant, copilot, and engineering partner across the Pocket Cloud ecosystem.",
+        temporalClass: "evergreen",
+      },
+    });
+    for (const [targetId, edgeType] of pollyAppTargets) {
+      store.upsertEdge({ from: "integration:polly_ai", to: targetId, type: edgeType });
+    }
+    if (pollyFallbackHost) {
+      store.upsertEdge({ from: "integration:polly_ai", to: pollyFallbackHost.id, type: "RELATES_TO" });
+    }
+  }
+
   // Known Media Providers & Targets
   const syncSite = getKgSyncSiteConfig();
   const syncNodes = syncSite.nodes || {};
@@ -893,10 +1325,21 @@ async function syncKnowledgeGraph({
         type: "host",
         label: norm.nodeId,
         aliases: [norm.mdnsHost, norm.lanIp, norm.tailscaleIp].filter(Boolean),
-        tags: [norm.platform, ...norm.roles, ...norm.capabilities, isHaLeader ? "ha_leader" : null].filter(Boolean),
+        tags: [
+          norm.platform,
+          ...norm.roles,
+          ...norm.capabilities,
+          isHaLeader ? "ha_leader" : null,
+          norm.isEndpoint ? "user_endpoint" : null,
+          norm.isEndpoint && norm.powerMode === "battery-mobile" ? "mobile_battery" : null,
+        ].filter(Boolean),
         attrs: {
           nodeId: norm.nodeId,
           online: norm.online,
+          nodeClass: norm.nodeClass,
+          powerMode: norm.powerMode,
+          isEndpoint: norm.isEndpoint,
+          presence: norm.presence,
           lanIp: norm.lanIp,
           tailscaleIp: norm.tailscaleIp,
           mdnsHost: norm.mdnsHost,
@@ -914,11 +1357,16 @@ async function syncKnowledgeGraph({
         },
       });
 
-      if (norm.platform === "android") {
+      if (norm.platform === "android" && !norm.isEndpoint) {
         ensureClusterPowerNode(store);
         store.upsertEdge({ from: "device:cluster_power", to: `host:${norm.nodeId}`, type: "POWERS" });
+      } else if (norm.isEndpoint && Array.isArray(store.state.edges)) {
+        const targetId = `host:${norm.nodeId}`;
+        store.state.edges = store.state.edges.filter(
+          (e) => !(e && e.from === "device:cluster_power" && e.to === targetId && e.type === "POWERS")
+        );
       }
-      if (norm.online && norm.lanIp && norm.roles.includes("web") && norm.platform === "android") {
+      if (norm.online && !norm.isEndpoint && norm.lanIp && norm.roles.includes("web") && norm.platform === "android") {
         webCandidateHosts.push(norm.lanIp);
       }
 
@@ -1193,27 +1641,60 @@ async function syncKnowledgeGraph({
         });
         store.upsertEdge({ from: `room:${r.id}`, to: `floor:${fl.id}`, type: "LOCATED_IN" });
         for (const d of r.devices || []) {
-          const devSlug = slugify(d.name || d.id);
+          const isHa = d.source === "ha";
+          const isStarProj = d.source === "tuya-bridge" && (d.target === "star-projector" || slugify(d.name || "") === "the_universe_star_projector");
+          const devSlug = isHa
+            ? `ha_${slugify(d.entityId || d.id || d.name)}`
+            : isStarProj
+              ? "star_projector"
+              : slugify(d.name || d.id);
           if (!devSlug) continue;
-          const crit = isCriticalDeviceTarget(d.name);
+          const crit = isCriticalDeviceTarget(d.entityId || d.name);
           const devId = `device:${devSlug}`;
           const st = d.state || {};
           store.upsertNode({
             id: devId,
             type: "device",
-            label: d.name || devSlug,
-            aliases: [d.id, d.ieee, devSlug].filter(Boolean),
-            tags: [d.source || "z2m", d.category || "device", crit.critical ? "critical_plug" : null].filter(Boolean),
+            label: (isHa ? d.displayName || d.name : d.name) || devSlug,
+            aliases: [
+              d.entityId,
+              d.id,
+              d.ieee,
+              d.name,
+              d.displayName,
+              d.deviceName,
+              d.manufacturer && d.name ? `${d.manufacturer} ${d.name}` : null,
+              isStarProj ? "the universe" : null,
+              isStarProj ? "SK20" : null,
+              isStarProj ? "star projector" : null,
+              isStarProj ? "tuya-bridge:star-projector" : null,
+              devSlug,
+            ].filter(Boolean),
+            tags: [
+              d.source || "z2m",
+              isHa ? "home_assistant" : null,
+              d.category || "device",
+              d.integration || null,
+              d.manufacturer ? slugify(d.manufacturer) : null,
+              crit.critical ? "critical_plug" : null,
+            ].filter(Boolean),
             attrs: {
-              deviceId: d.id,
+              deviceId: d.deviceId || d.id,
+              entityId: d.entityId || null,
+              entityIds: Array.isArray(d.entityIds) ? d.entityIds : null,
               ieee: d.ieee || null,
               deviceType: d.type || null,
+              deviceName: d.deviceName || null,
               manufacturer: d.manufacturer || null,
               modelId: d.modelId || null,
+              integration: d.integration || null,
               source: d.source || "z2m",
               category: d.category || null,
+              domain: d.category || null,
               roomId: r.id,
               roomName: r.name,
+              capabilities: d.capabilities || null,
+              controllable: isHa ? !["sensor", "binary_sensor"].includes(d.category) : true,
               state: st,
               power: typeof st.power === "number" ? st.power : null,
               battery: typeof st.battery === "number" ? st.battery : null,
@@ -1223,6 +1704,52 @@ async function syncKnowledgeGraph({
             },
           });
           store.upsertEdge({ from: devId, to: `room:${r.id}`, type: "LOCATED_IN" });
+          if (d.source === "ble-bridge") {
+            if (d.host && store.getNode(`host:${d.host}`)) {
+              store.upsertEdge({
+                from: devId,
+                to: `host:${d.host}`,
+                type: "CONTROLLED_BY",
+                detail: `BLE GATT bridge on ${d.host}`,
+              });
+            }
+            if (devSlug === "christmas_star") {
+              const nrAuto =
+                store.getNode("automation:nodered_christmas_tree_button") ||
+                store.getNode("automation:christmas_tree_button");
+              if (nrAuto) {
+                store.upsertEdge({
+                  from: devId,
+                  to: nrAuto.id,
+                  type: "CONTROLLED_BY",
+                  detail: "Synced with Twinkly tree via Node-RED Christmas Tree Button flow",
+                });
+              }
+            }
+          }
+          if (d.source === "tuya-bridge") {
+            if (d.host && store.getNode(`host:${d.host}`)) {
+              store.upsertEdge({
+                from: devId,
+                to: `host:${d.host}`,
+                type: "CONTROLLED_BY",
+                detail: `Tuya Local v3.3 bridge on ${d.host}`,
+              });
+            }
+            if (devSlug === "star_projector" || d.target === "star-projector") {
+              const nrAuto =
+                store.getNode("automation:nodered_christmas_tree_button") ||
+                store.getNode("automation:christmas_tree_button");
+              if (nrAuto) {
+                store.upsertEdge({
+                  from: devId,
+                  to: nrAuto.id,
+                  type: "CONTROLLED_BY",
+                  detail: "Synced with Twinkly tree via Node-RED Christmas Tree Button flow",
+                });
+              }
+            }
+          }
         }
       }
     }
@@ -1423,6 +1950,200 @@ async function syncKnowledgeGraph({
           label: auto.name,
           attrs: { source: auto.source, trigger: auto.trigger, detail: auto.detail },
         });
+      }
+    }
+  }
+
+  // --- Live Home Assistant Integrations, Devices, Automations & Scenes ---
+  if (liveHome && liveHome.homeAssistant && liveHome.homeAssistant.authenticated) {
+    sources.homeAssistantLive = true;
+    const haData = liveHome.homeAssistant;
+    const haContainerNode = Object.values(store.state.nodes).find(
+      (n) => n && n.type === "docker_container" && n.attrs && n.attrs.name === "homeassistant"
+    );
+    const haRef = haContainerNode ? haContainerNode.id : store.getNode("app:home-hub") ? "app:home-hub" : null;
+
+    const integByDomain = new Map();
+    for (const n of Object.values(store.state.nodes)) {
+      if (n && n.type === "integration" && n.attrs && n.attrs.domain) {
+        integByDomain.set(String(n.attrs.domain).toLowerCase(), n);
+      }
+    }
+    const HA_SYSTEM_DOMAINS = new Set([
+      "sun",
+      "met",
+      "backup",
+      "cloud",
+      "homeassistant",
+      "shopping_list",
+      "local_todo",
+      "radio_browser",
+      "google_translate",
+      "mobile_app",
+      "hacs",
+      "group",
+      "mqtt",
+    ]);
+
+    for (const integ of Array.isArray(haData.integrations) ? haData.integrations : []) {
+      if (!integ || !integ.domain) continue;
+      const dom = String(integ.domain).trim().toLowerCase();
+      if (HA_SYSTEM_DOMAINS.has(dom)) continue;
+      const existing = integByDomain.get(dom);
+      if (existing) {
+        existing.attrs = {
+          ...(existing.attrs || {}),
+          liveEntityCount: integ.entityCount || 0,
+          liveDeviceCount: integ.deviceCount || 0,
+          haConnected: true,
+        };
+      } else {
+        const nid = `integration:ha_${slugify(dom)}`;
+        const node = store.upsertNode({
+          id: nid,
+          type: "integration",
+          label: `HA ${dom}`,
+          aliases: [dom],
+          tags: ["ha", "home_assistant", "integration"],
+          attrs: {
+            domain: dom,
+            host: haContainerNode && haContainerNode.attrs ? haContainerNode.attrs.hostId : "homeassistant",
+            source: "ha",
+            liveEntityCount: integ.entityCount || 0,
+            liveDeviceCount: integ.deviceCount || 0,
+            haConnected: true,
+          },
+        });
+        integByDomain.set(dom, node);
+        if (haRef) {
+          store.upsertEdge({ from: nid, to: haRef, type: "DEPENDS_ON" });
+        }
+      }
+    }
+
+    // Link HA room devices to their integration / Home Assistant container
+    const existingEntityIds = new Set();
+    const existingHaDeviceIds = new Set();
+    for (const n of Object.values(store.state.nodes)) {
+      if (!n || n.type !== "device" || !n.attrs || n.attrs.source !== "ha") continue;
+      if (n.attrs.entityId) existingEntityIds.add(n.attrs.entityId);
+      if (Array.isArray(n.attrs.entityIds)) {
+        for (const eid of n.attrs.entityIds) existingEntityIds.add(eid);
+      }
+      if (n.attrs.deviceId) existingHaDeviceIds.add(n.attrs.deviceId);
+      const dom = n.attrs.integration ? String(n.attrs.integration).toLowerCase() : "";
+      const integNode = dom ? integByDomain.get(dom) : null;
+      if (integNode) {
+        store.upsertEdge({ from: n.id, to: integNode.id, type: "DEPENDS_ON" });
+      } else if (haRef) {
+        store.upsertEdge({ from: n.id, to: haRef, type: "DEPENDS_ON" });
+      }
+    }
+
+    // Sync any remaining physical HA devices not yet represented in room.devices
+    for (const dev of Array.isArray(haData.devices) ? haData.devices : []) {
+      if (!dev || !dev.id) continue;
+      if (existingHaDeviceIds.has(dev.id)) continue;
+      if (dev.primaryEntityId && existingEntityIds.has(dev.primaryEntityId)) continue;
+      const slug = dev.primaryEntityId
+        ? `ha_${slugify(dev.primaryEntityId)}`
+        : `ha_dev_${slugify(dev.name || dev.id)}_${slugify(dev.id).slice(0, 8)}`;
+      const devId = `device:${slug}`;
+      const roomId = dev.roomId && store.getNode(`room:${dev.roomId}`) ? dev.roomId : store.getNode("room:utility") ? "utility" : null;
+      const dom = dev.integration ? String(dev.integration).toLowerCase() : "";
+      const integNode = dom ? integByDomain.get(dom) : null;
+
+      store.upsertNode({
+        id: devId,
+        type: "device",
+        label: dev.displayName || dev.name || slug,
+        aliases: [dev.id, dev.primaryEntityId, dev.name, dev.displayName, ...(dev.entityIds || [])].filter(Boolean),
+        tags: ["ha", "home_assistant", dom || null, dev.manufacturer ? slugify(dev.manufacturer) : null].filter(Boolean),
+        attrs: {
+          source: "ha",
+          deviceId: dev.id,
+          entityId: dev.primaryEntityId || null,
+          entityIds: dev.entityIds || [],
+          domains: dev.domains || [],
+          manufacturer: dev.manufacturer || null,
+          modelId: dev.model || null,
+          integration: dev.integration || null,
+          roomId: roomId,
+          areaName: dev.areaName || null,
+          availability: dev.online ? "online" : "offline",
+          state: dev.state || {},
+        },
+      });
+      if (roomId) {
+        store.upsertEdge({ from: devId, to: `room:${roomId}`, type: "LOCATED_IN" });
+      }
+      if (integNode) {
+        store.upsertEdge({ from: devId, to: integNode.id, type: "DEPENDS_ON" });
+      } else if (haRef) {
+        store.upsertEdge({ from: devId, to: haRef, type: "DEPENDS_ON" });
+      }
+    }
+
+    // Sync HA cameras, automations, scenes & scripts
+    const haSec = haData.sections || {};
+    for (const cam of Array.isArray(haSec.cameras) ? haSec.cameras : []) {
+      if (!cam || !cam.entityId) continue;
+      const camId = `device:ha_${slugify(cam.entityId)}`;
+      if (!store.getNode(camId)) {
+        const roomKey = slugify(cam.areaName || "");
+        const targetRoom =
+          roomKey && store.getNode(`room:${roomKey}`)
+            ? `room:${roomKey}`
+            : store.getNode("room:utility")
+              ? "room:utility"
+              : null;
+        store.upsertNode({
+          id: camId,
+          type: "device",
+          label: cam.friendlyName || cam.entityId,
+          aliases: [cam.entityId, cam.friendlyName].filter(Boolean),
+          tags: ["ha", "camera", cam.integration || null].filter(Boolean),
+          attrs: {
+            source: "ha",
+            category: "camera",
+            entityId: cam.entityId,
+            manufacturer: cam.manufacturer || null,
+            modelId: cam.model || null,
+            integration: cam.integration || null,
+            state: cam.state || null,
+          },
+        });
+        if (targetRoom) store.upsertEdge({ from: camId, to: targetRoom, type: "LOCATED_IN" });
+        const integNode = cam.integration ? integByDomain.get(String(cam.integration).toLowerCase()) : null;
+        if (integNode) store.upsertEdge({ from: camId, to: integNode.id, type: "DEPENDS_ON" });
+        else if (haRef) store.upsertEdge({ from: camId, to: haRef, type: "DEPENDS_ON" });
+      }
+    }
+
+    const haAutomations = [
+      ...(Array.isArray(haSec.automations) ? haSec.automations : []),
+      ...(Array.isArray(haSec.scenes) ? haSec.scenes : []),
+      ...(Array.isArray(haSec.scripts) ? haSec.scripts : []),
+    ];
+    for (const auto of haAutomations) {
+      if (!auto || !auto.entityId) continue;
+      const aid = `automation:ha_${slugify(auto.entityId)}`;
+      store.upsertNode({
+        id: aid,
+        type: "automation",
+        label: auto.friendlyName || auto.entityId,
+        aliases: [auto.entityId, auto.friendlyName].filter(Boolean),
+        tags: ["ha", "home_assistant", auto.domain],
+        attrs: {
+          source: "ha",
+          entityId: auto.entityId,
+          domain: auto.domain,
+          state: auto.state,
+          areaName: auto.areaName || null,
+        },
+      });
+      if (haRef) {
+        store.upsertEdge({ from: aid, to: haRef, type: "DEPENDS_ON" });
       }
     }
   }
@@ -2157,6 +2878,507 @@ async function syncKnowledgeGraph({
     }
   }
 
+  // --- Layer 2.9: Waymark Mental Palace & User Sheets Ingestion ---
+  let livePalace = palaceData;
+  if (live && !livePalace) {
+    const wsHost = hostsById.get(workstationHostId);
+    const urls = [
+      evenCasterUrl ? `${evenCasterUrl.replace(/\/+$/, "")}/api/palace/graph` : null,
+      "http://127.0.0.1:4100/even-caster/api/palace/graph",
+      "http://pocket-cloud.local:8080/even-caster/api/palace/graph",
+      wsHost && wsHost.lanIp ? `http://${wsHost.lanIp}:4100/even-caster/api/palace/graph` : null,
+    ];
+    const res = await firstSuccessfulJson(urls, fetchJson, 2500);
+    if (res && res.data && res.data.ok) livePalace = res.data;
+  }
+  if (livePalace && typeof livePalace === "object") {
+    sources.waymarkPalaceLive = true;
+    const waymarkAppExists = Boolean(store.getNode("app:waymark"));
+    const evenAppExists = Boolean(store.getNode("app:even-caster"));
+    const sheetIdToNodeId = new Map();
+    const sheetNameToNodeId = new Map();
+
+    for (const sh of Array.isArray(livePalace.sheets) ? livePalace.sheets : []) {
+      if (!sh || !sh.name) continue;
+      const shSlug = slugify(sh.slug || sh.name);
+      if (!shSlug) continue;
+      const nodeId = `waymark_sheet:${shSlug}`;
+      sheetIdToNodeId.set(sh.id, nodeId);
+      sheetNameToNodeId.set(sh.name.toLowerCase(), nodeId);
+      store.upsertNode({
+        id: nodeId,
+        type: "waymark_sheet",
+        label: sh.name,
+        aliases: [shSlug, sh.id].filter(Boolean),
+        tags: sh.isMentalPalace ? ["waymark", "mental-palace"] : ["waymark"],
+        attrs: {
+          sheetId: sh.id || null,
+          modifiedTime: sh.modifiedTime || null,
+          isMentalPalace: Boolean(sh.isMentalPalace),
+        },
+      });
+      if (waymarkAppExists) {
+        store.upsertEdge({
+          from: nodeId,
+          to: "app:waymark",
+          type: "STORED_IN",
+          attrs: { source: "waymark-palace" },
+        });
+      }
+    }
+
+    const palaceNodeId =
+      sheetNameToNodeId.get("pocket cloud mental palace") ||
+      (livePalace.palaceSheetId && sheetIdToNodeId.get(livePalace.palaceSheetId)) ||
+      null;
+
+    for (const dayStr of Array.isArray(livePalace.days) ? livePalace.days : []) {
+      if (!dayStr) continue;
+      const dayNodeId = `day:${dayStr}`;
+      store.upsertNode({
+        id: dayNodeId,
+        type: "day",
+        label: dayStr,
+        tags: ["mental-palace", "day"],
+        attrs: { date: dayStr },
+      });
+      if (evenAppExists) {
+        store.upsertEdge({
+          from: dayNodeId,
+          to: "app:even-caster",
+          type: "DEPENDS_ON",
+          attrs: { source: "waymark-palace" },
+        });
+      } else if (waymarkAppExists) {
+        store.upsertEdge({
+          from: dayNodeId,
+          to: "app:waymark",
+          type: "STORED_IN",
+          attrs: { source: "waymark-palace" },
+        });
+      }
+    }
+
+    for (const mem of Array.isArray(livePalace.memories) ? livePalace.memories.slice(0, 60) : []) {
+      if (!mem || (!mem.title && !mem.content)) continue;
+      const memId = `memory:${slugify(mem.id || `${mem.title}-${mem.updated}`)}`;
+      store.upsertNode({
+        id: memId,
+        type: "memory",
+        label: mem.title || mem.category || "Memory",
+        tags: [mem.category || "Memory", ...(Array.isArray(mem.tags) ? mem.tags : [])],
+        attrs: {
+          category: mem.category || "Memory",
+          content: mem.content || "",
+          updated: mem.updated || null,
+          status: mem.status || "Active",
+          source: mem.source || "even-caster",
+        },
+      });
+      if (palaceNodeId) {
+        store.upsertEdge({ from: memId, to: palaceNodeId, type: "STORED_IN", attrs: { source: "waymark-palace" } });
+      } else if (waymarkAppExists) {
+        store.upsertEdge({ from: memId, to: "app:waymark", type: "STORED_IN", attrs: { source: "waymark-palace" } });
+      } else if (evenAppExists) {
+        store.upsertEdge({ from: memId, to: "app:even-caster", type: "CAPTURED_ON", attrs: { source: "waymark-palace" } });
+      }
+
+      const dayStr = String(mem.updated || "").slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(dayStr) && store.getNode(`day:${dayStr}`)) {
+        store.upsertEdge({ from: memId, to: `day:${dayStr}`, type: "CAPTURED_ON", attrs: { source: "waymark-palace" } });
+      }
+
+      for (const rawTag of Array.isArray(mem.tags) ? mem.tags : []) {
+        const cleanTag = String(rawTag || "").trim();
+        if (!cleanTag) continue;
+        if (cleanTag.toLowerCase().startsWith("waymark:")) {
+          const shName = cleanTag.slice("waymark:".length).trim().toLowerCase();
+          const targetSheetNode = sheetNameToNodeId.get(shName);
+          if (targetSheetNode) {
+            store.upsertEdge({ from: memId, to: targetSheetNode, type: "RELATES_TO", attrs: { source: "waymark-palace" } });
+          }
+          continue;
+        }
+        const tagSlug = slugify(cleanTag);
+        if (!tagSlug) continue;
+        const roomCandidate = store.getNode(`room:${tagSlug}`) || store.getNode(`room:${tagSlug.replace(/-/g, "_")}`);
+        if (roomCandidate) {
+          store.upsertEdge({ from: memId, to: roomCandidate.id, type: "HAPPENED_IN", attrs: { source: "waymark-palace" } });
+        }
+        const appCandidate = store.getNode(`app:${tagSlug}`) || store.getNode(`app:${tagSlug.replace(/_/g, "-")}`);
+        if (appCandidate) {
+          store.upsertEdge({ from: memId, to: appCandidate.id, type: "RELATES_TO", attrs: { source: "waymark-palace" } });
+        }
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanTag)) {
+          const topicId = `topic:${tagSlug}`;
+          if (!store.getNode(topicId)) {
+            store.upsertNode({
+              id: topicId,
+              type: "topic",
+              label: cleanTag,
+              tags: ["topic"],
+              attrs: { slug: tagSlug },
+            });
+          }
+          store.upsertEdge({ from: memId, to: topicId, type: "RELATES_TO", attrs: { source: "waymark-palace" } });
+        }
+      }
+    }
+  }
+
+  // --- Layer 2.10: Direct Waymark Drive, Linker & Sheet Metadata Ingestion ---
+  let liveWaymarkDrive = waymarkDriveData;
+  if (live && !liveWaymarkDrive) {
+    try {
+      const siteCfg = getKgSyncSiteConfig();
+      const collected = await collectWaymarkDriveData({ siteConfig: siteCfg });
+      if (collected && collected.ok) liveWaymarkDrive = collected;
+    } catch {}
+  }
+  if (liveWaymarkDrive && Array.isArray(liveWaymarkDrive.sheets) && liveWaymarkDrive.sheets.length > 0) {
+    sources.waymarkDriveLive = true;
+    const fallbackWaymarkBase = resolveWaymarkBaseUrl(getKgSyncSiteConfig());
+    const waymarkAppExists = Boolean(store.getNode("app:waymark"));
+    const nodeBySheetId = new Map();
+    for (const existing of Object.values(store.state.nodes)) {
+      if (existing && existing.type === "waymark_sheet" && existing.attrs && existing.attrs.sheetId) {
+        nodeBySheetId.set(existing.attrs.sheetId, existing.id);
+      }
+    }
+
+    const ensureWaymarkSheetNode = (sh) => {
+      if (!sh || !sh.id) return null;
+      const existingId = nodeBySheetId.get(sh.id);
+      const slug = slugify(sh.slug || sh.name || sh.id);
+      const nodeId = existingId || `waymark_sheet:${slug}`;
+      const existingNode = store.getNode(nodeId);
+      const templateHint = sh.templateHint || (existingNode && existingNode.attrs && existingNode.attrs.templateHint) || "sheet";
+      const isRoadmap = templateHint === "kanban" || /(work board|roadmap|upgrades|execution plan)/i.test(String(sh.name || ""));
+      const tags = new Set([...(existingNode ? existingNode.tags || [] : []), "waymark", templateHint]);
+      if (sh.isPrimaryLinker) tags.add("primary-linker");
+      if (sh.isPrimaryBlog) tags.add("primary-blog");
+      if (sh.linkedFromPrimaryLinker) tags.add("community-linked");
+      if (isRoadmap) tags.add("roadmap");
+
+      const aliases = new Set([...(existingNode ? existingNode.aliases || [] : []), sh.id, slug]);
+      if (sh.isPrimaryLinker) {
+        aliases.add("primary-linker");
+        aliases.add("waymark-primary-linker");
+      }
+      if (sh.isPrimaryBlog) {
+        aliases.add("waymark-blog");
+        aliases.add("primary-blog");
+      }
+
+      store.upsertNode({
+        id: nodeId,
+        type: "waymark_sheet",
+        label: sh.name || (existingNode && existingNode.label) || sh.id,
+        aliases: [...aliases].filter(Boolean),
+        tags: [...tags].filter(Boolean),
+        attrs: {
+          ...(existingNode ? existingNode.attrs : {}),
+          sheetId: sh.id,
+          account: sh.account || (existingNode && existingNode.attrs && existingNode.attrs.account) || null,
+          waymarkUrl: sh.waymarkUrl || `${fallbackWaymarkBase}/#/sheet/${sh.id}`,
+          sheetsUrl: sh.sheetsUrl || `https://docs.google.com/spreadsheets/d/${sh.id}/edit`,
+          modifiedTime: sh.modifiedTime || (existingNode && existingNode.attrs && existingNode.attrs.modifiedTime) || null,
+          description: sh.description || (existingNode && existingNode.attrs && existingNode.attrs.description) || null,
+          templateHint,
+          headers: Array.isArray(sh.headers) && sh.headers.length ? sh.headers : (existingNode && existingNode.attrs && existingNode.attrs.headers) || [],
+          rowCount: typeof sh.rowCount === "number" ? sh.rowCount : (existingNode && existingNode.attrs && existingNode.attrs.rowCount) ?? null,
+          summary: sh.summary || (existingNode && existingNode.attrs && existingNode.attrs.summary) || null,
+          isPrimaryLinker: Boolean(sh.isPrimaryLinker || (existingNode && existingNode.attrs && existingNode.attrs.isPrimaryLinker)),
+          isPrimaryBlog: Boolean(sh.isPrimaryBlog || (existingNode && existingNode.attrs && existingNode.attrs.isPrimaryBlog)),
+          linkedFromPrimaryLinker: Boolean(sh.linkedFromPrimaryLinker || (existingNode && existingNode.attrs && existingNode.attrs.linkedFromPrimaryLinker)),
+        },
+      });
+      nodeBySheetId.set(sh.id, nodeId);
+      if (waymarkAppExists) {
+        store.upsertEdge({
+          from: nodeId,
+          to: "app:waymark",
+          type: "STORED_IN",
+          attrs: { source: "waymark-drive" },
+        });
+      }
+      return nodeId;
+    };
+
+    for (const sh of liveWaymarkDrive.sheets) {
+      ensureWaymarkSheetNode(sh);
+    }
+
+    const linkerNodeId = liveWaymarkDrive.primaryLinkerSheetId
+      ? nodeBySheetId.get(liveWaymarkDrive.primaryLinkerSheetId)
+      : null;
+    if (linkerNodeId) {
+      for (const link of Array.isArray(liveWaymarkDrive.linkerLinks) ? liveWaymarkDrive.linkerLinks : []) {
+        if (!link || !link.sheetId) continue;
+        const targetNodeId =
+          nodeBySheetId.get(link.sheetId) ||
+          ensureWaymarkSheetNode({
+            id: link.sheetId,
+            name: link.name || link.sheetId,
+            description: link.description || null,
+            linkedFromPrimaryLinker: true,
+            templateHint: inferWaymarkTemplateHint(link.name, []),
+          });
+        if (targetNodeId && targetNodeId !== linkerNodeId) {
+          store.upsertEdge({
+            from: linkerNodeId,
+            to: targetNodeId,
+            type: "RELATES_TO",
+            attrs: {
+              source: "waymark-linker",
+              relation: "links_to",
+              description: link.description || null,
+              linkType: link.linkType || null,
+              tags: link.tags || [],
+            },
+          });
+        }
+      }
+    }
+  }
+
+  // --- Command Bus live capability manifests ---
+  let liveCmdCatalog = commandCatalog;
+  if (live && !liveCmdCatalog) {
+    const cmdUrls = [
+      clusterAgentUrl ? `${clusterAgentUrl.replace(/\/+$/, "")}/api/cmd/catalog` : null,
+      "http://127.0.0.1:8080/api/cmd/catalog",
+      "http://pocket-cloud.local:8080/api/cmd/catalog",
+    ].filter(Boolean);
+    const cmdRes = await firstSuccessfulJson(cmdUrls, fetchJson, 1500);
+    if (cmdRes && cmdRes.data && cmdRes.data.ok) liveCmdCatalog = cmdRes.data;
+  }
+  if (liveCmdCatalog && Array.isArray(liveCmdCatalog.actions)) {
+    sources.commandBusLive = true;
+    const actionsByApp = new Map();
+    for (const act of liveCmdCatalog.actions) {
+      if (!act || !act.id) continue;
+      const appName = act.provider && act.provider.app ? act.provider.app : null;
+      if (appName) {
+        if (!actionsByApp.has(appName)) actionsByApp.set(appName, []);
+        actionsByApp.get(appName).push(act.id);
+      }
+      const existingAct = store.state.actions && store.state.actions[act.id];
+      if (!existingAct || existingAct.source !== "builtin") {
+        store.recordAction({
+          id: act.id,
+          title: act.title || act.id,
+          description: act.description || "",
+          category: act.domain || "command-bus",
+          aliases: Array.isArray(act.aliases) ? act.aliases : [],
+          safetyLevel: act.safetyLevel === "safe" ? "read" : "mutate",
+          paramsSchema: act.paramsSchema || {},
+          steps: [{ kind: "bus_cmd", actionId: act.id, params: {} }],
+        });
+      }
+    }
+    for (const [appName, actIds] of actionsByApp.entries()) {
+      const appNode = store.getNode(`app:${appName}`);
+      if (appNode) {
+        appNode.attrs = { ...(appNode.attrs || {}), commandBusActions: actIds };
+      }
+    }
+  }
+
+  // --- Agent Studio Chronological AI Knowledge Graph federation ---
+  let liveChrono = agentStudioChrono;
+  if (live && !liveChrono) {
+    const asApp = store.getNode("app:agent-studio");
+    const wsNode = store.getNode(`host:${workstationHostId}`) || Object.values(store.state.nodes).find((n) => n.type === "host" && n.attrs && (n.attrs.capabilities || []).includes("agy"));
+    const chronoUrls = [
+      asApp && asApp.attrs && asApp.attrs.directUrl ? `${asApp.attrs.directUrl.replace(/\/+$/, "")}/api/chrono/export?limit=100` : null,
+      wsNode && wsNode.attrs && wsNode.attrs.lanIp
+        ? `http://${wsNode.attrs.lanIp}:5100/agent-studio/api/chrono/export?limit=100`
+        : null,
+      "http://127.0.0.1:5100/agent-studio/api/chrono/export?limit=100",
+      "http://pocket-cloud.local:8080/agent-studio/api/chrono/export?limit=100",
+    ].filter(Boolean);
+    const chronoRes = await firstSuccessfulJson(chronoUrls, fetchJson, 3500);
+    if (chronoRes && chronoRes.data && chronoRes.data.ok) liveChrono = chronoRes.data;
+  }
+  if (liveChrono && Array.isArray(liveChrono.runs)) {
+    sources.agentStudioChrono = true;
+    const chronoDays = Array.isArray(liveChrono.days) ? liveChrono.days : [];
+    const sortedChronoDays = [...chronoDays].sort((a, b) => String(a.dayKey || "").localeCompare(String(b.dayKey || "")));
+    for (let i = 0; i < sortedChronoDays.length; i++) {
+      const d = sortedChronoDays[i];
+      if (!d || !d.dayKey) continue;
+      const dayId = `day:${d.dayKey}`;
+      if (!store.getNode(dayId)) {
+        store.upsertNode({
+          id: dayId,
+          type: "day",
+          label: d.dayKey,
+          namespace: "memory",
+          privacyScope: "private",
+          source: "agent-studio-chrono",
+          attrs: { dayKey: d.dayKey, weekKey: d.weekKey || null, runCount: d.runCount || 0 },
+        });
+      }
+      if (i + 1 < sortedChronoDays.length && sortedChronoDays[i + 1].dayKey) {
+        store.upsertEdge({
+          from: dayId,
+          to: `day:${sortedChronoDays[i + 1].dayKey}`,
+          type: "NEXT_DAY",
+          namespace: "memory",
+          privacyScope: "private",
+          source: "agent-studio-chrono",
+        });
+      }
+    }
+
+    for (const s of Array.isArray(liveChrono.series) ? liveChrono.series : []) {
+      if (!s || !s.id) continue;
+      const agentNodeId = `ai_agent:${s.id}`;
+      store.upsertNode({
+        id: agentNodeId,
+        type: "ai_agent",
+        label: s.name || s.id,
+        tags: ["ai-agent", s.category || "autonomous-agent"],
+        namespace: "memory",
+        privacyScope: "private",
+        source: "agent-studio-chrono",
+        attrs: {
+          seriesId: s.id,
+          category: s.category || "autonomous-agent",
+          autonomous: Boolean(s.autonomous),
+          color: s.color || "#a855f7",
+          runCount: s.runCount || 0,
+        },
+      });
+      const anchorId = store.getNode("app:agent-studio")
+        ? "app:agent-studio"
+        : store.getNode("cluster:pocket-cloud")
+          ? "cluster:pocket-cloud"
+          : null;
+      if (anchorId) {
+        store.upsertEdge({
+          from: agentNodeId,
+          to: anchorId,
+          type: "STORED_IN",
+          namespace: "memory",
+          privacyScope: "private",
+          source: "agent-studio-chrono",
+        });
+      }
+    }
+
+    const importedRunIds = new Set();
+    for (const r of liveChrono.runs) {
+      if (!r || !r.id) continue;
+      const runNodeId = `ai_run:${r.id}`;
+      importedRunIds.add(r.id);
+      store.upsertNode({
+        id: runNodeId,
+        type: "ai_run",
+        label: String(r.title || r.id).slice(0, 80),
+        tags: ["ai-run", r.seriesId || "", r.status || ""].filter(Boolean),
+        namespace: "memory",
+        privacyScope: "private",
+        source: "agent-studio-chrono",
+        observedAt: r.startedAt || null,
+        attrs: {
+          chronoRunId: r.id,
+          seriesId: r.seriesId || null,
+          dayKey: r.dayKey || null,
+          status: r.status || "done",
+          model: r.model || null,
+          summary: String(r.summary || "").slice(0, 240),
+          metrics: r.metrics || null,
+        },
+      });
+      if (r.seriesId && store.getNode(`ai_agent:${r.seriesId}`)) {
+        store.upsertEdge({
+          from: runNodeId,
+          to: `ai_agent:${r.seriesId}`,
+          type: "PRODUCED_BY",
+          namespace: "memory",
+          privacyScope: "private",
+          source: "agent-studio-chrono",
+        });
+      }
+      if (r.dayKey && store.getNode(`day:${r.dayKey}`)) {
+        store.upsertEdge({
+          from: runNodeId,
+          to: `day:${r.dayKey}`,
+          type: "CAPTURED_ON",
+          namespace: "memory",
+          privacyScope: "private",
+          source: "agent-studio-chrono",
+        });
+      }
+      for (const ent of Array.isArray(r.entities) ? r.entities : []) {
+        if (!ent || !ent.id) continue;
+        if (store.getNode(ent.id)) {
+          const edgeType = ent.kind === "host" || ent.kind === "app" ? "OPERATES_ON" : "ABOUT";
+          store.upsertEdge({
+            from: runNodeId,
+            to: ent.id,
+            type: edgeType,
+            namespace: "memory",
+            privacyScope: "private",
+            source: "agent-studio-chrono",
+          });
+        }
+      }
+    }
+
+    const ALLOWED_CHRONO_EDGES = new Set(["FOLLOWS_SELF", "MEMORY_CARRIES", "CHAINED_FROM", "REPEATS_PATTERN", "CROSS_TIME_ECHO"]);
+    for (const e of Array.isArray(liveChrono.edges) ? liveChrono.edges : []) {
+      if (!e || !ALLOWED_CHRONO_EDGES.has(e.edgeType)) continue;
+      if (importedRunIds.has(e.fromId) && importedRunIds.has(e.toId)) {
+        store.upsertEdge({
+          from: `ai_run:${e.fromId}`,
+          to: `ai_run:${e.toId}`,
+          type: e.edgeType,
+          namespace: "memory",
+          privacyScope: "private",
+          source: "agent-studio-chrono",
+          attrs: { spanSec: e.spanSec || null, reason: e.reason || "" },
+        });
+      }
+    }
+
+    for (const ml of Array.isArray(liveChrono.manualLinks) ? liveChrono.manualLinks : []) {
+      if (!ml || !ml.fromId || !ml.toId) continue;
+      if (importedRunIds.has(ml.fromId) && importedRunIds.has(ml.toId)) {
+        store.upsertEdge({
+          from: `ai_run:${ml.fromId}`,
+          to: `ai_run:${ml.toId}`,
+          type: "MANUAL_LINK",
+          namespace: "memory",
+          privacyScope: "private",
+          source: "agent-studio-chrono",
+          attrs: { linkType: ml.linkType || "RELATES_TO", note: ml.note || "" },
+        });
+      }
+    }
+  }
+
+  // --- Layer 2b: Pluggable Domain Collectors (Riddle's Diary, Even Caster Palace, custom plugins) ---
+  const shouldRunCollectors =
+    runCollectors === true ||
+    (live !== false && !disableLocalCollectors && process.env.POCKET_CLOUD_SITE_CONFIG !== "none");
+  if (shouldRunCollectors) {
+    const collectorResults = await collectorRegistry.runCollectors(store, {
+      repoRoot,
+      live,
+      riddlesDiaryDbPath,
+      evenCasterPalacePath,
+      driveIndexDbPath,
+      householdContactsRows,
+      householdContactsCachePath,
+    });
+    sources.collectors = Object.fromEntries(
+      Object.entries(collectorResults).map(([k, v]) => [k, Boolean(v && v.ok)])
+    );
+  }
+
   // --- Layer 3: Inference & Gap-Verification Engine ---
   store.state.inferences = runInferenceEngine(store, {
     liveFleet,
@@ -2179,6 +3401,9 @@ async function syncKnowledgeGraph({
 
   // Always re-apply persisted human curations/overrides after every live sync & inference pass
   store.applyOverrides();
+
+  // Compute temporal class, relevanceScore, and lifecycle for every node
+  applyTemporalScoring(store);
 
   store.state.syncedAt = new Date().toISOString();
   store.state.sources = sources;
