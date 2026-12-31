@@ -13,7 +13,10 @@ const { renderQrAscii } = require("../../agent/qr-encode");
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const DEFAULT_PORTAL = "https://pocket-cloud.dev";
 
-function getPaths(clusterDir = path.join(os.homedir(), ".cluster")) {
+function getPaths(
+  clusterDir = process.env.CLUSTER_DIR ? path.resolve(process.env.CLUSTER_DIR) : path.join(os.homedir(), ".cluster"),
+  cloudflaredDir = process.env.CLOUDFLARED_DIR ? path.resolve(process.env.CLOUDFLARED_DIR) : path.join(os.homedir(), ".cloudflared")
+) {
   return {
     clusterDir,
     remoteAuthPath: path.join(clusterDir, "remote-auth.json"),
@@ -21,8 +24,21 @@ function getPaths(clusterDir = path.join(os.homedir(), ".cluster")) {
     googleSmartHomePath: path.join(clusterDir, "google-smarthome.json"),
     googleHomeGraphSaPath: path.join(clusterDir, DEFAULT_HOMEGRAPH_SA_FILENAME),
     cfEnvPath: path.join(clusterDir, "cloudflare.env"),
-    cloudflaredTokenPath: path.join(os.homedir(), ".cloudflared", "token"),
+    cloudflaredTokenPath: path.join(cloudflaredDir, "token"),
   };
+}
+
+function reuseTotpFromFile(auth, sourceAuthPath) {
+  const resolved = path.resolve(String(sourceAuthPath || "").trim());
+  if (!resolved || !fs.existsSync(resolved)) {
+    throw new Error(`Source remote-auth.json not found: ${resolved}`);
+  }
+  const parsed = JSON.parse(fs.readFileSync(resolved, "utf8"));
+  const secretBase32 = parsed && parsed.totp && parsed.totp.enabled && parsed.totp.secretBase32;
+  if (!secretBase32) {
+    throw new Error("Source remote-auth.json does not have an enabled TOTP secret.");
+  }
+  return auth.enableTotp(secretBase32);
 }
 
 function parseEnvFile(filePath) {
@@ -249,6 +265,7 @@ async function handleSetPassphrase(args) {
   const auth = createRemoteAuth({ clusterDir: paths.clusterDir, filePath: paths.remoteAuthPath });
   const enableTotpFlag = args.includes("--totp");
   const disableTotpFlag = args.includes("--disable-totp");
+  const reuseTotpPath = readArgValue(args, "--reuse-totp-from", "");
 
   const p1 = await promptHidden("Enter new Remote Passphrase (min 16 characters): ");
   const p2 = await promptHidden("Confirm Remote Passphrase: ");
@@ -261,6 +278,9 @@ async function handleSetPassphrase(args) {
   if (disableTotpFlag) {
     auth.disableTotp();
     console.log("Disabled TOTP two-factor authentication.");
+  } else if (reuseTotpPath) {
+    reuseTotpFromFile(auth, reuseTotpPath);
+    console.log("Reused existing TOTP two-factor secret from source profile.");
   } else if (enableTotpFlag) {
     await runTotpEnrollment(auth, paths);
   }
@@ -270,9 +290,15 @@ async function handleTotpCommand(args) {
   const sub = args[0] && !args[0].startsWith("--") ? args[0] : "setup";
   const paths = getPaths();
   const auth = createRemoteAuth({ clusterDir: paths.clusterDir, filePath: paths.remoteAuthPath });
+  const reuseTotpPath = readArgValue(args, "--reuse-totp-from", "");
   if (sub === "setup" || sub === "enable") {
     if (!auth.isConfigured()) {
       throw new Error("Set a remote passphrase first: ./scripts/clusterctl remote set-passphrase --totp");
+    }
+    if (reuseTotpPath) {
+      reuseTotpFromFile(auth, reuseTotpPath);
+      console.log("Reused existing TOTP two-factor secret from source profile.");
+      return;
     }
     await runTotpEnrollment(auth, paths);
     return;
@@ -973,6 +999,8 @@ async function handleRemoteCommand(args) {
 }
 
 module.exports = {
+  getPaths,
+  reuseTotpFromFile,
   getRemoteStatus,
   handleRemoteCommand,
   parseEnvFile,

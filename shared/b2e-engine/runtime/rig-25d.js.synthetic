@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "b2e-rig-25d",
+      "user_intent": "Render articulated 2.5D gimbal and hinged character rigs with deterministic limb pose angles",
+      "trigger": "b2e_engine.rig_25d",
+      "steps": [
+        "load:attach_rig_assets_and_joint_hierarchy",
+        "pose:apply_sampled_motion_clip_transforms_to_limbs",
+        "render:draw_depth_ordered_rig_layers_to_canvas"
+      ],
+      "outcome": "Articulated 2.5D character rendering compatible with WebView 74"
+    }
+  ]
+}

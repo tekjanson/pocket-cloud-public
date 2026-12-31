@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "b2e-waymark-auth",
+      "user_intent": "Authenticate B2E Engine games via Waymark across same-origin cookies, cross-origin web bridge, and native PocketWaymark mobile bridges",
+      "trigger": "b2e_engine.waymark_auth",
+      "steps": [
+        "init:exchange_cookie_hash_blob_or_native_bridge_token_with_dedupe",
+        "request:attach_bearer_token_and_retry_once_on_401",
+        "adapt:provide_sheets_signaling_and_drive_snapshot_transports"
+      ],
+      "outcome": "Seamless Waymark authentication baked directly into every B2E Engine game"
+    }
+  ]
+}

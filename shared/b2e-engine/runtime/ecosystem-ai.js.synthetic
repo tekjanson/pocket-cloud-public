@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "b2e-ecosystem-ai",
+      "user_intent": "Drive autonomous creature moods and steering behaviors from Knowledge Graph ecology relationships",
+      "trigger": "b2e_engine.ecosystem_ai",
+      "steps": [
+        "load:resolve_ecology_relations_and_mood_states",
+        "simulate:compute_steering_vectors_for_predation_flocking_and_curiosity",
+        "emit:update_entity_intent_and_animation_clips"
+      ],
+      "outcome": "Living biome behaviors across sandbox and campaign rooms"
+    }
+  ]
+}

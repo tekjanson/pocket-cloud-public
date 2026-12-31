@@ -3160,7 +3160,7 @@ async function main() {
     return;
   }
 
-  if (cmd === "test" || cmd === "audit" || cmd === "smoke" || cmd === "scaffold" || cmd === "eval" || cmd === "twin" || cmd === "voice-pack" || cmd === "voice" || cmd === "civic" || cmd === "civic-voice" || cmd === "cel") {
+  if (cmd === "test" || cmd === "audit" || cmd === "smoke" || cmd === "scaffold" || cmd === "eval" || cmd === "twin" || cmd === "voice-pack" || cmd === "voice" || cmd === "civic" || cmd === "civic-voice" || cmd === "cel" || cmd === "b2e") {
     const scriptMap = {
       test: "run-tests.js",
       audit: "audit-repo.js",
@@ -3173,6 +3173,7 @@ async function main() {
       civic: "civic-voice.js",
       "civic-voice": "civic-voice.js",
       cel: "cel-factory.mjs",
+      b2e: "b2e-cli.js",
     };
     const scriptName = scriptMap[cmd];
     const scriptPath = path.join(REPO_ROOT, "scripts", scriptName);

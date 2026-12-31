@@ -1,0 +1,39 @@
+{
+  "name": "B2E Engine",
+  "version": "1.1.0",
+  "apiVersion": "1.1",
+  "apiMajor": 1,
+  "capabilities": [
+    "height-scale",
+    "fixed-timestep-sim",
+    "deterministic-rng",
+    "snapshot-interpolation",
+    "waymark-auth",
+    "google-sheets-signaling",
+    "drive-cold-storage-snapshots",
+    "elected-host-writes",
+    "cel-player-275d",
+    "rig-25d",
+    "rig-motion-clips",
+    "ecosystem-ai",
+    "vision-room-hd2d-lighting",
+    "headless-regression-harness"
+  ],
+  "excludes": [
+    "drive-skinning-packs"
+  ],
+  "runtimeFiles": [
+    "height-scale.js",
+    "sim-clock.js",
+    "waymark-auth.js",
+    "drive-world-store.js",
+    "cel-player.js",
+    "rig-motion-clips.js",
+    "rig-25d.js",
+    "ecosystem-ai.js",
+    "hd2d-lighting.js",
+    "sprite-lighting.js",
+    "p2p-net.js",
+    "vision-room.js"
+  ]
+}

@@ -500,6 +500,20 @@ const BUILTIN_ACTIONS = [
     },
     steps: [{ kind: "mcp_tool", tool: "cluster_cad", args: { action: "printer" } }],
   },
+  {
+    id: "b2e.info",
+    title: "B2E Engine API & Graph Context",
+    description: "Inspect the decoupled B2E Engine shared library node, consumers, skills, docs, and runtime capabilities.",
+    category: "dev",
+    aliases: ["b2e info", "b2e engine", "b2e api", "b2e-engine"],
+    keywords: ["b2e", "engine", "game engine", "sim-clock", "waymark auth", "drive snapshot", "headless harness"],
+    safetyLevel: "read",
+    paramsSchema: {},
+    graphBindings: {
+      engine: "node:shared_lib:b2e-engine",
+    },
+    steps: [{ kind: "mcp_tool", tool: "cluster_graph", args: { action: "neighbors", nodeId: "shared_lib:b2e-engine" } }],
+  },
 ];
 
 module.exports = { BUILTIN_ACTIONS };

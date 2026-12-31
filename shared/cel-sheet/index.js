@@ -34,7 +34,7 @@ module.exports = {
   ...heightScale,
   COMPILER_PATH: path.join(__dirname, "compile-cel-sheet.py"),
   VERIFIER_PATH: path.join(__dirname, "verify-cel-sheet.py"),
-  PLAYER_PATH: path.join(__dirname, "cel-player.js"),
+  PLAYER_PATH: path.resolve(__dirname, "..", "b2e-engine", "runtime", "cel-player.js"),
   GLB_BAKER_PATH: path.join(__dirname, "bake-glb-cel.mjs"),
   NANO_RESTYLER_PATH: path.join(__dirname, "restyle-glb-nano.mjs"),
   CLIP_REDESIGNER_PATH: path.join(__dirname, "redesign-clip-nano.mjs"),

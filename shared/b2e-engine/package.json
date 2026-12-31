@@ -1,0 +1,30 @@
+{
+  "name": "@pocket-cloud/b2e-engine",
+  "version": "1.1.0",
+  "description": "B2E Engine — Zero-dependency 2.5D/2.75D runtime with deterministic fixed-timestep simulation, WebRTC snapshot interpolation, first-class Waymark auth, optional Drive cold-storage world snapshots, and headless regression harness.",
+  "license": "MIT",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./runtime/*": "./runtime/*",
+    "./sim-clock": "./runtime/sim-clock.js",
+    "./waymark-auth": "./runtime/waymark-auth.js",
+    "./drive-world-store": "./runtime/drive-world-store.js",
+    "./p2p-net": "./runtime/p2p-net.js",
+    "./harness": "./harness/headless-harness.js",
+    "./cel-sheet": "../cel-sheet/index.js",
+    "./paper-motion": "../paper-motion/index.js",
+    "./attribution": "./ATTRIBUTION.md",
+    "./api-doc": "./API.md",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "runtime",
+    "harness",
+    "README.md",
+    "API.md",
+    "ATTRIBUTION.md"
+  ],
+  "dependencies": {}
+}

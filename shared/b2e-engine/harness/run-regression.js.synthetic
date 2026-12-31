@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "b2e-run-regression-cli",
+      "user_intent": "Run B2E Engine headless regression suites from the command line with optional JSON reporting",
+      "trigger": "cli:b2e_regression",
+      "steps": [
+        "invoke:execute_run_all_regression_suites",
+        "format:emit_human_summary_or_json_report",
+        "exit:return_zero_on_pass_or_nonzero_on_failure"
+      ],
+      "outcome": "Single-command regression gate for developers and AI agents"
+    }
+  ]
+}

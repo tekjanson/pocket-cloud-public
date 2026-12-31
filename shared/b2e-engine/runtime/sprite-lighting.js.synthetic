@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "b2e-sprite-lighting",
+      "user_intent": "Relight 2D sprites against normal maps, cast projected ground shadows, and apply Y-depth scaling",
+      "trigger": "b2e_engine.sprite_lighting",
+      "steps": [
+        "scale:compute_y_depth_perspective_multiplier",
+        "shadow:draw_light_aligned_projected_ground_shadow",
+        "relight:apply_webgl2_normal_map_shading_with_fallback"
+      ],
+      "outcome": "Grounded, dynamically lit sprites inside 2.75D Vision Rooms"
+    }
+  ]
+}

@@ -1774,6 +1774,138 @@ collectorRegistry.registerCollector(
 );
 
 collectorRegistry.registerCollector(
+  "b2e-engine",
+  (store, ctx = {}) => {
+    const repoRoot = ctx.repoRoot || path.resolve(__dirname, "..", "..");
+    let b2e = null;
+    try {
+      b2e = require(path.join(repoRoot, "shared", "b2e-engine"));
+    } catch {
+      try {
+        b2e = require("../b2e-engine");
+      } catch {
+        return { ok: false, skipped: true, reason: "shared/b2e-engine unavailable" };
+      }
+    }
+
+    const surface = b2e.getApiSurface();
+    const hasNode = (id) => Boolean(store.getNode && store.getNode(id));
+    const libId = "shared_lib:b2e-engine";
+    const existingLib = hasNode(libId) ? store.getNode(libId) : null;
+
+    store.upsertNode({
+      id: libId,
+      type: "shared_lib",
+      label: "b2e-engine",
+      aliases: ["B2E Engine", "@pocket-cloud/b2e-engine", "shared/b2e-engine"],
+      tags: ["shared_lib", "game-engine", "waymark-auth", "fixed-timestep", "webrtc", "drive-snapshots"],
+      namespace: "infra",
+      privacyScope: "public",
+      source: "b2e-engine",
+      attrs: {
+        ...((existingLib && existingLib.attrs) || {}),
+        libName: "b2e-engine",
+        path: "shared/b2e-engine",
+        engineName: surface.name,
+        engineVersion: surface.version,
+        apiVersion: surface.apiVersion,
+        apiMajor: surface.apiMajor,
+        capabilities: surface.capabilities,
+        runtimeModules: surface.runtimeModules.map((m) => m.file),
+        excludes: surface.excludes,
+        skillPath: surface.docs.skill,
+        apiDocPath: surface.docs.api,
+        readmePath: surface.docs.readme,
+        harnessCommand: "node shared/b2e-engine/harness/run-regression.js --json",
+        cliCommands: [
+          "./scripts/clusterctl b2e info --json",
+          "./scripts/clusterctl b2e modules --json",
+          "./scripts/clusterctl b2e scripts",
+          "./scripts/clusterctl b2e verify --json",
+        ],
+        mcpTools: [
+          "cluster_graph (query/neighbors/impact/run:b2e.info/sync)",
+          "waymark (list_files/get_sheet/add_entry/update_entry)",
+          "cluster_apps",
+        ],
+      },
+    });
+
+    const harnessToolId = "tool:b2e-engine-harness";
+    store.upsertNode({
+      id: harnessToolId,
+      type: "tool",
+      label: "B2E Engine Headless Regression Harness",
+      aliases: ["b2e-harness", "b2e-verify", "clusterctl b2e verify"],
+      tags: ["b2e-engine", "tool", "testing", "headless"],
+      namespace: "infra",
+      privacyScope: "public",
+      source: "b2e-engine",
+      attrs: {
+        command: "./scripts/clusterctl b2e verify --json",
+        scriptPath: "shared/b2e-engine/harness/run-regression.js",
+        modulePath: "shared/b2e-engine/harness/headless-harness.js",
+        suites: [
+          "deterministic-fixed-timestep",
+          "coop-cluster-and-interpolation",
+          "drive-cold-storage-world-store",
+          "runtime-hygiene-audit",
+        ],
+      },
+    });
+    store.upsertEdge({ from: harnessToolId, to: libId, type: "SERVES", namespace: "infra", privacyScope: "public", source: "b2e-engine", confidence: 1.0 });
+
+    const guideTopicId = "topic:b2e-engine-guide";
+    store.upsertNode({
+      id: guideTopicId,
+      type: "topic",
+      label: "B2E Engine AI Developer Guide & Skill",
+      aliases: ["pocket-cloud-b2e-engine", "b2e-engine-skill", "b2e-engine-api"],
+      tags: ["b2e-engine", "skill", "docs", "mcp", "ai-ergonomics"],
+      namespace: "infra",
+      privacyScope: "public",
+      source: "b2e-engine",
+      attrs: {
+        skillPath: surface.docs.skill,
+        apiDocPath: surface.docs.api,
+        readmePath: surface.docs.readme,
+        apiVersion: surface.apiVersion,
+        engineVersion: surface.version,
+        excludes: surface.excludes,
+      },
+    });
+    store.upsertEdge({ from: guideTopicId, to: libId, type: "ABOUT", namespace: "infra", privacyScope: "public", source: "b2e-engine", confidence: 1.0 });
+
+    let linkedEdges = 2;
+    for (const depId of ["shared_lib:cel-sheet", "shared_lib:paper-motion", "app:waymark"]) {
+      if (hasNode(depId)) {
+        store.upsertEdge({ from: libId, to: depId, type: "DEPENDS_ON", namespace: "infra", privacyScope: "public", source: "b2e-engine", confidence: 0.95 });
+        linkedEdges += 1;
+      }
+    }
+    for (const consumerId of ["app:blink-breaker", "app:video-studio"]) {
+      if (hasNode(consumerId)) {
+        store.upsertEdge({ from: consumerId, to: libId, type: "USES_LIB", namespace: "infra", privacyScope: "public", source: "b2e-engine", confidence: 1.0 });
+        linkedEdges += 1;
+      }
+    }
+
+    return {
+      ok: true,
+      engineVersion: surface.version,
+      apiVersion: surface.apiVersion,
+      moduleCount: surface.runtimeModules.length,
+      linkedEdges,
+    };
+  },
+  {
+    namespace: "infra",
+    description: "Indexes the decoupled B2E Engine public API, Waymark auth & Drive cold-storage capabilities, headless regression harness, and AI skill/docs",
+    builtin: true,
+  }
+);
+
+collectorRegistry.registerCollector(
   "capability-summaries",
   (store, ctx = {}) => {
     const capMod = require("./capability-summarizer");

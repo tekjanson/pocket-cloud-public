@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "b2e-cel-player",
+      "user_intent": "Render 12-frame cel sprite sheets with 2.75D standee back-relief and optional WebGL2 normal-mapped lighting",
+      "trigger": "b2e_engine.cel_player",
+      "steps": [
+        "setup:load_cel_manifest_and_sprite_atlas",
+        "transform:sample_named_clip_at_deterministic_time",
+        "render:draw_anchored_frame_with_relighting_or_canvas_fallback"
+      ],
+      "outcome": "Scrub-safe, lit cel sprite playback across B2E Engine games and Video Studio"
+    }
+  ]
+}

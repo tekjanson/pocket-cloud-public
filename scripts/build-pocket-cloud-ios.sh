@@ -49,6 +49,7 @@ run_checks() {
     "AppsHubView.swift"
     "AppConfig.swift"
     "CallAudioManager.swift"
+    "CallTranscriptView.swift"
     "NativeCallAudioEngine.swift"
     "WebBridge.swift"
     "PortalWebView.swift"

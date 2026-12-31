@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "b2e-height-scale",
+      "user_intent": "Anchor sprites and props to one canonical real-world metric scale relative to the 1.65m baseline hero",
+      "trigger": "b2e_engine.height_scale",
+      "steps": [
+        "lookup:resolve_canonical_height_m_from_table_or_family",
+        "map:convert_height_m_to_relative_scale_hit_radius_and_size_tier",
+        "expose:share_single_metric_scale_with_cel_sheet_and_games"
+      ],
+      "outcome": "Consistent real-world proportions across all B2E Engine titles"
+    }
+  ]
+}

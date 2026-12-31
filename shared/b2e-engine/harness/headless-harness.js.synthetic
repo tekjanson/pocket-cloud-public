@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "b2e-headless-harness",
+      "user_intent": "Execute automated headless regression checks for B2E Engine determinism, co-op clustering, Drive snapshots, and ES5 hygiene",
+      "trigger": "b2e_engine.headless_harness",
+      "steps": [
+        "sandbox:create_isolated_vm_with_virtual_clock_storage_and_broadcast_hub",
+        "verify:run_determinism_coop_interpolation_and_drive_store_scenarios",
+        "audit:check_line_budgets_webview74_safety_and_synthetic_coverage"
+      ],
+      "outcome": "Repeatable zero-browser CI regression verification for B2E Engine releases"
+    }
+  ]
+}

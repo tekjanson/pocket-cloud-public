@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "b2e-rig-motion-clips",
+      "user_intent": "Sample species-aware MotionSkeletonClip poses and select animations for articulated rigs",
+      "trigger": "b2e_engine.rig_motion_clips",
+      "steps": [
+        "select:choose_matching_motion_clip_for_species_and_action",
+        "sample:interpolate_joint_rotations_at_normalized_phase",
+        "output:return_pose_frame_for_rig_25d_renderer"
+      ],
+      "outcome": "Smooth deterministic skeletal animation retargeting across rigs"
+    }
+  ]
+}

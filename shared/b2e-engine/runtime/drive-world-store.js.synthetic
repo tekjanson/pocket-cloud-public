@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "b2e-drive-world-store",
+      "user_intent": "Persist versioned JSON world and chunk snapshots to Google Drive cold storage with elected-host-only writes and local fallback",
+      "trigger": "b2e_engine.drive_world_store",
+      "steps": [
+        "guard:verify_elected_host_payload_size_and_revision_conflict",
+        "persist:save_checksummed_envelope_locally_before_remote_upload",
+        "sync:upsert_drive_json_snapshot_or_fallback_dirty_local"
+      ],
+      "outcome": "Durable, revisioned cold-storage world snapshots without Drive skinning overlays"
+    }
+  ]
+}

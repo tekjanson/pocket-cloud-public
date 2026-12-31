@@ -53,6 +53,9 @@ final class AppContainer: ObservableObject {
         webBridge.onEndOfTurnPlayback = { [weak audioManager] in
             audioManager?.endOfTurnPlayback()
         }
+        webBridge.onUpdateCallTranscript = { [weak audioManager] payload in
+            audioManager?.updateCallTranscript(payload)
+        }
         webBridge.onSendWatchFrame = { [weak watchManager] frame in
             watchManager?.sendRawFrame(frame)
         }
@@ -150,6 +153,7 @@ struct RootPortalView: View {
     let webBridge: WebBridge
 
     @State private var showSwitcher = false
+    @State private var showTranscriptSheet = false
     @State private var deepLinkDraft: ClusterProfileDraft?
 
     var body: some View {
@@ -197,6 +201,9 @@ struct RootPortalView: View {
                     }
                 }
             )
+        }
+        .sheet(isPresented: $showTranscriptSheet) {
+            CallTranscriptSheet(audioManager: audioManager)
         }
         .sheet(item: $deepLinkDraft) { draft in
             ClusterProfileEditorSheet(
@@ -293,6 +300,14 @@ struct RootPortalView: View {
             }
             .overlay(alignment: .top) {
                 errorBanner(for: profile)
+            }
+
+            if audioManager.isCallActive {
+                LiveCallTranscriptBar(
+                    audioManager: audioManager,
+                    onExpand: { showTranscriptSheet = true },
+                    onToggleMute: { audioManager.setCallMuted(!audioManager.isMuted) }
+                )
             }
 
             compactTabBar

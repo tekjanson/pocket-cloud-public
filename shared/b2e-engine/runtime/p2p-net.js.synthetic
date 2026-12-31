@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "b2e-p2p-net",
+      "user_intent": "Establish serverless WebRTC P2P co-op rooms via Quick Room, Waymark Google Sheet Column-T signaling, or local BroadcastChannel",
+      "trigger": "b2e_engine.p2p_net",
+      "steps": [
+        "signal:negotiate_encrypted_sdp_offers_answers_and_claim_peer_slots",
+        "elect:compute_deterministic_single_host_and_turn_relay_fallback",
+        "transport:exchange_uniform_world_snapshots_and_hero_state_packets"
+      ],
+      "outcome": "Resilient multi-peer co-op sessions with automatic Waymark auth integration"
+    }
+  ]
+}

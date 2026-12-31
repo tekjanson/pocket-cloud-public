@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "b2e-vision-room",
+      "user_intent": "Load layered 2.75D Vision Rooms with nav-grid steering, elevated platforms, doorways, and normal-map lighting",
+      "trigger": "b2e_engine.vision_room",
+      "steps": [
+        "preload:fetch_room_manifest_color_depth_normal_and_elevated_layers",
+        "navigate:enforce_walkable_nav_grid_and_doorway_transitions",
+        "render:composite_layered_room_and_wire_hd2d_lighting"
+      ],
+      "outcome": "Interactive 2.75D painted rooms with deterministic collision and depth parallax"
+    }
+  ]
+}

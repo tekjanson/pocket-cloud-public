@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "b2e-hd2d-lighting",
+      "user_intent": "Composite 2.75D Vision Room normal/depth parallax, ambient occlusion, and dynamic light bloom",
+      "trigger": "b2e_engine.hd2d_lighting",
+      "steps": [
+        "setup:bind_room_normal_depth_and_caster_uniforms",
+        "shade:evaluate_webgl2_hd2d_lighting_or_canvas_fallback",
+        "query:expose_dominant_light_vector_for_sprite_relighting"
+      ],
+      "outcome": "Cohesive 2.75D atmospheric room illumination with graceful WebView fallback"
+    }
+  ]
+}

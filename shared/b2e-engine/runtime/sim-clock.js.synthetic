@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "b2e-sim-clock",
+      "user_intent": "Provide deterministic fixed-timestep simulation stepping, Mulberry32 PRNG, 2.5D kinematics, and WebRTC snapshot interpolation",
+      "trigger": "b2e_engine.sim_clock",
+      "steps": [
+        "advance:accumulate_frame_delta_and_step_integer_fixed_ticks",
+        "step:update_quantized_25d_kinematics_with_seeded_prng",
+        "interpolate:blend_or_snap_buffered_network_snapshots_with_bounded_extrapolation"
+      ],
+      "outcome": "Frame-rate-independent deterministic simulation and smooth co-op entity motion"
+    }
+  ]
+}

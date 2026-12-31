@@ -3,6 +3,15 @@ import AVFoundation
 import CallKit
 import MediaPlayer
 
+struct CallTranscriptLine: Identifiable, Equatable {
+    let id: String
+    let role: String
+    let speaker: String
+    var text: String
+    var isFinal: Bool
+    let updatedAt: Date
+}
+
 final class CallAudioManager: NSObject, ObservableObject, CXProviderDelegate {
     @Published var isCallActive: Bool = false
     @Published var isMuted: Bool = false
@@ -13,6 +22,8 @@ final class CallAudioManager: NSObject, ObservableObject, CXProviderDelegate {
     @Published var isInterrupted: Bool = false
     @Published var isCallKitActive: Bool = false
     @Published var lastCallKitStatus: String = "Ready"
+    @Published var liveTranscriptLines: [CallTranscriptLine] = []
+    @Published var activeCallCaption: String = ""
 
     var onAudioRouteChanged: (([String: Any]) -> Void)?
     var onRemoteCommand: ((String) -> Void)?
@@ -35,6 +46,10 @@ final class CallAudioManager: NSObject, ObservableObject, CXProviderDelegate {
     private var endingCallUUIDFromJS: UUID?
     private var reportedCallConnected: Bool = false
     private var callActivationGraceUntil: Date = .distantPast
+    private var lastCallKitCaption: String = ""
+    private var lastCallKitCaptionUpdateAt: Date = .distantPast
+    private var pendingCallKitCaption: String?
+    private var callKitCaptionTimer: Timer?
 
     private var remoteTargets: [(command: MPRemoteCommand, target: Any)] = []
     private var lastRouteWasBluetooth: Bool = false
@@ -181,6 +196,91 @@ final class CallAudioManager: NSObject, ObservableObject, CXProviderDelegate {
         audioEngine.markEndOfTurn()
     }
 
+    func updateCallTranscript(_ payload: [String: Any]) {
+        DispatchQueue.main.async {
+            let rawText = (payload["text"] as? String ?? "").replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawText.isEmpty else { return }
+            let role = (payload["role"] as? String ?? "assistant").lowercased()
+            let rawSpeaker = (payload["speaker"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let speaker = rawSpeaker.isEmpty ? (role == "assistant" ? "Polly" : "You") : rawSpeaker
+            let isFinal = payload["isFinal"] as? Bool ?? true
+            let turnIdRaw = (payload["turnId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let lineId = turnIdRaw.isEmpty ? "\(role)_\(Int(Date().timeIntervalSince1970 * 1000))" : turnIdRaw
+
+            if let idx = self.liveTranscriptLines.firstIndex(where: { $0.id == lineId }) {
+                self.liveTranscriptLines[idx].text = rawText
+                self.liveTranscriptLines[idx].isFinal = isFinal
+            } else {
+                self.liveTranscriptLines.append(
+                    CallTranscriptLine(id: lineId, role: role, speaker: speaker, text: rawText, isFinal: isFinal, updatedAt: Date())
+                )
+                if self.liveTranscriptLines.count > 50 {
+                    self.liveTranscriptLines.removeFirst(self.liveTranscriptLines.count - 50)
+                }
+            }
+
+            self.activeCallCaption = rawText
+            let compactSnippet = rawText.count > 52 ? String(rawText.suffix(52)) : rawText
+            let prefix = speaker.isEmpty ? "" : "\(speaker): "
+            let fullLabel = "\(prefix)\(compactSnippet)"
+            let clippedLabel = fullLabel.count > 64 ? String(fullLabel.prefix(64)) : fullLabel
+            self.syncCallKitTranscriptLabel(clippedLabel, isFinal: isFinal)
+        }
+    }
+
+    private func syncCallKitTranscriptLabel(_ label: String, isFinal: Bool) {
+        guard isCallKitActive, let uuid = activeCallUUID else { return }
+        if label == lastCallKitCaption { return }
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastCallKitCaptionUpdateAt)
+        if elapsed >= 0.45 {
+            applyCallKitCaption(label, uuid: uuid)
+        } else {
+            pendingCallKitCaption = label
+            if isFinal || callKitCaptionTimer == nil {
+                callKitCaptionTimer?.invalidate()
+                let wait = max(0.08, 0.45 - elapsed)
+                callKitCaptionTimer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
+                    DispatchQueue.main.async {
+                        guard let self = self,
+                              let pending = self.pendingCallKitCaption,
+                              self.isCallKitActive,
+                              let activeUUID = self.activeCallUUID else { return }
+                        self.callKitCaptionTimer = nil
+                        self.pendingCallKitCaption = nil
+                        if pending != self.lastCallKitCaption {
+                            self.applyCallKitCaption(pending, uuid: activeUUID)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func applyCallKitCaption(_ label: String, uuid: UUID) {
+        lastCallKitCaption = label
+        lastCallKitCaptionUpdateAt = Date()
+        let update = CXCallUpdate()
+        update.localizedCallerName = label
+        update.remoteHandle = CXHandle(type: .generic, value: "Polly · Pocket Call")
+        update.hasVideo = false
+        update.supportsHolding = true
+        update.supportsDTMF = false
+        update.supportsGrouping = false
+        update.supportsUngrouping = false
+        callProvider.reportCall(with: uuid, updated: update)
+    }
+
+    private func clearTranscriptState() {
+        callKitCaptionTimer?.invalidate()
+        callKitCaptionTimer = nil
+        pendingCallKitCaption = nil
+        lastCallKitCaption = ""
+        lastCallKitCaptionUpdateAt = .distantPast
+        activeCallCaption = ""
+        liveTranscriptLines.removeAll()
+    }
+
     func statusPayload() -> [String: Any] {
         [
             "callActive": isCallActive,
@@ -291,6 +391,7 @@ final class CallAudioManager: NSObject, ObservableObject, CXProviderDelegate {
         lastCallKitMuted = false
         reportedCallConnected = false
         lastCallKitStatus = "Idle"
+        clearTranscriptState()
         audioEngine.stop(clearPlaybackBuffer: true)
         removeRemoteCommandTargets()
         if #available(iOS 17.0, *) {
@@ -356,6 +457,7 @@ final class CallAudioManager: NSObject, ObservableObject, CXProviderDelegate {
             self.reportedCallConnected = false
             self.lastCallKitMuted = false
             self.lastCallKitStatus = "Reset"
+            self.clearTranscriptState()
             self.audioEngine.stop(clearPlaybackBuffer: true)
             self.emitDiag("callkit_reset", level: "warn")
             if wasCallActive {

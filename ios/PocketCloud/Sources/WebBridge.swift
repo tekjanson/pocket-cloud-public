@@ -25,6 +25,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
     var onPlayPcm: ((Data) -> Void)?
     var onFlushPlayback: (() -> Void)?
     var onEndOfTurnPlayback: (() -> Void)?
+    var onUpdateCallTranscript: (([String: Any]) -> Void)?
     var onSendWatchFrame: (([String: Any]) -> Void)?
     var onOpenInChrome: ((URL) -> Void)?
     var statusProvider: (() -> [String: Any])?
@@ -67,6 +68,10 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
             },
             endOfTurnPlayback: function () {
               return post("endOfTurnPlayback", {});
+            },
+            updateCallTranscript: function (payload) {
+              if (!payload || typeof payload !== "object") return false;
+              return post("updateCallTranscript", payload);
             },
             sendWatchFrame: function (frame) {
               if (!frame || typeof frame !== "object") return false;
@@ -134,6 +139,9 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
 
         case "endOfTurnPlayback":
             onEndOfTurnPlayback?()
+
+        case "updateCallTranscript":
+            onUpdateCallTranscript?(body)
 
         case "sendWatchFrame":
             if let frame = body["frame"] as? [String: Any] {

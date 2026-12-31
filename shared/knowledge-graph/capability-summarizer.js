@@ -18,7 +18,7 @@ const TRANSPORT_DETECTORS = Object.freeze([
   { id: "http", re: /\b(?:createServer|sendJson|\/api\/|fetchJson)\b/i },
 ]);
 
-const HIGH_SIGNAL_FILE_RE = /(?:webrtc|net|rollback|waymark-auth|server|event-bus|cel-sheet|motion-skeleton|rig-25d|articulation|physics|evenhub|hud|voice|tts|mqtt|profiler|benchmark|chrono|cast|build123d|print-kit|flasher|vision)/i;
+const HIGH_SIGNAL_FILE_RE = /(?:webrtc|net|rollback|waymark-auth|server|event-bus|cel-sheet|motion-skeleton|rig-25d|articulation|physics|evenhub|hud|voice|tts|mqtt|profiler|benchmark|chrono|cast|build123d|print-kit|flasher|vision|b2e|sim-clock|drive-world-store|p2p-net|headless-harness)/i;
 
 // Curated mechanism-to-primitive rules preserving low-level gems that lossy prose summarization drops.
 const CURATED_OWNER_PROFILES = Object.freeze({
@@ -259,6 +259,39 @@ const CURATED_OWNER_PROFILES = Object.freeze({
     surfaces: ["3d-print", "web"],
     artifactsProduced: ["stl-step", "glb"],
     domains: ["hardware", "cad", "3d-print"],
+  },
+  "shared_lib:b2e-engine": {
+    oneLiner: "Zero-dependency 2.5D/2.75D game engine (v1.1.0 / API 1.1) with fixed-timestep physics, WebRTC snapshot interpolation, first-class Waymark auth, optional Drive cold-storage JSON world snapshots, and headless regression harness.",
+    providesPrimitives: [
+      "fixed-timestep-simulation",
+      "deterministic-rng",
+      "snapshot-interpolation",
+      "waymark-oauth-client",
+      "webrtc-sheet-signaling",
+      "drive-cold-storage-world-snapshots",
+      "elected-host-writes",
+      "cel-sprite-rendering",
+      "vision-room-hd2d-lighting",
+      "headless-regression-harness",
+    ],
+    consumesNeeds: [
+      "cel-sheet-pipeline",
+      "google-oauth",
+      "google-sheets-persistence",
+    ],
+    transports: ["webrtc", "google-sheets", "google-oauth", "http"],
+    surfaces: ["web", "mobile-pwa", "android-apk", "ios-app", "cli"],
+    artifactsProduced: ["world-snapshot-json"],
+    domains: ["games", "animation", "multiplayer-netcode", "shared-library"],
+    keyGroundingRefs: [
+      "shared/b2e-engine/index.js",
+      "shared/b2e-engine/API.md",
+      "shared/b2e-engine/runtime/sim-clock.js",
+      "shared/b2e-engine/runtime/waymark-auth.js",
+      "shared/b2e-engine/runtime/drive-world-store.js",
+      "shared/b2e-engine/runtime/p2p-net.js",
+      ".agents/skills/pocket-cloud-b2e-engine/SKILL.md",
+    ],
   },
   "shared_lib:cel-sheet": {
     oneLiner: "Reusable 12-frame hand-painted cel sprite sheet compiler, QA scorer, and chroma-key asset factory.",

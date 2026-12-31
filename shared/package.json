@@ -5,6 +5,7 @@
   "license": "MIT",
   "exports": {
     "./app-kit": "./app-kit/index.js",
+    "./b2e-engine": "./b2e-engine/index.js",
     "./ui-kit": "./ui-kit/tokens.css",
     "./event-bus": "./event-bus/index.js",
     "./command-bus": "./command-bus/index.js",

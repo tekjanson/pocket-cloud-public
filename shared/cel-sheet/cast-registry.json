@@ -3,8 +3,18 @@
   "updatedAt": "2026-12-29T22:20:00Z",
   "entries": {
     "hero-marcy": {
-      "targets": ["blink-breaker", "video-studio", "game-studio"],
-      "gameBinding": { "role": "hero", "spriteKey": "hero-glass-phantom", "scaleMult": 1, "yOffsetPx": 0 },
+      "targets": [
+        "blink-the-end",
+        "blink-breaker",
+        "video-studio",
+        "game-studio"
+      ],
+      "gameBinding": {
+        "role": "hero",
+        "spriteKey": "hero-glass-phantom",
+        "scaleMult": 1,
+        "yOffsetPx": 0
+      },
       "shortsBinding": {
         "displayName": "Marcy",
         "voiceId": "default",
@@ -13,12 +23,26 @@
         "defaultEmotion": "playful",
         "rimColor": "#f8f4e8",
         "speechAccent": "#38bdf8",
-        "traits": ["agile", "quick-witted", "glass-phantom"]
+        "traits": [
+          "agile",
+          "quick-witted",
+          "glass-phantom"
+        ]
       }
     },
     "hero-arthur": {
-      "targets": ["blink-breaker", "video-studio", "game-studio"],
-      "gameBinding": { "role": "hero", "spriteKey": "hero-bonk-knight", "scaleMult": 1, "yOffsetPx": 0 },
+      "targets": [
+        "blink-the-end",
+        "blink-breaker",
+        "video-studio",
+        "game-studio"
+      ],
+      "gameBinding": {
+        "role": "hero",
+        "spriteKey": "hero-bonk-knight",
+        "scaleMult": 1,
+        "yOffsetPx": 0
+      },
       "shortsBinding": {
         "displayName": "Arthur",
         "voiceId": "default",
@@ -27,26 +51,54 @@
         "defaultEmotion": "earnest",
         "rimColor": "#fef3c7",
         "speechAccent": "#f59e0b",
-        "traits": ["sturdy", "deadpan", "bonk-knight"]
+        "traits": [
+          "sturdy",
+          "deadpan",
+          "bonk-knight"
+        ]
       }
     },
     "hero-lexi": {
-      "targets": ["blink-breaker", "video-studio", "game-studio"],
-      "gameBinding": { "role": "hero", "spriteKey": "hero-auto-striker", "scaleMult": 1, "yOffsetPx": 0 },
+      "targets": [
+        "blink-the-end",
+        "blink-breaker",
+        "video-studio",
+        "game-studio"
+      ],
+      "gameBinding": {
+        "role": "hero",
+        "spriteKey": "hero-auto-striker",
+        "scaleMult": 1,
+        "yOffsetPx": 0
+      },
       "shortsBinding": {
         "displayName": "Lexi",
         "voiceId": "default",
         "voiceMode": "baseline",
-        "speed": 1.0,
+        "speed": 1,
         "defaultEmotion": "energetic",
         "rimColor": "#e0f2fe",
         "speechAccent": "#22d3ee",
-        "traits": ["tactical", "fast-talking", "auto-striker"]
+        "traits": [
+          "tactical",
+          "fast-talking",
+          "auto-striker"
+        ]
       }
     },
     "hero-miller": {
-      "targets": ["blink-breaker", "video-studio", "game-studio"],
-      "gameBinding": { "role": "hero", "spriteKey": "hero-data-breaker", "scaleMult": 1, "yOffsetPx": 0 },
+      "targets": [
+        "blink-the-end",
+        "blink-breaker",
+        "video-studio",
+        "game-studio"
+      ],
+      "gameBinding": {
+        "role": "hero",
+        "spriteKey": "hero-data-breaker",
+        "scaleMult": 1,
+        "yOffsetPx": 0
+      },
       "shortsBinding": {
         "displayName": "Miller",
         "voiceId": "default",
@@ -55,12 +107,26 @@
         "defaultEmotion": "curious",
         "rimColor": "#ede9fe",
         "speechAccent": "#a78bfa",
-        "traits": ["inventive", "dry-humor", "data-breaker"]
+        "traits": [
+          "inventive",
+          "dry-humor",
+          "data-breaker"
+        ]
       }
     },
     "enemy-swarmer": {
-      "targets": ["blink-breaker", "video-studio", "game-studio"],
-      "gameBinding": { "role": "enemy", "enemyKind": 0, "scaleMult": 1.15, "yOffsetPx": 0 },
+      "targets": [
+        "blink-the-end",
+        "blink-breaker",
+        "video-studio",
+        "game-studio"
+      ],
+      "gameBinding": {
+        "role": "enemy",
+        "enemyKind": 0,
+        "scaleMult": 1.15,
+        "yOffsetPx": 0
+      },
       "shortsBinding": {
         "displayName": "Swarmer",
         "voiceId": "default",
@@ -69,12 +135,28 @@
         "defaultEmotion": "mischievous",
         "rimColor": "#fee2e2",
         "speechAccent": "#f87171",
-        "traits": ["scrappy", "skittering"]
+        "traits": [
+          "scrappy",
+          "skittering"
+        ]
       }
     },
     "enemy-brute": {
-      "targets": ["blink-breaker", "video-studio", "game-studio"],
-      "gameBinding": { "role": "enemy", "enemyKinds": [1, 9], "scaleMult": 1.15, "yOffsetPx": 0 },
+      "targets": [
+        "blink-the-end",
+        "blink-breaker",
+        "video-studio",
+        "game-studio"
+      ],
+      "gameBinding": {
+        "role": "enemy",
+        "enemyKinds": [
+          1,
+          9
+        ],
+        "scaleMult": 1.15,
+        "yOffsetPx": 0
+      },
       "shortsBinding": {
         "displayName": "Brute",
         "voiceId": "default",
@@ -83,12 +165,25 @@
         "defaultEmotion": "gruff",
         "rimColor": "#ffedd5",
         "speechAccent": "#fb923c",
-        "traits": ["heavy", "stubborn"]
+        "traits": [
+          "heavy",
+          "stubborn"
+        ]
       }
     },
     "enemy-charger": {
-      "targets": ["blink-breaker", "video-studio", "game-studio"],
-      "gameBinding": { "role": "enemy", "enemyKind": 2, "scaleMult": 1.15, "yOffsetPx": 0 },
+      "targets": [
+        "blink-the-end",
+        "blink-breaker",
+        "video-studio",
+        "game-studio"
+      ],
+      "gameBinding": {
+        "role": "enemy",
+        "enemyKind": 2,
+        "scaleMult": 1.15,
+        "yOffsetPx": 0
+      },
       "shortsBinding": {
         "displayName": "Charger",
         "voiceId": "default",
@@ -97,12 +192,25 @@
         "defaultEmotion": "intense",
         "rimColor": "#fef3c7",
         "speechAccent": "#facc15",
-        "traits": ["impulsive", "loud"]
+        "traits": [
+          "impulsive",
+          "loud"
+        ]
       }
     },
     "enemy-sniper": {
-      "targets": ["blink-breaker", "video-studio", "game-studio"],
-      "gameBinding": { "role": "enemy", "enemyKind": 3, "scaleMult": 1.15, "yOffsetPx": 0 },
+      "targets": [
+        "blink-the-end",
+        "blink-breaker",
+        "video-studio",
+        "game-studio"
+      ],
+      "gameBinding": {
+        "role": "enemy",
+        "enemyKind": 3,
+        "scaleMult": 1.15,
+        "yOffsetPx": 0
+      },
       "shortsBinding": {
         "displayName": "Sniper",
         "voiceId": "default",
@@ -111,26 +219,52 @@
         "defaultEmotion": "calm",
         "rimColor": "#dcfce7",
         "speechAccent": "#4ade80",
-        "traits": ["cool", "calculating"]
+        "traits": [
+          "cool",
+          "calculating"
+        ]
       }
     },
     "enemy-sky-striker": {
-      "targets": ["blink-breaker", "video-studio", "game-studio"],
-      "gameBinding": { "role": "enemy", "enemyKind": 4, "scaleMult": 1.15, "yOffsetPx": 0 },
+      "targets": [
+        "blink-the-end",
+        "blink-breaker",
+        "video-studio",
+        "game-studio"
+      ],
+      "gameBinding": {
+        "role": "enemy",
+        "enemyKind": 4,
+        "scaleMult": 1.15,
+        "yOffsetPx": 0
+      },
       "shortsBinding": {
         "displayName": "Sky Striker",
         "voiceId": "default",
         "voiceMode": "baseline",
-        "speed": 1.0,
+        "speed": 1,
         "defaultEmotion": "alert",
         "rimColor": "#e0f2fe",
         "speechAccent": "#38bdf8",
-        "traits": ["airborne", "swooping"]
+        "traits": [
+          "airborne",
+          "swooping"
+        ]
       }
     },
     "enemy-dive-hawk": {
-      "targets": ["blink-breaker", "video-studio", "game-studio"],
-      "gameBinding": { "role": "enemy", "enemyKind": 5, "scaleMult": 1.15, "yOffsetPx": 0 },
+      "targets": [
+        "blink-the-end",
+        "blink-breaker",
+        "video-studio",
+        "game-studio"
+      ],
+      "gameBinding": {
+        "role": "enemy",
+        "enemyKind": 5,
+        "scaleMult": 1.15,
+        "yOffsetPx": 0
+      },
       "shortsBinding": {
         "displayName": "Dive Hawk",
         "voiceId": "default",
@@ -139,12 +273,25 @@
         "defaultEmotion": "fierce",
         "rimColor": "#fce7f3",
         "speechAccent": "#f472b6",
-        "traits": ["aerial", "fast"]
+        "traits": [
+          "aerial",
+          "fast"
+        ]
       }
     },
     "enemy-elite": {
-      "targets": ["blink-breaker", "video-studio", "game-studio"],
-      "gameBinding": { "role": "enemy", "enemyKind": 7, "scaleMult": 1.15, "yOffsetPx": 0 },
+      "targets": [
+        "blink-the-end",
+        "blink-breaker",
+        "video-studio",
+        "game-studio"
+      ],
+      "gameBinding": {
+        "role": "enemy",
+        "enemyKind": 7,
+        "scaleMult": 1.15,
+        "yOffsetPx": 0
+      },
       "shortsBinding": {
         "displayName": "Elite",
         "voiceId": "default",
@@ -153,12 +300,25 @@
         "defaultEmotion": "dramatic",
         "rimColor": "#f3e8ff",
         "speechAccent": "#c084fc",
-        "traits": ["imposing", "disciplined"]
+        "traits": [
+          "imposing",
+          "disciplined"
+        ]
       }
     },
     "enemy-orbiter": {
-      "targets": ["blink-breaker", "video-studio", "game-studio"],
-      "gameBinding": { "role": "enemy", "enemyKind": 8, "scaleMult": 1.15, "yOffsetPx": 0 },
+      "targets": [
+        "blink-the-end",
+        "blink-breaker",
+        "video-studio",
+        "game-studio"
+      ],
+      "gameBinding": {
+        "role": "enemy",
+        "enemyKind": 8,
+        "scaleMult": 1.15,
+        "yOffsetPx": 0
+      },
       "shortsBinding": {
         "displayName": "Orbiter",
         "voiceId": "default",
@@ -167,12 +327,24 @@
         "defaultEmotion": "curious",
         "rimColor": "#cffafe",
         "speechAccent": "#22d3ee",
-        "traits": ["hovering", "quirky"]
+        "traits": [
+          "hovering",
+          "quirky"
+        ]
       }
     },
     "fx-slash-arc": {
-      "targets": ["blink-breaker", "video-studio", "game-studio"],
-      "gameBinding": { "role": "vfx", "scaleMult": 1, "yOffsetPx": 0 },
+      "targets": [
+        "blink-the-end",
+        "blink-breaker",
+        "video-studio",
+        "game-studio"
+      ],
+      "gameBinding": {
+        "role": "vfx",
+        "scaleMult": 1,
+        "yOffsetPx": 0
+      },
       "shortsBinding": {
         "displayName": "Slash Arc VFX",
         "voiceId": "default",
@@ -181,12 +353,24 @@
         "defaultEmotion": "neutral",
         "rimColor": "#f8f4e8",
         "speechAccent": "#f97316",
-        "traits": ["vfx", "impact"]
+        "traits": [
+          "vfx",
+          "impact"
+        ]
       }
     },
     "fx-blink-burst": {
-      "targets": ["blink-breaker", "video-studio", "game-studio"],
-      "gameBinding": { "role": "vfx", "scaleMult": 1, "yOffsetPx": 0 },
+      "targets": [
+        "blink-the-end",
+        "blink-breaker",
+        "video-studio",
+        "game-studio"
+      ],
+      "gameBinding": {
+        "role": "vfx",
+        "scaleMult": 1,
+        "yOffsetPx": 0
+      },
       "shortsBinding": {
         "displayName": "Blink Burst VFX",
         "voiceId": "default",
@@ -195,12 +379,21 @@
         "defaultEmotion": "neutral",
         "rimColor": "#e0f2fe",
         "speechAccent": "#22d3ee",
-        "traits": ["vfx", "teleport"]
+        "traits": [
+          "vfx",
+          "teleport"
+        ]
       }
     },
     "cat-milo": {
-      "targets": ["video-studio"],
-      "gameBinding": { "role": "hero", "scaleMult": 1, "yOffsetPx": 0 },
+      "targets": [
+        "video-studio"
+      ],
+      "gameBinding": {
+        "role": "hero",
+        "scaleMult": 1,
+        "yOffsetPx": 0
+      },
       "shortsBinding": {
         "displayName": "Milo the Theater Cat",
         "voiceId": "default",
@@ -213,8 +406,14 @@
       }
     },
     "sparrow-pip": {
-      "targets": ["video-studio"],
-      "gameBinding": { "role": "hero", "scaleMult": 1, "yOffsetPx": 0 },
+      "targets": [
+        "video-studio"
+      ],
+      "gameBinding": {
+        "role": "hero",
+        "scaleMult": 1,
+        "yOffsetPx": 0
+      },
       "shortsBinding": {
         "displayName": "Pip the Theater Sparrow",
         "voiceId": "default",

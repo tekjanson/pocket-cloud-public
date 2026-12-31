@@ -247,7 +247,9 @@ const SERVICE_MANAGER = (
 ).trim();
 const BRIDGE_ENABLED =
   process.env.BRIDGE_ENABLED === "1" || (IS_TERMUX && process.env.BRIDGE_ENABLED !== "0");
-const CLUSTER_DIR = path.join(HOME, ".cluster");
+const CLUSTER_DIR = process.env.CLUSTER_DIR
+  ? path.resolve(process.env.CLUSTER_DIR)
+  : path.join(HOME, ".cluster");
 const googleOAuth = createGoogleOAuthStore({ clusterDir: CLUSTER_DIR });
 const googleHomeGraph = createHomeGraphClient({
   clusterDir: CLUSTER_DIR,
@@ -438,6 +440,7 @@ const PEERS_FILE = path.join(CLUSTER_DIR, "peers.json");
 const HA_STATE_FILE = path.join(CLUSTER_DIR, "ha-state.json");
 
 const PORT = parseInt(process.env.PORT || process.env.AGENT_PORT || "8080", 10) || 8080;
+const BIND_HOST = (process.env.BIND_HOST || "0.0.0.0").trim() || "0.0.0.0";
 const HTTPS_PORT = parseInt(process.env.HTTPS_PORT || (PORT === 8080 ? "8443" : String(PORT + 363)), 10) || 8443;
 const TLS_DIR = path.join(CLUSTER_DIR, "tls");
 const TLS_CA_FILE = path.join(TLS_DIR, "root-ca.crt");
@@ -7387,13 +7390,13 @@ async function reloadTlsServer() {
     httpsServer.on("upgrade", handleUpgrade);
     await new Promise((resolve, reject) => {
       httpsServer.once("error", reject);
-      httpsServer.listen(HTTPS_PORT, "0.0.0.0", () => {
+      httpsServer.listen(HTTPS_PORT, BIND_HOST, () => {
         httpsServer.removeListener("error", reject);
         httpsActive = true;
         resolve();
       });
     });
-    console.log(`[cluster-agent] v${VERSION} node=${NODE_ID} HTTPS listening on https://0.0.0.0:${HTTPS_PORT}`);
+    console.log(`[cluster-agent] v${VERSION} node=${NODE_ID} HTTPS listening on https://${BIND_HOST}:${HTTPS_PORT}`);
     return { ok: true, started: true, httpsPort: HTTPS_PORT, httpsUrl: `https://${HA_HOSTNAME}:${HTTPS_PORT}` };
   } catch (err) {
     httpsActive = false;
@@ -7407,8 +7410,8 @@ server.keepAliveTimeout = 65000;
 server.headersTimeout = 66000;
 server.on("upgrade", handleUpgrade);
 
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`[cluster-agent] v${VERSION} node=${NODE_ID} listening on http://0.0.0.0:${PORT} (ha=${HA_HOSTNAME})`);
+server.listen(PORT, BIND_HOST, () => {
+  console.log(`[cluster-agent] v${VERSION} node=${NODE_ID} listening on http://${BIND_HOST}:${PORT} (ha=${HA_HOSTNAME})`);
   reloadTlsServer().catch(() => {});
   if (MQTT_SENSORS_ENABLED) {
     sensorPublisher.start();
