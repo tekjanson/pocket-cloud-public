@@ -6,6 +6,7 @@ struct WatchSettingsView: View {
     @ObservedObject var audioManager: CallAudioManager
     let relayClient: PocketCloudRelayClient
     @ObservedObject var watchManager: WatchBridgeManager
+    @ObservedObject var pushManager: PushNotificationManager
     var onSelectProfile: ((ClusterProfile) -> Void)?
 
     @State private var showSwitcher = false
@@ -21,6 +22,7 @@ struct WatchSettingsView: View {
         NavigationView {
             List {
                 statusPillsSection
+                pushNotificationsSection
                 clustersAndAccountsSection
                 browserFallbackSection
                 watchRelayControlsSection
@@ -84,6 +86,19 @@ struct WatchSettingsView: View {
             }
 
             HStack {
+                Label("CallKit", systemImage: "phone.connection")
+                Spacer()
+                Text(audioManager.lastCallKitStatus)
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                statusBadge(
+                    audioManager.isCallKitActive ? "Active" : (audioManager.lastCallKitStatus.hasPrefix("Error") ? "Error" : "Idle"),
+                    color: audioManager.isCallKitActive ? .green : (audioManager.lastCallKitStatus.hasPrefix("Error") ? .red : .secondary)
+                )
+            }
+
+            HStack {
                 Label("Waveshare Watch", systemImage: "applewatch.radiowaves.left.and.right")
                 Spacer()
                 Text(watchManager.watchName)
@@ -111,6 +126,74 @@ struct WatchSettingsView: View {
                 telemetryChip(title: "Cookies", value: "\(config.syncedCookieCount)")
             }
             .padding(.vertical, 2)
+        }
+    }
+
+    private var pushNotificationsSection: some View {
+        Section("Push Notifications (APNs)") {
+            HStack {
+                Label("Permission", systemImage: "bell.badge.fill")
+                Spacer()
+                statusBadge(
+                    pushManager.permissionLabel,
+                    color: (pushManager.authorizationStatus == .authorized || pushManager.authorizationStatus == .provisional)
+                        ? .green
+                        : (pushManager.authorizationStatus == .denied ? .red : .orange)
+                )
+            }
+
+            HStack {
+                Label("Device Registration", systemImage: "iphone.radiowaves.left.and.right")
+                Spacer()
+                statusBadge(
+                    pushManager.isRegistered ? "Registered" : (pushManager.deviceTokenHex.isEmpty ? "No Token" : "Pending"),
+                    color: pushManager.isRegistered ? .green : .orange
+                )
+            }
+
+            HStack(spacing: 12) {
+                telemetryChip(title: "Env", value: pushManager.environment == "sandbox" ? "Sandbox" : "Prod")
+                telemetryChip(title: "Token", value: pushManager.tokenSuffix.isEmpty ? "—" : "…\(pushManager.tokenSuffix)")
+                telemetryChip(title: "Host", value: pushManager.lastRegisteredHost.isEmpty ? "—" : pushManager.lastRegisteredHost)
+            }
+            .padding(.vertical, 2)
+
+            if !pushManager.lastRegistrationError.isEmpty {
+                Text(pushManager.lastRegistrationError)
+                    .font(.caption)
+                    .foregroundColor(.orange)
+            }
+
+            if !pushManager.lastTestResult.isEmpty {
+                Text(pushManager.lastTestResult)
+                    .font(.caption)
+                    .foregroundColor(pushManager.lastTestResult.contains("sent") ? .green : .orange)
+            }
+
+            HStack(spacing: 10) {
+                if pushManager.authorizationStatus == .denied {
+                    Button("Open Settings") {
+                        pushManager.openIOSSettings()
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else {
+                    Button(pushManager.isRegistered ? "Re-Register" : "Enable Push") {
+                        if pushManager.authorizationStatus == .authorized || pushManager.authorizationStatus == .provisional {
+                            pushManager.syncRegistrationIfNeeded(force: true)
+                        } else {
+                            pushManager.requestAuthorizationAndRegister()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(pushManager.isBusy)
+                }
+
+                Button("Send Test Push") {
+                    pushManager.sendTestPush()
+                }
+                .buttonStyle(.bordered)
+                .disabled(pushManager.isBusy || !pushManager.isRegistered)
+            }
         }
     }
 

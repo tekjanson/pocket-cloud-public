@@ -26,6 +26,7 @@ done
 
 PROJECT_YML="$IOS_DIR/project.yml"
 INFO_PLIST="$IOS_DIR/Resources/Info.plist"
+ENTITLEMENTS_PLIST="$IOS_DIR/Resources/PocketCloud.entitlements"
 PRIVACY_PLIST="$IOS_DIR/Resources/PrivacyInfo.xcprivacy"
 ICON_PNG="$IOS_DIR/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
 
@@ -36,7 +37,7 @@ BUILD_NUM="${POCKET_CLOUD_IOS_BUILD:-$(grep -E 'CURRENT_PROJECT_VERSION:\s*"' "$
 echo "=== Pocket Cloud iOS (v${VER}, build=${BUILD_NUM}, mode=${MODE}) ==="
 
 run_checks() {
-  for req_file in "$PROJECT_YML" "$INFO_PLIST" "$PRIVACY_PLIST" "$ICON_PNG"; do
+  for req_file in "$PROJECT_YML" "$INFO_PLIST" "$ENTITLEMENTS_PLIST" "$PRIVACY_PLIST" "$ICON_PNG"; do
     test -f "$req_file" || { echo "ERROR: Missing required file: $req_file" >&2; exit 1; }
   done
 
@@ -48,12 +49,14 @@ run_checks() {
     "AppsHubView.swift"
     "AppConfig.swift"
     "CallAudioManager.swift"
+    "NativeCallAudioEngine.swift"
     "WebBridge.swift"
     "PortalWebView.swift"
     "BridgeProtocol.swift"
     "PocketCloudRelayClient.swift"
     "WatchBridgeManager.swift"
     "WatchSettingsView.swift"
+    "PushNotificationManager.swift"
   )
   for sf in "${SWIFT_FILES[@]}"; do
     test -f "$IOS_DIR/Sources/$sf" || { echo "ERROR: Missing Swift source: $IOS_DIR/Sources/$sf" >&2; exit 1; }
@@ -75,11 +78,11 @@ run_checks() {
     exit 1
   fi
 
-  # Verify Info.plist & PrivacyInfo.xcprivacy XML keys and AppIcon PNG (1024x1024 opaque RGB)
-  python3 - "$INFO_PLIST" "$PRIVACY_PLIST" "$ICON_PNG" "$PROJECT_YML" <<'PY'
+  # Verify Info.plist, Entitlements & PrivacyInfo.xcprivacy XML keys and AppIcon PNG (1024x1024 opaque RGB)
+  python3 - "$INFO_PLIST" "$ENTITLEMENTS_PLIST" "$PRIVACY_PLIST" "$ICON_PNG" "$PROJECT_YML" <<'PY'
 import plistlib, struct, sys
 
-info_path, priv_path, icon_path, yml_path = sys.argv[1:5]
+info_path, ent_path, priv_path, icon_path, yml_path = sys.argv[1:6]
 with open(info_path, "rb") as f:
     info = plistlib.load(f)
 for key in (
@@ -93,12 +96,18 @@ for key in (
 ):
     assert key in info, f"Missing Info.plist key: {key}"
 assert "audio" in info["UIBackgroundModes"], "Missing audio background mode"
+assert "voip" in info["UIBackgroundModes"], "Missing voip background mode (required for CallKit CXStartCallAction)"
 assert "bluetooth-central" in info["UIBackgroundModes"], "Missing bluetooth-central background mode"
+assert "remote-notification" in info["UIBackgroundModes"], "Missing remote-notification background mode"
 assert info["NSAppTransportSecurity"].get("NSAllowsLocalNetworking") is True, "NSAllowsLocalNetworking must be true"
 assert "NSAllowsArbitraryLoads" not in info["NSAppTransportSecurity"], "NSAllowsArbitraryLoads must not be set"
 assert info.get("ITSAppUsesNonExemptEncryption") is False, "ITSAppUsesNonExemptEncryption must be false"
 schemes = info.get("LSApplicationQueriesSchemes", [])
 assert "googlechrome" in schemes and "googlechromes" in schemes, "LSApplicationQueriesSchemes must include googlechrome and googlechromes"
+
+with open(ent_path, "rb") as f:
+    ent = plistlib.load(f)
+assert ent.get("aps-environment") in ("production", "development"), "PocketCloud.entitlements must declare aps-environment"
 
 with open(priv_path, "rb") as f:
     priv = plistlib.load(f)
@@ -116,8 +125,9 @@ with open(icon_path, "rb") as f:
 with open(yml_path, "r", encoding="utf-8") as f:
     yml = f.read()
 assert "com.swiftirons.pocketcloud" in yml, "Missing bundle ID in project.yml"
+assert "CODE_SIGN_ENTITLEMENTS: Resources/PocketCloud.entitlements" in yml, "Missing CODE_SIGN_ENTITLEMENTS in project.yml"
 assert "packages:" not in yml, "project.yml must not declare SPM packages"
-print("[check] Info.plist, PrivacyInfo.xcprivacy, AppIcon (1024x1024 RGB), and project.yml OK")
+print("[check] Info.plist, PocketCloud.entitlements, PrivacyInfo.xcprivacy, AppIcon (1024x1024 RGB), and project.yml OK")
 PY
 
   echo "[check] Verified ${#SWIFT_FILES[@]} Swift sources cleanly (zero Tailscale, zero 3rd-party deps)"

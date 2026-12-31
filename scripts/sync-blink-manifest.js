@@ -119,6 +119,43 @@ function main() {
   const ledger = fs.existsSync(LEDGER_PATH)
     ? JSON.parse(fs.readFileSync(LEDGER_PATH, "utf8"))
     : {};
+  const castRegPath = path.join(ASSETS_DIR, "cel-sheets", "cast-registry.json");
+  const registeredCelIds = new Set();
+  if (fs.existsSync(castRegPath)) {
+    try {
+      const reg = JSON.parse(fs.readFileSync(castRegPath, "utf8"));
+      if (reg && reg.entries && typeof reg.entries === "object") {
+        for (const cid of Object.keys(reg.entries)) registeredCelIds.add(cid);
+      }
+    } catch {}
+  }
+  const visionRegPath = path.join(ASSETS_DIR, "vision-rooms", "registry.json");
+  const registeredVisionPaths = new Set();
+  if (fs.existsSync(visionRegPath)) {
+    try {
+      const vr = JSON.parse(fs.readFileSync(visionRegPath, "utf8"));
+      registeredVisionPaths.add("assets/vision-rooms/registry.json");
+      if (vr && vr.rooms && typeof vr.rooms === "object") {
+        for (const r of Object.values(vr.rooms)) {
+          if (!r || typeof r !== "object") continue;
+          for (const k of ["mapFile", "bgFile", "normalFile", "depthFile", "elevatedFile", "occludersFile", "qaFile"]) {
+            if (r[k]) registeredVisionPaths.add("assets/vision-rooms/" + r[k]);
+          }
+        }
+      }
+      if (vr && vr.normals && typeof vr.normals === "object") {
+        for (const nf of Object.values(vr.normals)) {
+          if (nf) registeredVisionPaths.add("assets/vision-rooms/" + nf);
+        }
+      }
+      if (vr && vr.props && typeof vr.props === "object") {
+        for (const p of Object.values(vr.props)) {
+          if (p && p.file) registeredVisionPaths.add("assets/vision-rooms/" + p.file);
+          if (p && p.normalFile) registeredVisionPaths.add("assets/vision-rooms/" + p.normalFile);
+        }
+      }
+    } catch {}
+  }
 
   const diskFiles = walkFiles(ASSETS_DIR);
   const srcFiles = collectSourceFiles().map((f) => ({
@@ -154,10 +191,27 @@ function main() {
       if (stem.endsWith("-anim")) tokens.push(stem.slice(0, -5));
       if (stem.endsWith("-parts")) tokens.push(stem.slice(0, -6));
       if (stem.endsWith("-rig")) tokens.push(stem.slice(0, -4));
+      if (stem.endsWith("-cel12")) tokens.push(stem.slice(0, -6));
+      if (stem.endsWith(".motion")) tokens.push(stem.slice(0, -7));
     }
     for (const s of srcFiles) {
       if (tokens.some((t) => t.length >= 4 && s.txt.includes(t))) {
         usedBy.push(s.rel);
+      }
+    }
+    if (rel === "assets/cel-sheets/cast-registry.json") {
+      usedBy.push("apps/blink-breaker/public/app.js");
+    } else {
+      const celMatch = rel.match(/^assets\/cel-sheets\/([a-z0-9-]+)-cel12\.(png|json)$/i);
+      if (celMatch && registeredCelIds.has(celMatch[1])) {
+        usedBy.push("apps/blink-breaker/public/app.js");
+        if (fs.existsSync(castRegPath)) {
+          usedBy.push("apps/blink-breaker/public/assets/cel-sheets/cast-registry.json");
+        }
+      } else if (registeredVisionPaths.has(rel)) {
+        usedBy.push("apps/blink-breaker/public/js/ab-vision-room.js");
+      } else if (rel.startsWith("assets/voice/barks/")) {
+        usedBy.push("apps/blink-breaker/public/js/voice-bark-player.js");
       }
     }
     if (prev.usedBy && usedBy.length === 0) {

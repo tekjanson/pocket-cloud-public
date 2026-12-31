@@ -111,6 +111,24 @@ function ensureDiscourseSchema(db) {
       bridges_text
     );
   `);
+
+  // Idempotent column migrations for privacy scope, federated sub-graphs, and domain partitioning
+  const cols = new Set(
+    db
+      .prepare("PRAGMA table_info(discourse_docs)")
+      .all()
+      .map((r) => r.name)
+  );
+  if (!cols.has("privacy_scope")) {
+    db.exec("ALTER TABLE discourse_docs ADD COLUMN privacy_scope TEXT NOT NULL DEFAULT 'private'");
+  }
+  if (!cols.has("subgraph_id")) {
+    db.exec("ALTER TABLE discourse_docs ADD COLUMN subgraph_id TEXT NOT NULL DEFAULT ''");
+  }
+  if (!cols.has("domain")) {
+    db.exec("ALTER TABLE discourse_docs ADD COLUMN domain TEXT NOT NULL DEFAULT 'engineering'");
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS idx_discourse_docs_subgraph ON discourse_docs(subgraph_id, source_kind)");
 }
 
 /**
@@ -140,6 +158,13 @@ function createDiscourseStore(dbPath = null) {
 
   function upsertDocumentDiscourse(doc) {
     if (!isAvailable() || !doc || !doc.docId) return { ok: false };
+    const privacyScope = String(doc.privacyScope || "private").toLowerCase();
+    if (privacyScope === "vault") {
+      return { ok: false, error: "vault_rejected", docId: doc.docId };
+    }
+    const safePrivacy = ["public", "lan", "private"].includes(privacyScope) ? privacyScope : "private";
+    const subgraphId = String(doc.subgraphId || "").trim();
+    const domain = String(doc.domain || inferDomain(doc.sourceKind, doc.genre)).trim() || "engineering";
     const db = openDb();
     try {
       const now = doc.updatedAt || new Date().toISOString();
@@ -158,8 +183,8 @@ function createDiscourseStore(dbPath = null) {
           INSERT INTO discourse_docs (
             doc_id, parent_node_id, title, genre, source_kind, extractor, content_hash,
             raw_text, decontextualized_text, entity_count, mention_count, bridge_count,
-            subtype_counts_json, resolved_dates_json, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            subtype_counts_json, resolved_dates_json, privacy_scope, subgraph_id, domain, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(doc_id) DO UPDATE SET
             parent_node_id = excluded.parent_node_id,
             title = excluded.title,
@@ -174,6 +199,9 @@ function createDiscourseStore(dbPath = null) {
             bridge_count = excluded.bridge_count,
             subtype_counts_json = excluded.subtype_counts_json,
             resolved_dates_json = excluded.resolved_dates_json,
+            privacy_scope = excluded.privacy_scope,
+            subgraph_id = excluded.subgraph_id,
+            domain = excluded.domain,
             updated_at = excluded.updated_at
         `).run(
           doc.docId,
@@ -190,6 +218,9 @@ function createDiscourseStore(dbPath = null) {
           bridges.length,
           JSON.stringify(doc.subtypeCounts || {}),
           JSON.stringify(doc.resolvedAnchorDates || []),
+          safePrivacy,
+          subgraphId,
+          domain,
           now
         );
 
@@ -290,13 +321,45 @@ function createDiscourseStore(dbPath = null) {
     }
   }
 
-  function listDocs({ genre = null, sourceKind = null, limit = 100 } = {}) {
+  function mapDocSummaryRow(r) {
+    return {
+      docId: r.doc_id,
+      parentNodeId: r.parent_node_id,
+      title: r.title,
+      genre: r.genre,
+      sourceKind: r.source_kind,
+      extractor: r.extractor,
+      contentHash: r.content_hash,
+      privacyScope: r.privacy_scope || "private",
+      subgraphId: r.subgraph_id || "",
+      domain: r.domain || inferDomain(r.source_kind, r.genre),
+      entityCount: r.entity_count,
+      mentionCount: r.mention_count,
+      bridgeCount: r.bridge_count,
+      subtypeCounts: safeJsonParse(r.subtype_counts_json, {}),
+      resolvedAnchorDates: safeJsonParse(r.resolved_dates_json, []),
+      updatedAt: r.updated_at,
+    };
+  }
+
+  function listDocs({
+    genre = null,
+    sourceKind = null,
+    subgraphId = null,
+    domain = null,
+    excludeVault = true,
+    limit = 500,
+    offset = 0,
+  } = {}) {
     if (!isAvailable() || !fs.existsSync(resolvedPath)) return [];
     const db = openDb({ readOnly: true });
     if (!db) return [];
     try {
       const clauses = [];
       const params = [];
+      if (excludeVault !== false) {
+        clauses.push("COALESCE(privacy_scope, 'private') != 'vault'");
+      }
       if (genre) {
         clauses.push("genre = ?");
         params.push(genre);
@@ -305,32 +368,88 @@ function createDiscourseStore(dbPath = null) {
         clauses.push("source_kind = ?");
         params.push(sourceKind);
       }
+      if (subgraphId) {
+        clauses.push("COALESCE(subgraph_id, '') = ?");
+        params.push(subgraphId);
+      }
+      if (domain) {
+        clauses.push("COALESCE(domain, 'engineering') = ?");
+        params.push(domain);
+      }
       const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-      params.push(Math.max(1, Number(limit) || 100));
+      params.push(Math.max(1, Number(limit) || 500));
+      params.push(Math.max(0, Number(offset) || 0));
       const rows = db
         .prepare(
-          `SELECT doc_id, parent_node_id, title, genre, source_kind, extractor, content_hash,
-                  entity_count, mention_count, bridge_count, subtype_counts_json, resolved_dates_json, updated_at
-           FROM discourse_docs ${where}
+          `SELECT * FROM discourse_docs ${where}
+           ORDER BY bridge_count DESC, updated_at DESC
+           LIMIT ? OFFSET ?`
+        )
+        .all(...params);
+      return rows.map(mapDocSummaryRow);
+    } finally {
+      db.close();
+    }
+  }
+
+  function listDocsBalanced({ perSourceLimit = 45, totalLimit = 320, excludeVault = true } = {}) {
+    if (!isAvailable() || !fs.existsSync(resolvedPath)) return [];
+    const db = openDb({ readOnly: true });
+    if (!db) return [];
+    try {
+      const where = excludeVault !== false ? "WHERE COALESCE(privacy_scope, 'private') != 'vault'" : "";
+      const rows = db
+        .prepare(
+          `WITH ranked AS (
+             SELECT *,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY source_kind
+                      ORDER BY bridge_count DESC, updated_at DESC
+                    ) AS rn
+             FROM discourse_docs
+             ${where}
+           )
+           SELECT * FROM ranked
+           WHERE rn <= ?
            ORDER BY bridge_count DESC, updated_at DESC
            LIMIT ?`
         )
-        .all(...params);
+        .all(Math.max(1, Number(perSourceLimit) || 45), Math.max(1, Number(totalLimit) || 320));
+      return rows.map(mapDocSummaryRow);
+    } finally {
+      db.close();
+    }
+  }
+
+  function listSubgraphs() {
+    if (!isAvailable() || !fs.existsSync(resolvedPath)) return [];
+    const db = openDb({ readOnly: true });
+    if (!db) return [];
+    try {
+      const rows = db
+        .prepare(
+          `SELECT subgraph_id, source_kind, domain,
+                  COUNT(*) AS doc_count,
+                  SUM(entity_count) AS entity_count,
+                  SUM(bridge_count) AS bridge_count,
+                  MAX(updated_at) AS updated_at
+           FROM discourse_docs
+           WHERE COALESCE(subgraph_id, '') != '' AND COALESCE(privacy_scope, 'private') != 'vault'
+           GROUP BY subgraph_id, source_kind, domain
+           ORDER BY doc_count DESC, bridge_count DESC`
+        )
+        .all();
       return rows.map((r) => ({
-        docId: r.doc_id,
-        parentNodeId: r.parent_node_id,
-        title: r.title,
-        genre: r.genre,
+        subgraphId: r.subgraph_id,
         sourceKind: r.source_kind,
-        extractor: r.extractor,
-        contentHash: r.content_hash,
-        entityCount: r.entity_count,
-        mentionCount: r.mention_count,
-        bridgeCount: r.bridge_count,
-        subtypeCounts: safeJsonParse(r.subtype_counts_json, {}),
-        resolvedAnchorDates: safeJsonParse(r.resolved_dates_json, []),
-        updatedAt: r.updated_at,
+        domain: r.domain || "creative",
+        docCount: Number(r.doc_count) || 0,
+        entityCount: Number(r.entity_count) || 0,
+        bridgeCount: Number(r.bridge_count) || 0,
+        updatedAt: r.updated_at || null,
       }));
+    } catch {
+      return [];
     } finally {
       db.close();
     }
@@ -404,6 +523,9 @@ function createDiscourseStore(dbPath = null) {
         sourceKind: docRow.source_kind,
         extractor: docRow.extractor,
         contentHash: docRow.content_hash,
+        privacyScope: docRow.privacy_scope || "private",
+        subgraphId: docRow.subgraph_id || "",
+        domain: docRow.domain || inferDomain(docRow.source_kind, docRow.genre),
         rawText: docRow.raw_text,
         decontextualizedText: docRow.decontextualized_text,
         entityCount: docRow.entity_count,
@@ -498,6 +620,27 @@ function createDiscourseStore(dbPath = null) {
           subtypeHistogram[st] = (subtypeHistogram[st] || 0) + 1;
         }
       }
+      const sourceKindHistogram = {};
+      const domainHistogram = {};
+      const extractorHistogram = {};
+      const subgraphs = new Set();
+      let docMetaRows = [];
+      try {
+        docMetaRows = db
+          .prepare("SELECT source_kind, extractor, COALESCE(domain, 'engineering') AS domain, COALESCE(subgraph_id, '') AS subgraph_id FROM discourse_docs")
+          .all();
+      } catch {
+        docMetaRows = db.prepare("SELECT source_kind, extractor FROM discourse_docs").all();
+      }
+      for (const r of docMetaRows) {
+        const sk = r.source_kind || "document";
+        sourceKindHistogram[sk] = (sourceKindHistogram[sk] || 0) + 1;
+        const dom = r.domain || inferDomain(sk, null);
+        domainHistogram[dom] = (domainHistogram[dom] || 0) + 1;
+        const ext = r.extractor || "unknown";
+        extractorHistogram[ext] = (extractorHistogram[ext] || 0) + 1;
+        if (r.subgraph_id) subgraphs.add(r.subgraph_id);
+      }
       return {
         available: true,
         dbPath: resolvedPath,
@@ -506,8 +649,12 @@ function createDiscourseStore(dbPath = null) {
         entityCount,
         mentionCount,
         bridgeCount,
+        subgraphCount: subgraphs.size,
         subtypeHistogram,
         familyHistogram,
+        sourceKindHistogram,
+        domainHistogram,
+        extractorHistogram,
       };
     } finally {
       db.close();
@@ -572,6 +719,8 @@ function createDiscourseStore(dbPath = null) {
     openDb,
     upsertDocumentDiscourse,
     listDocs,
+    listDocsBalanced,
+    listSubgraphs,
     getDoc,
     searchDiscourse,
     getStats,
@@ -579,7 +728,16 @@ function createDiscourseStore(dbPath = null) {
   };
 }
 
+function inferDomain(sourceKind, genre) {
+  const sk = String(sourceKind || "").toLowerCase();
+  const g = String(genre || "").toLowerCase();
+  if (sk === "blink-book" || sk === "video-studio" || g === "fiction" || g === "script") return "creative";
+  if (sk === "riddles-diary" || g === "diary") return "personal";
+  return "engineering";
+}
+
 module.exports = {
   DEFAULT_DISCOURSE_DB,
   createDiscourseStore,
+  inferDomain,
 };

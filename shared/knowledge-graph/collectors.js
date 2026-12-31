@@ -902,47 +902,129 @@ collectorRegistry.registerCollector(
     if (!dStore.isAvailable() || !fs.existsSync(dStore.dbPath)) {
       return { ok: false, skipped: true, reason: "doc-discourse.db unavailable" };
     }
-    const docs = dStore.listDocs({ limit: 80 });
+    const docs =
+      typeof dStore.listDocsBalanced === "function"
+        ? dStore.listDocsBalanced({ perSourceLimit: 45, totalLimit: 320, excludeVault: true })
+        : dStore.listDocs({ limit: 320, excludeVault: true });
     const excludedCtx = getExcludedContextDocIds(ctx.contextSyncStatePath);
     let docCount = 0;
     let promotedEntities = 0;
     let bridgedEdges = 0;
+    let subgraphHubs = 0;
 
-    // Build quick lookup from normalized label/alias -> existing core nodeId so entities bridge into known people/apps/devices
+    // Build lookup from normalized label/alias -> existing core nodeId so discourse entities feather into known apps/biomes/devices
     const coreByLabel = new Map();
+    const coreTypesForLink = new Set([
+      "app",
+      "shared_lib",
+      "integration",
+      "host",
+      "device",
+      "room",
+      "person",
+      "biome",
+      "world_prop",
+      "animation_pack",
+      "animation_family",
+    ]);
     for (const n of Object.values((store.state && store.state.nodes) || {})) {
       if (!n || n.type === "doc_entity" || n.type === "discourse_doc") continue;
       if (n.label) coreByLabel.set(String(n.label).toLowerCase(), n.id);
+      if (coreTypesForLink.has(n.type)) {
+        const shortId = String(n.id).split(":").slice(1).join(":");
+        if (shortId) {
+          coreByLabel.set(shortId.toLowerCase(), n.id);
+          coreByLabel.set(shortId.replace(/[-_]+/g, " ").toLowerCase(), n.id);
+        }
+      }
       for (const a of n.aliases || []) {
         if (a) coreByLabel.set(String(a).toLowerCase(), n.id);
       }
     }
 
+    // Explicit canonical aliases for high-value feathering bridges
+    const canonicalAliases = [
+      ["blink the end", "app:blink-breaker"],
+      ["the end of us", "app:blink-breaker"],
+      ["b2e", "app:blink-breaker"],
+      ["waymarkconnect", "app:waymark"],
+      ["waymark", "app:waymark"],
+      ["stagekit", "app:video-studio"],
+      ["video studio", "app:video-studio"],
+      ["polly", "app:pocket-call"],
+      ["pocket call", "app:pocket-call"],
+      ["even caster", "app:even-caster"],
+      ["home hub", "app:home-hub"],
+      ["mqtt profiler", "app:mqtt-profiler"],
+      ["agent studio", "app:agent-studio"],
+      ["riddle's diary", "app:riddles-diary"],
+      ["cad studio", "app:cad-studio"],
+    ];
+    for (const [alias, targetId] of canonicalAliases) {
+      if (store.getNode(targetId) && !coreByLabel.has(alias)) {
+        coreByLabel.set(alias, targetId);
+      }
+    }
+
+    const ensureAnchorId = (preferredId, sourceKind) => {
+      if (preferredId && store.getNode(preferredId)) return preferredId;
+      const fallbackByKind = {
+        "blink-book": "app:blink-breaker",
+        "video-studio": "app:video-studio",
+        "waymark-sheet": "app:waymark",
+        "pocket-call": "app:pocket-call",
+        "agent-output": "app:agent-studio",
+        "riddles-diary": "app:riddles-diary",
+        "google-drive": "integration:google-drive",
+        "repo-doc": "app:knowledge-graph",
+      };
+      const fb = fallbackByKind[sourceKind];
+      if (fb && store.getNode(fb)) return fb;
+      if (store.getNode("app:knowledge-graph")) return "app:knowledge-graph";
+      return null;
+    };
+
+    const SUBGRAPH_LABELS = {
+      "subgraph:blink-the-end-book": "Sub-Graph: The End of Us (Blink the End Book)",
+      "subgraph:video-studio-scripts": "Sub-Graph: Video Studio Scripts",
+      "subgraph:waymark-workboards": "Sub-Graph: Waymark Engineering Workboards",
+      "subgraph:agent-outputs": "Sub-Graph: Agent Outputs & Reports",
+    };
+    const createdHubs = new Map();
+    const subgraphEntityIndex = new Map(); // `${subgraphId}::${normLabel}` -> nodeId
+
     for (const summary of docs) {
       const fullDoc = dStore.getDoc(summary.docId);
       if (!fullDoc) continue;
+      if (String(fullDoc.privacyScope || "private").toLowerCase() === "vault") continue;
       // Anti-echo filter: skip generated 00..05 Gemini Context Docs
       const lowerTitle = String(fullDoc.title || "").trim().toLowerCase();
       if (excludedCtx.docTitles.has(lowerTitle)) continue;
       if (fullDoc.sourceFileId && excludedCtx.docFileIds.has(String(fullDoc.sourceFileId))) continue;
       if (fullDoc.docId && excludedCtx.docFileIds.has(String(fullDoc.docId))) continue;
+
       const docSlug = slugify(fullDoc.docId);
       const discNodeId = `discourse_doc:${docSlug}`;
-      const parentId = fullDoc.parentNodeId && store.getNode(fullDoc.parentNodeId) ? fullDoc.parentNodeId : null;
+      const parentId = ensureAnchorId(fullDoc.parentNodeId, fullDoc.sourceKind);
+      const sgId = String(fullDoc.subgraphId || "").trim();
+      const domain = fullDoc.domain || "engineering";
+      const safePrivacy = fullDoc.privacyScope === "public" ? "public" : "private";
 
       store.upsertNode({
         id: discNodeId,
         type: "discourse_doc",
         label: fullDoc.title || fullDoc.docId,
         aliases: [fullDoc.docId],
-        tags: ["gumbridge", fullDoc.genre || "general", fullDoc.sourceKind || "document"].filter(Boolean),
+        tags: ["gumbridge", fullDoc.genre || "general", fullDoc.sourceKind || "document", `domain:${domain}`].filter(Boolean),
         namespace: "discourse",
-        privacyScope: "private",
+        privacyScope: safePrivacy,
         source: "gumbridge-discourse",
         observedAt: fullDoc.updatedAt || null,
         attrs: {
           docId: fullDoc.docId,
           parentNodeId: parentId,
+          subgraphId: sgId || null,
+          domain,
           genre: fullDoc.genre,
           sourceKind: fullDoc.sourceKind,
           extractor: fullDoc.extractor,
@@ -959,21 +1041,70 @@ collectorRegistry.registerCollector(
       });
       docCount += 1;
 
+      if (sgId) {
+        let hubId = createdHubs.get(sgId);
+        if (!hubId) {
+          hubId = `discourse_doc:${slugify(sgId)}`;
+          const hubAnchor = ensureAnchorId(parentId, fullDoc.sourceKind);
+          store.upsertNode({
+            id: hubId,
+            type: "discourse_doc",
+            label: SUBGRAPH_LABELS[sgId] || `Sub-Graph: ${sgId}`,
+            aliases: [sgId],
+            tags: ["gumbridge", "subgraph", fullDoc.sourceKind || "document", `domain:${domain}`],
+            namespace: "discourse",
+            privacyScope: safePrivacy,
+            source: "gumbridge-discourse",
+            observedAt: fullDoc.updatedAt || null,
+            attrs: {
+              subgraphId: sgId,
+              isSubgraphHub: true,
+              sourceKind: fullDoc.sourceKind,
+              domain,
+              parentNodeId: hubAnchor,
+            },
+          });
+          if (hubAnchor && hubAnchor !== hubId) {
+            store.upsertEdge({
+              from: hubAnchor,
+              to: hubId,
+              type: "FEDERATES_WITH",
+              namespace: "discourse",
+              privacyScope: safePrivacy,
+              source: "gumbridge-discourse",
+              attrs: { subgraphId: sgId, sourceKind: fullDoc.sourceKind },
+            });
+          }
+          createdHubs.set(sgId, hubId);
+          subgraphHubs += 1;
+        }
+        store.upsertEdge({
+          from: discNodeId,
+          to: hubId,
+          type: "CONTAINED_IN",
+          namespace: "discourse",
+          privacyScope: safePrivacy,
+          source: "gumbridge-discourse",
+          attrs: { subgraphId: sgId },
+        });
+      }
+
       if (parentId) {
         store.upsertEdge({
           from: parentId,
           to: discNodeId,
           type: "FEDERATES_WITH",
           namespace: "discourse",
-          privacyScope: "private",
+          privacyScope: safePrivacy,
           source: "gumbridge-discourse",
           attrs: {
             bridgeCount: fullDoc.bridgeCount,
             entityCount: fullDoc.entityCount,
+            subgraphId: sgId || null,
           },
         });
         const parentNode = store.getNode(parentId);
-        if (parentNode) {
+        if (parentNode && !sgId) {
           parentNode.attrs = {
             ...(parentNode.attrs || {}),
             discourseDocId: fullDoc.docId,
@@ -984,27 +1115,42 @@ collectorRegistry.registerCollector(
         }
       }
 
-      // Salience-gated promotion: salient hubs + bridging participants (max 8 per doc)
+      // Salience-gated promotion with cross-chapter entity deduplication inside each sub-graph
       const entityByKey = new Map((fullDoc.entities || []).map((e) => [e.entityKey, e]));
       const entityKeyToNodeId = new Map();
       const promoteEntity = (ent) => {
         if (!ent || entityKeyToNodeId.has(ent.entityKey)) return entityKeyToNodeId.get(ent.entityKey);
-        const matchedCore = coreByLabel.get(String(ent.label || "").toLowerCase());
-        const entNodeId = matchedCore || `doc_entity:${docSlug}_${slugify(ent.entityKey)}`;
-        if (!matchedCore) {
+        const normLabel = String(ent.label || "").trim().toLowerCase();
+        const strippedLabel = normLabel.replace(/^(?:the|a|an)\s+/i, "").trim();
+        const matchedCore = coreByLabel.get(normLabel) || coreByLabel.get(strippedLabel);
+        let entNodeId = matchedCore;
+        if (!entNodeId && sgId) {
+          const sgKey = `${sgId}::${strippedLabel || normLabel}`;
+          entNodeId = subgraphEntityIndex.get(sgKey);
+          if (!entNodeId) {
+            entNodeId = `doc_entity:${slugify(sgId)}_${slugify(strippedLabel || ent.entityKey)}`;
+            subgraphEntityIndex.set(sgKey, entNodeId);
+          }
+        }
+        if (!entNodeId) {
+          entNodeId = `doc_entity:${docSlug}_${slugify(ent.entityKey)}`;
+        }
+        if (!matchedCore && !store.getNode(entNodeId)) {
           store.upsertNode({
             id: entNodeId,
             type: "doc_entity",
             label: ent.label,
             aliases: [ent.entityKey],
-            tags: ["gumbridge", ent.type || "abstract", `infstat:${ent.infstat || "new"}`],
+            tags: ["gumbridge", ent.type || "abstract", `infstat:${ent.infstat || "new"}`, `domain:${domain}`],
             namespace: "discourse",
-            privacyScope: "private",
+            privacyScope: safePrivacy,
             source: "gumbridge-discourse",
             confidence: ent.salience,
             observedAt: fullDoc.updatedAt || null,
             attrs: {
               docId: fullDoc.docId,
+              subgraphId: sgId || null,
+              domain,
               entityKey: ent.entityKey,
               entityKind: ent.type,
               infstat: ent.infstat,
@@ -1022,7 +1168,7 @@ collectorRegistry.registerCollector(
           to: entNodeId,
           type: "ABOUT",
           namespace: "discourse",
-          privacyScope: "private",
+          privacyScope: safePrivacy,
           source: "gumbridge-discourse",
           confidence: ent.salience,
         });
@@ -1047,11 +1193,13 @@ collectorRegistry.registerCollector(
           type: "BRIDGES_TO",
           qualifier: `${slugify(b.subtypeString)}_${slugify(fullDoc.docId).slice(0, 18)}`,
           namespace: "discourse",
-          privacyScope: "private",
+          privacyScope: safePrivacy,
           source: "gumbridge-discourse",
           confidence: b.confidence,
           attrs: {
             docId: fullDoc.docId,
+            subgraphId: sgId || null,
+            domain,
             subtypes: b.subtypes,
             subtypeString: b.subtypeString,
             family: b.family,
@@ -1067,11 +1215,11 @@ collectorRegistry.registerCollector(
       }
     }
 
-    return { ok: true, docCount, promotedEntities, bridgedEdges };
+    return { ok: true, docCount, subgraphHubs, promotedEntities, bridgedEdges };
   },
   {
     namespace: "discourse",
-    description: "Federates GUMBridge document discourse graphs (entities, salience, BRIDGES_TO) from doc-discourse.db",
+    description: "Federates GUMBridge document discourse graphs and sub-graphs (including Blink the End book) from doc-discourse.db",
     builtin: true,
   }
 );
@@ -1333,6 +1481,368 @@ collectorRegistry.registerCollector(
   {
     namespace: "personal",
     description: "Ingests Pocket Cloud Game Studio roster, Blink Breaker 2D & Chrono-Spark 3D game_asset provenance, and balance/loop metrics",
+    builtin: true,
+  }
+);
+
+collectorRegistry.registerCollector(
+  "animation-stack",
+  (store, ctx = {}) => {
+    const repoRoot = ctx.repoRoot || path.resolve(__dirname, "..", "..");
+    let ont = null;
+    try {
+      ont = require(path.join(repoRoot, "shared", "cel-sheet", "animation-ontology.js"));
+    } catch {
+      try {
+        ont = require("../cel-sheet/animation-ontology.js");
+      } catch {
+        return { ok: false, skipped: true, reason: "animation-ontology.js unavailable" };
+      }
+    }
+
+    const analysis = ont.analyzeAnimationStack({
+      celStoreRoot: ctx.celStoreRoot || path.join(os.homedir(), ".cluster", "data", "cel-sheets"),
+      motionRefsRoot: ctx.motionRefsRoot || path.join(os.homedir(), ".cluster", "data", "video-studio", "motion-references"),
+      motionClipsDir: ctx.motionClipsDir || path.join(repoRoot, "apps", "video-studio", "assets", "motion-clips"),
+      omniLibraryRoot: ctx.omniLibraryRoot || path.join(os.homedir(), ".cluster", "data", "video-studio", "omni-director-library"),
+    });
+
+    const hasNode = (id) => Boolean(store.getNode && store.getNode(id));
+    const anchorLib = hasNode("shared_lib:cel-sheet") ? "shared_lib:cel-sheet" : null;
+    const anchorVs = hasNode("app:video-studio") ? "app:video-studio" : null;
+    const anchorBlink = hasNode("app:blink-breaker") ? "app:blink-breaker" : null;
+
+    for (const fam of analysis.families) {
+      const nid = `anim_family:${fam.id}`;
+      store.upsertNode({
+        id: nid,
+        type: "animation_family",
+        label: `Animation Family: ${fam.label}`,
+        aliases: [fam.id, fam.label],
+        tags: ["animation", "family", fam.id],
+        namespace: "creative",
+        privacyScope: "public",
+        source: "animation-stack",
+        attrs: {
+          topology: fam.topology,
+          contactOrgans: fam.contactOrgans,
+          retargetCompatible: fam.retargetCompatible,
+          celPackCount: fam.celPackCount,
+          hdCelPackCount: fam.hdCelPackCount,
+          calibratedPackCount: fam.calibratedPackCount,
+          motionRefCount: fam.motionRefCount,
+          motionClipCount: fam.motionClipCount,
+          movesetsCovered: fam.movesetsCovered,
+        },
+      });
+      if (anchorLib) {
+        store.upsertEdge({ from: nid, to: anchorLib, type: "DEPENDS_ON", namespace: "creative", privacyScope: "public", source: "animation-stack", confidence: 1.0 });
+      }
+      for (const compat of fam.retargetCompatible || []) {
+        store.upsertEdge({ from: nid, to: `anim_family:${compat}`, type: "RELATES_TO", qualifier: "retarget_compatible", namespace: "creative", privacyScope: "public", source: "animation-stack", confidence: 0.9 });
+      }
+    }
+
+    for (const ms of analysis.movesets) {
+      const nid = `moveset:${ms.id}`;
+      store.upsertNode({
+        id: nid,
+        type: "moveset_archetype",
+        label: ms.label,
+        aliases: [ms.id, ...(ms.clipAliases || [])],
+        tags: ["animation", "moveset", ms.phase, ms.cameraGrammar].filter(Boolean),
+        namespace: "creative",
+        privacyScope: "public",
+        source: "animation-stack",
+        attrs: {
+          phase: ms.phase,
+          cameraGrammar: ms.cameraGrammar,
+          requiredLandmarks: ms.requiredLandmarks,
+          clipAliases: ms.clipAliases,
+          families: ms.families,
+        },
+      });
+      if (anchorVs) {
+        store.upsertEdge({ from: nid, to: anchorVs, type: "SERVES", namespace: "creative", privacyScope: "public", source: "animation-stack", confidence: 1.0 });
+      }
+    }
+
+    for (const p of analysis.packs) {
+      const nid = `cel:${p.id}`;
+      store.upsertNode({
+        id: nid,
+        type: "animation_pack",
+        label: p.label,
+        aliases: [p.id, ...(p.clips || [])],
+        tags: ["animation", "cel-pack", p.family, p.sourceType, p.hd ? "hd-512" : "compact"].filter(Boolean),
+        namespace: "creative",
+        privacyScope: "public",
+        source: "animation-stack",
+        attrs: {
+          family: p.family,
+          sourceType: p.sourceType,
+          license: p.license,
+          sourceUrl: p.sourceUrl,
+          frameCount: p.frameCount,
+          frameW: p.frameW,
+          frameH: p.frameH,
+          hd: p.hd,
+          clips: p.clips,
+          movesets: p.movesets,
+          calibrated: p.calibrated,
+          qaScore: p.qaScore,
+          qaPass: p.qaPass,
+          heightM: p.heightM,
+          relativeToMainChar: p.relativeToMainChar,
+          scaleMult: p.scaleMult,
+          sizeTier: p.sizeTier,
+          scaleReference: "cel:hero-marcy",
+          ecology: p.ecology || null,
+        },
+      });
+      if (anchorLib) {
+        store.upsertEdge({ from: nid, to: anchorLib, type: "PRODUCED_BY", qualifier: p.sourceType, namespace: "creative", privacyScope: "public", source: "animation-stack", confidence: 1.0 });
+      }
+      if (anchorVs && p.hd) {
+        store.upsertEdge({ from: anchorVs, to: nid, type: "DEPENDS_ON", qualifier: "hd_cel_pack", namespace: "creative", privacyScope: "public", source: "animation-stack", confidence: 0.95 });
+      }
+      if (anchorBlink && (/^(hero|enemy|fx)-/.test(p.id) || p.sourceType === "premade-2d-import")) {
+        store.upsertEdge({ from: anchorBlink, to: nid, type: "DEPENDS_ON", qualifier: "blink_cel_pack", namespace: "creative", privacyScope: "public", source: "animation-stack", confidence: 0.9 });
+      }
+    }
+
+    for (const r of analysis.motionRefs) {
+      const nid = `mref:${r.id}`;
+      store.upsertNode({
+        id: nid,
+        type: "motion_reference",
+        label: r.label,
+        aliases: [r.id, r.action].filter(Boolean),
+        tags: ["animation", "motion-ref", r.family, r.sourceKind].filter(Boolean),
+        namespace: "creative",
+        privacyScope: "public",
+        source: "animation-stack",
+        attrs: {
+          family: r.family,
+          action: r.action,
+          sourceKind: r.sourceKind,
+          license: r.license,
+          durationSec: r.durationSec,
+          costUsd: r.costUsd,
+          contactAtSec: r.contactAtSec,
+          movesets: r.movesets,
+        },
+      });
+      if (anchorVs) {
+        store.upsertEdge({ from: nid, to: anchorVs, type: "SERVES", qualifier: r.sourceKind, namespace: "creative", privacyScope: "public", source: "animation-stack", confidence: 1.0 });
+      }
+    }
+
+    for (const c of analysis.motionClips) {
+      const nid = `mclip:${c.id}`;
+      store.upsertNode({
+        id: nid,
+        type: "motion_clip",
+        label: c.label,
+        aliases: [c.id],
+        tags: ["animation", "bvh-clip", c.family].filter(Boolean),
+        namespace: "creative",
+        privacyScope: "public",
+        source: "animation-stack",
+        attrs: {
+          family: c.family,
+          durationSec: c.durationSec,
+          movesets: c.movesets,
+        },
+      });
+      if (anchorVs) {
+        store.upsertEdge({ from: nid, to: anchorVs, type: "SERVES", qualifier: "motion_skeleton_clip", namespace: "creative", privacyScope: "public", source: "animation-stack", confidence: 1.0 });
+      }
+    }
+
+    // Wire biome & world_prop nodes
+    for (const b of analysis.biomes || []) {
+      const nid = `biome:${b.id}`;
+      store.upsertNode({
+        id: nid,
+        type: "biome",
+        label: `Biome: ${b.label}`,
+        aliases: [b.id, b.label, ...(b.blinkFloors || [])],
+        tags: ["biome", "world", b.id],
+        namespace: "creative",
+        privacyScope: "public",
+        source: "animation-stack",
+        attrs: {
+          summary: b.summary,
+          blinkFloors: b.blinkFloors,
+          palette: b.palette,
+          families: b.families,
+          propCount: b.propCount,
+          hdPropCount: b.hdPropCount,
+          propIds: b.propIds,
+        },
+      });
+      if (anchorVs) store.upsertEdge({ from: nid, to: anchorVs, type: "SERVES", namespace: "creative", privacyScope: "public", source: "animation-stack", confidence: 1.0 });
+      if (anchorBlink) store.upsertEdge({ from: nid, to: anchorBlink, type: "SERVES", namespace: "creative", privacyScope: "public", source: "animation-stack", confidence: 1.0 });
+      for (const famId of b.families || []) {
+        if (hasNode(`anim_family:${famId}`)) {
+          store.upsertEdge({ from: `anim_family:${famId}`, to: nid, type: "INHABITS_BIOME", namespace: "creative", privacyScope: "public", source: "animation-stack", confidence: 0.9 });
+        }
+      }
+    }
+
+    for (const wp of analysis.worldProps || []) {
+      const nid = `prop:${wp.id}`;
+      store.upsertNode({
+        id: nid,
+        type: "world_prop",
+        label: wp.label,
+        aliases: [wp.id, wp.biome],
+        tags: ["world-prop", "biome", wp.biome, wp.sourceType].filter(Boolean),
+        namespace: "creative",
+        privacyScope: "public",
+        source: "animation-stack",
+        attrs: {
+          biome: wp.biome,
+          sourceType: wp.sourceType,
+          license: wp.license,
+          sourceUrl: wp.sourceUrl,
+          frameCount: wp.frameCount,
+          frameW: wp.frameW,
+          frameH: wp.frameH,
+          hd: wp.hd,
+          clips: wp.clips,
+          qaScore: wp.qaScore,
+          heightM: wp.heightM,
+          relativeToMainChar: wp.relativeToMainChar,
+          scaleMult: wp.scaleMult,
+          sizeTier: wp.sizeTier,
+          scaleReference: "cel:hero-marcy",
+        },
+      });
+      if (hasNode(`biome:${wp.biome}`)) {
+        store.upsertEdge({ from: nid, to: `biome:${wp.biome}`, type: "PLACED_IN_BIOME", namespace: "creative", privacyScope: "public", source: "animation-stack", confidence: 1.0 });
+      }
+      if (anchorLib) {
+        store.upsertEdge({ from: nid, to: anchorLib, type: "PRODUCED_BY", qualifier: wp.sourceType, namespace: "creative", privacyScope: "public", source: "animation-stack", confidence: 1.0 });
+      }
+    }
+
+    // Wire all ontology & cross-asset relationship edges (only when both endpoints exist)
+    let edgeCount = 0;
+    for (const e of analysis.edges) {
+      if (hasNode(e.from) && hasNode(e.to)) {
+        store.upsertEdge({
+          from: e.from,
+          to: e.to,
+          type: e.type,
+          namespace: "creative",
+          privacyScope: "public",
+          source: "animation-stack",
+          confidence: e.type === "RETARGETS_TO" ? 0.75 : 1.0,
+        });
+        edgeCount += 1;
+      }
+    }
+
+    // Refresh anchor library stats
+    if (anchorLib) {
+      const libNode = store.getNode(anchorLib);
+      store.upsertNode({
+        ...libNode,
+        attrs: {
+          ...(libNode.attrs || {}),
+          animationSummary: analysis.summary,
+          animationSources: analysis.sourceBreakdown,
+          animationGapCount: analysis.coverageGaps.length,
+        },
+      });
+    }
+
+    return {
+      ok: true,
+      ...analysis.summary,
+      linkedEdges: edgeCount,
+      sourceBreakdown: analysis.sourceBreakdown,
+    };
+  },
+  {
+    namespace: "creative",
+    description: "Ingests biomechanical animation families, moveset grammar graph, cel packs (Nano Banana / GLB toon-bake / premade 2D), Omni director studies, and BVH motion clips",
+    builtin: true,
+  }
+);
+
+collectorRegistry.registerCollector(
+  "capability-summaries",
+  (store, ctx = {}) => {
+    const capMod = require("./capability-summarizer");
+    const cStore = createCodeStore(ctx.codeDbPath || null);
+    const dStore = createDiscourseStore(ctx.discourseDbPath || null);
+    const sq = store._sqliteStore || null;
+    const storedMap = new Map();
+    if (sq && typeof sq.listCapabilitySummaries === "function") {
+      try {
+        for (const rec of sq.listCapabilitySummaries()) {
+          if (rec && rec.ownerId && rec.capabilityCard) {
+            storedMap.set(rec.ownerId, rec.capabilityCard);
+          }
+        }
+      } catch {}
+    }
+    const targetTypes = new Set(["app", "shared_lib", "integration"]);
+    let attached = 0;
+    let builtInline = 0;
+    for (const node of Object.values((store.state && store.state.nodes) || {})) {
+      if (!node || !targetTypes.has(node.type)) continue;
+      let card = storedMap.get(node.id) || null;
+      if (!card) {
+        const factCard = capMod.buildStructuralFactCard(node.id, {
+          store,
+          codeStore: cStore.isAvailable() && fs.existsSync(cStore.dbPath) ? cStore : null,
+          discourseStore: dStore.isAvailable() && fs.existsSync(dStore.dbPath) ? dStore : null,
+          repoRoot: ctx.repoRoot || null,
+        });
+        card = {
+          ownerId: factCard.ownerId,
+          kind: factCard.kind,
+          displayName: factCard.displayName,
+          schemaVersion: 1,
+          evidenceHash: factCard.evidenceHash,
+          oneLiner: factCard.description || factCard.displayName,
+          providesPrimitives: [],
+          consumesNeeds: [],
+          transports: factCard.transports,
+          surfaces: factCard.surfaces,
+          artifactsProduced: factCard.artifactsProduced,
+        };
+        const curated = capMod.CURATED_OWNER_PROFILES[node.id];
+        if (curated) {
+          card.oneLiner = curated.oneLiner;
+          card.providesPrimitives = curated.providesPrimitives;
+          card.consumesNeeds = curated.consumesNeeds;
+        }
+        builtInline += 1;
+      }
+      node.attrs = {
+        ...(node.attrs || {}),
+        capabilitySummary: {
+          oneLiner: card.oneLiner,
+          providesPrimitives: card.providesPrimitives || [],
+          consumesNeeds: card.consumesNeeds || [],
+          transports: card.transports || [],
+          surfaces: card.surfaces || [],
+          artifactsProduced: card.artifactsProduced || [],
+          evidenceHash: card.evidenceHash || "",
+        },
+      };
+      attached += 1;
+    }
+    return { ok: true, attached, builtInline };
+  },
+  {
+    namespace: "infra",
+    description: "Attaches normalized Layer-2 Capability Cards onto app, shared_lib, and integration nodes",
     builtin: true,
   }
 );

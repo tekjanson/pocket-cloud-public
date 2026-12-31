@@ -1427,3 +1427,177 @@ test("remote-gateway tears down upstream SSE stream promptly when client disconn
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("remote-gateway corporate proxy CSRF same-origin check, HSTS/trust metadata, and router worker routes", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pc-remote-corp-test-"));
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    seen.push({
+      method: req.method,
+      url: req.url,
+      secFetchSite: req.headers["sec-fetch-site"] || null,
+      origin: req.headers.origin || null,
+    });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, path: req.url }));
+  });
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  const upPort = upstream.address().port;
+
+  const gw = createRemoteGateway({
+    port: 0,
+    upstreamPort: upPort,
+    clusterDir: tmpDir,
+    clusterToken: "local-secret-cluster-token-123",
+  });
+  await gw.auth.setPassphrase("correct-horse-battery-staple-99");
+  gw.auth.setHandle("home");
+  const addr = await gw.start();
+
+  function rawReq(method, reqPath, headers = {}, body = null) {
+    return new Promise((resolve, reject) => {
+      const payload = body !== null ? Buffer.from(body, "utf8") : null;
+      const reqHeaders = { ...headers };
+      if (payload) reqHeaders["Content-Length"] = String(payload.length);
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port: addr.port,
+          path: reqPath,
+          method,
+          headers: reqHeaders,
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => {
+            resolve({
+              status: res.statusCode,
+              headers: res.headers,
+              text: Buffer.concat(chunks).toString("utf8"),
+            });
+          });
+        }
+      );
+      req.on("error", reject);
+      if (payload) req.write(payload);
+      req.end();
+    });
+  }
+
+  try {
+    const baseHttpsHeaders = {
+      Host: "home.pocket-cloud.dev",
+      "X-Forwarded-Proto": "https",
+    };
+
+    // 1. Cross-site mutation with missing, null, or mismatched Origin MUST still return 403
+    const loginBody = JSON.stringify({ passphrase: "correct-horse-battery-staple-99" });
+    for (const extra of [
+      {},
+      { Origin: "null" },
+      { Origin: "https://evil.example" },
+      { Origin: "http://home.pocket-cloud.dev" },
+    ]) {
+      const r = await rawReq(
+        "POST",
+        "/_remote/api/login",
+        {
+          ...baseHttpsHeaders,
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "cross-site",
+          ...extra,
+        },
+        loginBody
+      );
+      assert.equal(r.status, 403, `Expected 403 for Origin=${extra.Origin || "<missing>"}`);
+      assert.equal(r.headers["strict-transport-security"], "max-age=31536000; includeSubDomains");
+    }
+
+    // 2. Exact same-origin Origin matching Host & scheme passes login and proxied POST, stripping sec-fetch-site
+    const okLogin = await rawReq(
+      "POST",
+      "/_remote/api/login",
+      {
+        ...baseHttpsHeaders,
+        "Content-Type": "application/json",
+        "Sec-Fetch-Site": "cross-site",
+        Origin: "https://home.pocket-cloud.dev",
+      },
+      loginBody
+    );
+    assert.equal(okLogin.status, 200);
+    const cookiePair = String(okLogin.headers["set-cookie"] || "").split(";")[0];
+    assert.ok(cookiePair.startsWith("__Host-pc_remote="), `Unexpected cookie: ${cookiePair}`);
+
+    const okProxy = await rawReq(
+      "POST",
+      "/api/action",
+      {
+        ...baseHttpsHeaders,
+        Cookie: cookiePair,
+        "Content-Type": "application/json",
+        "Sec-Fetch-Site": "cross-site",
+        Origin: "https://home.pocket-cloud.dev",
+      },
+      JSON.stringify({ test: true })
+    );
+    assert.equal(okProxy.status, 200);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].url, "/api/action");
+    assert.equal(seen[0].secFetchSite, null, "sec-fetch-site must be stripped before forwarding upstream");
+    assert.equal(seen[0].origin, null, "origin must be stripped when stripCrossSite is true");
+
+    // 3. Unauthenticated trust metadata routes return 200 + HSTS on GET and HEAD, while /api/status stays 401
+    for (const metaPath of ["/robots.txt", "/favicon.ico", "/.well-known/security.txt"]) {
+      const getRes = await rawReq("GET", metaPath, baseHttpsHeaders);
+      assert.equal(getRes.status, 200, `Expected 200 on GET ${metaPath}`);
+      assert.equal(getRes.headers["strict-transport-security"], "max-age=31536000; includeSubDomains");
+      assert.ok(getRes.text.length > 0, `Expected non-empty body on GET ${metaPath}`);
+
+      const headRes = await rawReq("HEAD", metaPath, baseHttpsHeaders);
+      assert.equal(headRes.status, 200, `Expected 200 on HEAD ${metaPath}`);
+      assert.equal(headRes.headers["strict-transport-security"], "max-age=31536000; includeSubDomains");
+      assert.equal(headRes.text, "");
+    }
+    const secTxt = await rawReq("GET", "/.well-known/security.txt", baseHttpsHeaders);
+    assert.ok(secTxt.text.includes("Canonical: https://home.pocket-cloud.dev/.well-known/security.txt"));
+    assert.ok(secTxt.text.includes("SECURITY.md"));
+
+    const apiStillLocked = await rawReq("GET", "/api/status", baseHttpsHeaders);
+    assert.equal(apiStillLocked.status, 401);
+
+    // 4. GET /_remote/login emits HSTS, Permissions-Policy, and upstream 403 diagnostic copy
+    const loginPage = await rawReq("GET", "/_remote/login", baseHttpsHeaders);
+    assert.equal(loginPage.status, 200);
+    assert.equal(loginPage.headers["strict-transport-security"], "max-age=31536000; includeSubDomains");
+    assert.equal(loginPage.headers["permissions-policy"], "camera=(), microphone=(), geolocation=()");
+    assert.ok(loginPage.text.includes("cf-mitigated"));
+    assert.ok(loginPage.text.includes("Blocked upstream with HTTP 403 before reaching Pocket Cloud"));
+
+    const loginHead = await rawReq("HEAD", "/_remote/login", baseHttpsHeaders);
+    assert.equal(loginHead.status, 200);
+    assert.equal(loginHead.headers["strict-transport-security"], "max-age=31536000; includeSubDomains");
+    assert.equal(loginHead.headers["permissions-policy"], "camera=(), microphone=(), geolocation=()");
+
+    // 5. cloudflare/pocket-cloud-router/worker.js serves /robots.txt and /.well-known/security.txt
+    const workerUrl = pathToFileURL(path.resolve(__dirname, "..", "..", "cloudflare", "pocket-cloud-router", "worker.js")).href;
+    const mod = await import(workerUrl);
+    const workerEnv = { CF_DOMAIN: "pocket-cloud.dev" };
+
+    const wRobots = await mod.handleRequest(new Request("https://pocket-cloud.dev/robots.txt"), workerEnv);
+    assert.equal(wRobots.status, 200);
+    assert.ok((await wRobots.text()).includes("Allow: /"));
+    assert.equal(wRobots.headers.get("strict-transport-security"), "max-age=31536000; includeSubDomains");
+
+    const wSec = await mod.handleRequest(new Request("https://pocket-cloud.dev/.well-known/security.txt"), workerEnv);
+    assert.equal(wSec.status, 200);
+    const wSecText = await wSec.text();
+    assert.ok(wSecText.includes("Canonical: https://pocket-cloud.dev/.well-known/security.txt"));
+    assert.equal(wSec.headers.get("strict-transport-security"), "max-age=31536000; includeSubDomains");
+  } finally {
+    await gw.stop();
+    await new Promise((r) => upstream.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -609,6 +609,38 @@ async function copyDirectUnlockLink() {
   renderAuthModalBody();
 }
 
+let pendingUnlockNextUrl = null;
+
+function sanitizeSameOriginPath(raw) {
+  const s = String(raw || "").trim();
+  if (!s.startsWith("/") || s.startsWith("//") || /[\r\n]/.test(s)) return null;
+  return s;
+}
+
+function consumePendingUnlockNext() {
+  const next = sanitizeSameOriginPath(pendingUnlockNextUrl);
+  pendingUnlockNextUrl = null;
+  if (next) {
+    window.location.href = next;
+    return true;
+  }
+  return false;
+}
+
+function openPrivateAppOrUnlock(appName, openUrl) {
+  recordAppLaunch(appName);
+  const safeUrl = sanitizeSameOriginPath(openUrl);
+  if (!safeUrl) return;
+  if (isUnlocked()) {
+    window.open(safeUrl, "_blank", "noopener");
+    return;
+  }
+  pendingUnlockNextUrl = safeUrl;
+  openAuthModal();
+  authState.msg = "Unlock Pocket Cloud to open this private app.";
+  renderAuthModalBody();
+}
+
 async function saveToken() {
   const inp = document.getElementById("tokenInput");
   const tok = inp ? inp.value.trim() : "";
@@ -635,6 +667,7 @@ async function saveToken() {
     authState.msg = "Unlocked persistently.";
     updateAuthBtn();
     closeAuthModal();
+    if (consumePendingUnlockNext()) return;
     render(true);
     ensureSessionAlive({ force: true }).catch(() => {});
   } catch (e) {
@@ -678,6 +711,7 @@ async function redeemPairPin() {
     authState.msg = "Unlocked persistently.";
     updateAuthBtn();
     closeAuthModal();
+    if (consumePendingUnlockNext()) return;
     render(true);
     ensureSessionAlive({ force: true }).catch(() => {});
   } catch (e) {
@@ -809,6 +843,24 @@ async function ensureSessionAlive(opts = {}) {
 
 async function initAuthAndHash() {
   const h = location.hash || "";
+  const unlockNextMatch = h.match(/^#unlock-next=([^&]+)/);
+  if (unlockNextMatch) {
+    const rawNext = decodeURIComponent(unlockNextMatch[1]).trim();
+    const safeNext = sanitizeSameOriginPath(rawNext);
+    try { history.replaceState(null, "", location.pathname + "#apps"); } catch { location.hash = "#apps"; }
+    await ensureSessionAlive({ force: true });
+    if (safeNext) {
+      if (isUnlocked()) {
+        window.location.href = safeNext;
+        return;
+      }
+      pendingUnlockNextUrl = safeNext;
+      openAuthModal();
+      authState.msg = "Unlock Pocket Cloud to open this private app.";
+      renderAuthModalBody();
+    }
+    return;
+  }
   const unlockMatch = h.match(/^#unlock=([^&]+)/);
   if (unlockMatch) {
     const tok = decodeURIComponent(unlockMatch[1]).trim();
@@ -1779,6 +1831,11 @@ function toggleAgyRawMessage(msgId, btn) {
   body.innerHTML = nextRaw
     ? '<pre class="agy-raw-pre"><code>' + esc(m.text || "") + "</code></pre>"
     : formatAgyMarkdown(m.text || "");
+  const embedsEl = row ? row.querySelector(".agy-embeds-strip-auto") : null;
+  if (embedsEl) embedsEl.style.display = nextRaw ? "none" : "";
+  if (!nextRaw && typeof AgyEmbeds !== "undefined" && AgyEmbeds) {
+    AgyEmbeds.hydrateContainer(row);
+  }
 }
 
 function autoResizeAgyInput(el) {
@@ -1950,13 +2007,15 @@ function formatAgyInline(raw) {
     return "\x00AGYCODE_" + idx + "\x00";
   });
 
-  // Extract Markdown links [label](url) including balanced nested parentheses
+  // Extract Markdown images ![alt](url) and links [label](url) including balanced nested parentheses
   const links = [];
   let out = "";
   for (let i = 0; i < s.length; i += 1) {
-    if (s[i] === "[") {
-      const closeBracket = s.indexOf("]", i + 1);
-      if (closeBracket > i + 1 && s[closeBracket + 1] === "(") {
+    const isImage = s[i] === "!" && s[i + 1] === "[";
+    if (isImage || s[i] === "[") {
+      const bracketStart = isImage ? i + 1 : i;
+      const closeBracket = s.indexOf("]", bracketStart + 1);
+      if (closeBracket > bracketStart && s[closeBracket + 1] === "(") {
         let depth = 1;
         let j = closeBracket + 2;
         while (j < s.length && depth > 0) {
@@ -1965,32 +2024,48 @@ function formatAgyInline(raw) {
           j += 1;
         }
         if (depth === 0) {
-          const label = s.slice(i + 1, closeBracket);
+          const label = s.slice(bracketStart + 1, closeBracket);
           const url = s.slice(closeBracket + 2, j - 1).trim();
           const idx = links.length;
-          const safeLabel = applyAgyInlineEmphasis(esc(label)).replace(/\x00AGYCODE_(\d+)\x00/g, (_, ci) => codeSpans[Number(ci)] || "");
-          if (/^https?:\/\//i.test(url)) {
-            links.push('<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' + safeLabel + "</a>");
-          } else if (/^file:\/\//i.test(url)) {
-            const decoded = url.replace(/^file:\/\//i, "");
-            const hashSplit = decoded.split("#");
-            let filePath = hashSplit[0] || decoded;
-            try { filePath = decodeURIComponent(filePath); } catch {}
-            const lineHash = hashSplit[1] ? "#" + hashSplit[1] : "";
-            const fullRef = filePath + lineHash;
-            links.push(
-              '<button type="button" class="agy-file-pill" data-path="' + esc(fullRef) + '" onclick="copyAgyFilePath(this)" title="Click to copy path: ' + esc(fullRef) + '">&#128196; ' + safeLabel + "</button>"
-            );
-          } else if (/^(?:javascript|data|vbscript):/i.test(url)) {
-            links.push(safeLabel);
-          } else {
-            links.push(
-              '<button type="button" class="agy-file-pill" data-path="' + esc(url) + '" onclick="copyAgyFilePath(this)" title="Click to copy: ' + esc(url) + '">' + safeLabel + "</button>"
-            );
+          if (isImage) {
+            if (typeof AgyEmbeds !== "undefined" && AgyEmbeds && typeof AgyEmbeds.renderInlineMediaHtml === "function") {
+              links.push(AgyEmbeds.renderInlineMediaHtml(label, url));
+            } else if (/^(?:javascript|data|vbscript):/i.test(url)) {
+              links.push(esc(label));
+            } else if (/^https?:\/\//i.test(url) || (url.startsWith("/") && !url.startsWith("//"))) {
+              links.push('<img class="agy-inline-img" src="' + esc(url) + '" alt="' + esc(label || "Image") + '" loading="lazy" />');
+            } else {
+              links.push(esc(label));
+            }
+            out += "\x00AGYLINK_" + idx + "\x00";
+            i = j - 1;
+            continue;
           }
-          out += "\x00AGYLINK_" + idx + "\x00";
-          i = j - 1;
-          continue;
+          if (closeBracket > bracketStart + 1) {
+            const safeLabel = applyAgyInlineEmphasis(esc(label)).replace(/\x00AGYCODE_(\d+)\x00/g, (_, ci) => codeSpans[Number(ci)] || "");
+            if (/^https?:\/\//i.test(url)) {
+              links.push('<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' + safeLabel + "</a>");
+            } else if (/^file:\/\//i.test(url)) {
+              const decoded = url.replace(/^file:\/\//i, "");
+              const hashSplit = decoded.split("#");
+              let filePath = hashSplit[0] || decoded;
+              try { filePath = decodeURIComponent(filePath); } catch {}
+              const lineHash = hashSplit[1] ? "#" + hashSplit[1] : "";
+              const fullRef = filePath + lineHash;
+              links.push(
+                '<button type="button" class="agy-file-pill" data-path="' + esc(fullRef) + '" onclick="copyAgyFilePath(this)" title="Click to copy path: ' + esc(fullRef) + '">&#128196; ' + safeLabel + "</button>"
+              );
+            } else if (/^(?:javascript|data|vbscript):/i.test(url)) {
+              links.push(safeLabel);
+            } else {
+              links.push(
+                '<button type="button" class="agy-file-pill" data-path="' + esc(url) + '" onclick="copyAgyFilePath(this)" title="Click to copy: ' + esc(url) + '">' + safeLabel + "</button>"
+              );
+            }
+            out += "\x00AGYLINK_" + idx + "\x00";
+            i = j - 1;
+            continue;
+          }
         }
       }
     }
@@ -2117,7 +2192,15 @@ function formatAgyBlocks(rawText, opts = {}) {
         codeLines.push(lines[i]);
         i += 1;
       }
-      out.push(renderAgyCodeBlockHtml(lang, codeLines.join("\n"), !closed && Boolean(opts.streaming)));
+      const codeText = codeLines.join("\n");
+      const embedHtml = (typeof AgyEmbeds !== "undefined" && AgyEmbeds && typeof AgyEmbeds.renderFenceHtml === "function")
+        ? AgyEmbeds.renderFenceHtml(lang, codeText, { streaming: Boolean(opts.streaming), closed })
+        : null;
+      if (embedHtml) {
+        out.push(embedHtml);
+      } else {
+        out.push(renderAgyCodeBlockHtml(lang, codeText, !closed && Boolean(opts.streaming)));
+      }
       continue;
     }
 
@@ -3486,6 +3569,10 @@ function getDrawerScore(appName) {
 
 function inferAppGroupId(app) {
   if (app && typeof app === "object" && app.system) return "infrastructure";
+  if (app && typeof app === "object" && app.group) {
+    const g = String(app.group).trim();
+    if (DEFAULT_APP_GROUPS.some((grp) => grp.id === g)) return g;
+  }
   const raw = typeof app === "string" ? app : (app && (app.containerName || app.name)) || "";
   const n = String(raw).trim().toLowerCase();
   if (!n) return "infrastructure";
@@ -3839,6 +3926,9 @@ function classifyAppCategory(app) {
 }
 
 function getAppSvgIcon(app) {
+  if (app && app.iconKind === "bridge") {
+    return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h6l-1 8 11-12h-6l-1-8Z"/></svg>';
+  }
   const n = String((app && (app.containerName || app.name)) || "").toLowerCase();
   if (n === "pocket-call") {
     return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.58 2.81.7A2 2 0 0 1 22 16.92z"/></svg>';
@@ -4161,19 +4251,29 @@ function renderAppTile(app, allApps, opts = {}) {
   const pinBadge = opts.pinned
     ? '<span class="app-tile-pin" title="Pinned to Quick Launch">&#9733;</span>'
     : "";
+  const isPrivateApp = Boolean(app.authRequired || app.private);
+  const lockBadge = isPrivateApp
+    ? '<span class="app-tile-lock" title="Private · Auth-gated">&#128274;</span>'
+    : "";
 
   const iconBox = '<span class="app-tile-icon" style="--app-accent:' + esc(accent) + '">' +
     getAppSvgIcon(app) +
     pinBadge +
+    lockBadge +
     '<span class="app-tile-dot is-' + esc(state) + '" title="' + esc(statusLabel) + '"></span>' +
     (countBadge ? '<span class="app-tile-count mono">' + esc(countBadge) + '</span>' : '') +
     '</span>';
 
   const launchEl = openUrl
-    ? '<a class="app-tile-launch" href="' + esc(openUrl) + '" target="_blank" rel="noopener" title="' + esc(title + " \u00b7 " + statusLabel) + '" onclick="recordAppLaunch(\'' + esc(app.name) + '\')" oncontextmenu="event.preventDefault();openAppDrawerSheet(\'' + esc(app.name) + '\')">' +
-        iconBox +
-        '<span class="app-tile-name">' + esc(title) + '</span>' +
-      '</a>'
+    ? (isPrivateApp && !isUnlocked()
+      ? '<button type="button" class="app-tile-launch" onclick="openPrivateAppOrUnlock(\'' + esc(app.name) + '\',\'' + esc(openUrl) + '\')" title="' + esc(title + " \u00b7 Private \u00b7 " + statusLabel) + '" oncontextmenu="event.preventDefault();openAppDrawerSheet(\'' + esc(app.name) + '\')">' +
+          iconBox +
+          '<span class="app-tile-name">' + esc(title) + '</span>' +
+        '</button>'
+      : '<a class="app-tile-launch" href="' + esc(openUrl) + '" target="_blank" rel="noopener" title="' + esc(title + " \u00b7 " + statusLabel) + '" onclick="recordAppLaunch(\'' + esc(app.name) + '\')" oncontextmenu="event.preventDefault();openAppDrawerSheet(\'' + esc(app.name) + '\')">' +
+          iconBox +
+          '<span class="app-tile-name">' + esc(title) + '</span>' +
+        '</a>')
     : '<button type="button" class="app-tile-launch" onclick="recordAppLaunch(\'' + esc(app.name) + '\');openAppDrawerSheet(\'' + esc(app.name) + '\')" title="' + esc(title + " \u00b7 " + statusLabel) + '">' +
         iconBox +
         '<span class="app-tile-name">' + esc(title) + '</span>' +
@@ -6213,6 +6313,11 @@ function finalizeAgyStreamMessage(assistantMsg) {
 
     msgEl.outerHTML = renderAgyMessageHtml(assistantMsg, ctx.shortModel);
 
+    if (typeof AgyEmbeds !== "undefined" && AgyEmbeds) {
+      const hydratedMsgEl = Array.from(log.children).find((el) => el.getAttribute("data-msg-id") === assistantMsg.id);
+      if (hydratedMsgEl) AgyEmbeds.hydrateContainer(hydratedMsgEl);
+    }
+
     if (wasFollowing) {
       setAgyChatScrollTop(log, log.scrollHeight);
     } else {
@@ -6471,6 +6576,10 @@ function closeAgyImageModal() {
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     closeAgyImageModal();
+    if (typeof AgyEmbeds !== "undefined" && AgyEmbeds) {
+      AgyEmbeds.closeExpandModal();
+      AgyEmbeds.closeAppOutputPicker();
+    }
     if (agyUi.settingsOpen) closeAgySettings();
   }
 });
@@ -6750,6 +6859,9 @@ async function sendAgyChat() {
       "beforeend",
       renderAgyMessageHtml(userMsg, ctx.shortModel) + renderAgyMessageHtml(assistantMsg, ctx.shortModel)
     );
+    if (typeof AgyEmbeds !== "undefined" && AgyEmbeds) {
+      AgyEmbeds.hydrateContainer(log);
+    }
     agyUi.domKeys.chatLog = computeAgyChatKey(ctx);
   }
   updateAgyInPlace();
@@ -7424,36 +7536,114 @@ function startAgyVoice() {
 function syncAgyPushInputsFromInfo() {
   const push = (agyUi.info && agyUi.info.push) || {};
   const enabledEl = document.getElementById("agyPushEnabled");
-  const openOnTapEl = document.getElementById("agyPushOpenUrlOnTap");
-  const openTargetEl = document.getElementById("agyPushOpenTarget");
-  const topicEl = document.getElementById("agyPushTopic");
   const modeEl = document.getElementById("agyPushMode");
-  const serverEl = document.getElementById("agyPushServerUrl");
   const clickEl = document.getElementById("agyPushClickBaseUrl");
-  const pillEl = document.getElementById("agyPushPill");
   const statusEl = document.getElementById("agyPushStatus");
   if (enabledEl) enabledEl.checked = Boolean(push.enabled);
-  if (openOnTapEl) openOnTapEl.checked = Boolean(push.openUrlOnTap);
-  if (openTargetEl && document.activeElement !== openTargetEl) {
-    openTargetEl.value = push.openTarget === "browser" ? "browser" : "ios_app";
-  }
-  if (topicEl && document.activeElement !== topicEl) topicEl.value = push.topic || "";
   if (modeEl && document.activeElement !== modeEl) modeEl.value = push.mode === "attention" ? "attention" : "all";
-  if (serverEl && document.activeElement !== serverEl) serverEl.value = push.serverUrl || "https://ntfy.sh";
   if (clickEl && document.activeElement !== clickEl) {
     clickEl.value = typeof push.clickBaseUrl === "string"
       ? push.clickBaseUrl
       : (push.defaultClickBaseUrl || "http://pocket-cloud.local:8080");
   }
-  if (pillEl) {
-    const active = Boolean(push.enabled && push.topic);
-    pillEl.className = "pill " + (active ? "pill-green" : "pill-amber");
-    pillEl.textContent = active ? "On" : "Off";
-  }
   if (statusEl) {
     statusEl.textContent = agyUi.pushStatusMsg || "";
   }
+  syncAgyApnsUi();
   syncAgyWebPushUi();
+}
+
+function syncAgyApnsUi() {
+  const apns = (agyUi.info && agyUi.info.push && agyUi.info.push.apns) || null;
+  const pillEl = document.getElementById("agyApnsPill");
+  const metaEl = document.getElementById("agyApnsMeta");
+  const listEl = document.getElementById("agyApnsDevices");
+  const testBtn = document.getElementById("agyApnsTestBtn");
+  if (!pillEl && !metaEl && !listEl) return;
+
+  const ready = Boolean(apns && apns.ready);
+  const configured = Boolean(apns && apns.configured);
+  const count = Number((apns && apns.deviceCount) || 0);
+  if (pillEl) {
+    pillEl.className = "pill " + (ready ? "pill-green" : "pill-amber");
+    pillEl.textContent = ready ? "Ready" : configured ? "No Device" : "Needs Key";
+  }
+  if (metaEl) {
+    if (agyUi.apnsStatusMsg) {
+      metaEl.textContent = agyUi.apnsStatusMsg;
+    } else if (!apns) {
+      metaEl.textContent = "Checking APNs status...";
+    } else if (!configured) {
+      metaEl.textContent = "Add your Apple APNs .p8 key via clusterctl push setup --key-id <KEY_ID>.";
+    } else if (count === 0) {
+      metaEl.textContent = "APNs key ready (" + (apns.keyId || "configured") + "). Open Pocket Cloud iOS and allow notifications.";
+    } else {
+      metaEl.textContent = count + " registered iOS device" + (count === 1 ? "" : "s") + " (direct Apple HTTP/2 APNs).";
+    }
+  }
+  if (testBtn) {
+    testBtn.disabled = Boolean(agyUi.apnsBusy || !ready);
+  }
+  if (listEl) {
+    const devs = apns && Array.isArray(apns.devices) ? apns.devices : [];
+    if (!devs.length) {
+      listEl.innerHTML = "";
+    } else {
+      listEl.innerHTML = devs.map((d) => {
+        const envLabel = d.environment === "sandbox" ? "sandbox" : "prod";
+        const suffix = d.tokenSuffix ? "…" + d.tokenSuffix : "";
+        const metaParts = [envLabel, suffix, d.appVersion ? "v" + d.appVersion : ""].filter(Boolean).join(" · ");
+        return '<div class="agy-push-row">' +
+          '<span class="agy-push-hint">' + esc(d.label || "iPhone") + ' (' + esc(metaParts) + ')' +
+            (d.lastError ? ' — err: ' + esc(d.lastError) : '') +
+          '</span>' +
+          '<button type="button" class="btn-sm" data-device-id="' + esc(d.deviceId || "") + '" onclick="removeAgyApnsDevice(this.getAttribute(\'data-device-id\'))">Remove</button>' +
+        '</div>';
+      }).join("");
+    }
+  }
+}
+
+async function sendTestAgyApnsPush() {
+  if (agyUi.apnsBusy) return;
+  agyUi.apnsBusy = true;
+  agyUi.apnsStatusMsg = "";
+  syncAgyApnsUi();
+  try {
+    const data = await apiAuthFetch("/api/agy/push/apns/test", "POST", {});
+    if (data && data.ok) {
+      agyUi.apnsStatusMsg = "APNs test delivered to " + Number(data.sent || 1) + " device(s)!";
+      showToast("APNs test push sent", { tone: "ok" });
+    } else {
+      const firstErr = data && Array.isArray(data.results) && data.results[0] ? data.results[0].reason : "";
+      throw new Error(firstErr || (data && (data.error || data.reason)) || "APNs test failed");
+    }
+  } catch (e) {
+    agyUi.apnsStatusMsg = "APNs test failed: " + (e && e.message ? e.message : String(e));
+    showToast("APNs test failed: " + e.message, { tone: "error" });
+  } finally {
+    agyUi.apnsBusy = false;
+    syncAgyApnsUi();
+  }
+}
+
+async function removeAgyApnsDevice(deviceId) {
+  if (!deviceId || agyUi.apnsBusy) return;
+  agyUi.apnsBusy = true;
+  try {
+    await apiAuthFetch("/api/agy/push/apns/unregister", "POST", { deviceId });
+    const infoRes = await apiAuthFetch("/api/agy/notify", "GET");
+    if (infoRes && infoRes.push) {
+      agyUi.info = { ...(agyUi.info || {}), push: infoRes.push };
+    }
+    agyUi.apnsStatusMsg = "Removed registered iOS device.";
+    syncAgyApnsUi();
+  } catch (e) {
+    showToast("Remove failed: " + e.message, { tone: "error" });
+  } finally {
+    agyUi.apnsBusy = false;
+    syncAgyApnsUi();
+  }
 }
 
 function urlBase64ToUint8Array(base64String) {
@@ -7646,38 +7836,6 @@ function closeAgySettings() {
   updateAgyInPlace();
 }
 
-async function copyAgyPushTopic() {
-  const topicEl = document.getElementById("agyPushTopic");
-  const topic = String((topicEl && topicEl.value) || (agyUi.info && agyUi.info.push && agyUi.info.push.topic) || "").trim();
-  if (!topic) {
-    showToast("Generate or enter an ntfy topic first", { tone: "error" });
-    return;
-  }
-  const ok = await copyTextToClipboard(topic);
-  showToast(ok !== false ? "Copied ntfy topic: " + topic : topic, { tone: "ok" });
-}
-
-async function regenerateAgyPushTopic() {
-  if (agyUi.pushBusy) return;
-  agyUi.pushBusy = true;
-  try {
-    const data = await apiAuthFetch("/api/agy/notify", "POST", { generateTopic: true, enabled: true });
-    if (data && data.push) {
-      agyUi.info = { ...(agyUi.info || {}), push: data.push };
-      agyUi.pushStatusMsg = "Generated new topic. Subscribe to it in the ntfy iPhone app.";
-      const topicEl = document.getElementById("agyPushTopic");
-      if (topicEl) topicEl.value = data.push.topic || "";
-      syncAgyPushInputsFromInfo();
-      updateAgyInPlace();
-      showToast("Generated new ntfy topic", { tone: "ok" });
-    }
-  } catch (e) {
-    showToast("Topic update failed: " + e.message, { tone: "error" });
-  } finally {
-    agyUi.pushBusy = false;
-  }
-}
-
 async function switchAgyHarness(harnessId) {
   if (!harnessId || agyUi.harnessBusy) return;
   agyUi.harnessBusy = true;
@@ -7726,26 +7884,19 @@ async function saveAgyPushSettings() {
   if (agyUi.pushBusy) return;
   agyUi.pushBusy = true;
   const enabledEl = document.getElementById("agyPushEnabled");
-  const openOnTapEl = document.getElementById("agyPushOpenUrlOnTap");
-  const openTargetEl = document.getElementById("agyPushOpenTarget");
-  const topicEl = document.getElementById("agyPushTopic");
   const modeEl = document.getElementById("agyPushMode");
-  const serverEl = document.getElementById("agyPushServerUrl");
   const clickEl = document.getElementById("agyPushClickBaseUrl");
   try {
     const payload = {
       enabled: Boolean(enabledEl && enabledEl.checked),
-      openUrlOnTap: Boolean(openOnTapEl && openOnTapEl.checked),
-      openTarget: openTargetEl && openTargetEl.value === "browser" ? "browser" : "ios_app",
-      topic: topicEl ? topicEl.value.trim() : "",
+      provider: "apns",
       mode: modeEl ? modeEl.value : "all",
-      serverUrl: serverEl ? serverEl.value.trim() : "https://ntfy.sh",
       clickBaseUrl: clickEl ? clickEl.value.trim() : "",
     };
     const data = await apiAuthFetch("/api/agy/notify", "POST", payload);
     if (data && data.push) {
       agyUi.info = { ...(agyUi.info || {}), push: data.push };
-      agyUi.pushStatusMsg = data.push.enabled ? "iPhone push notifications saved." : "iPhone push notifications paused.";
+      agyUi.pushStatusMsg = data.push.enabled ? "iPhone push settings saved." : "iPhone push notifications paused.";
       syncAgyPushInputsFromInfo();
       updateAgyInPlace();
       showToast("iPhone push settings saved", { tone: "ok" });
@@ -7758,35 +7909,7 @@ async function saveAgyPushSettings() {
 }
 
 async function sendTestAgyPush() {
-  if (agyUi.pushBusy) return;
-  agyUi.pushBusy = true;
-  const topicEl = document.getElementById("agyPushTopic");
-  const serverEl = document.getElementById("agyPushServerUrl");
-  const clickEl = document.getElementById("agyPushClickBaseUrl");
-  const openOnTapEl = document.getElementById("agyPushOpenUrlOnTap");
-  const openTargetEl = document.getElementById("agyPushOpenTarget");
-  try {
-    const data = await apiAuthFetch("/api/agy/notify/test", "POST", {
-      topic: topicEl ? topicEl.value.trim() : "",
-      serverUrl: serverEl ? serverEl.value.trim() : "",
-      clickBaseUrl: clickEl ? clickEl.value.trim() : "",
-      openUrlOnTap: Boolean(openOnTapEl && openOnTapEl.checked),
-      openTarget: openTargetEl && openTargetEl.value === "browser" ? "browser" : "ios_app",
-    });
-    if (data && data.ok) {
-      agyUi.pushStatusMsg = data.webPush && data.webPush.sent > 0
-        ? "Test alert sent (ntfy + single-tab Web Push)!"
-        : "Test alert sent to your iPhone!";
-      syncAgyPushInputsFromInfo();
-      showToast("Sent test notification", { tone: "ok" });
-    } else {
-      throw new Error((data && data.error) || "Push failed");
-    }
-  } catch (e) {
-    showToast("Test push failed: " + e.message, { tone: "error" });
-  } finally {
-    agyUi.pushBusy = false;
-  }
+  return sendTestAgyApnsPush();
 }
 
 function useAgyQuickPrompt(txt) {
@@ -8054,6 +8177,9 @@ function renderAgyMessageHtml(m, shortModel) {
         }).join("") +
       "</div>";
     }
+    const userAutoEmbeds = (typeof AgyEmbeds !== "undefined" && AgyEmbeds && typeof AgyEmbeds.renderAutoEmbedsHtml === "function")
+      ? AgyEmbeds.renderAutoEmbedsHtml(m)
+      : "";
     return '<div class="agy-msg-row agy-msg-row-user"' + msgIdAttr + ">" +
       '<div class="agy-msg agy-msg-user">' +
         (m.via === "whisper"
@@ -8063,6 +8189,7 @@ function renderAgyMessageHtml(m, shortModel) {
             : "") +
         imgsHtml +
         (m.text ? '<div style="white-space:pre-wrap">' + esc(m.text) + "</div>" : "") +
+        (userAutoEmbeds ? '<div class="agy-embeds-strip-auto">' + userAutoEmbeds + "</div>" : "") +
       "</div>" +
       (m.text && m.id ? '<div class="agy-msg-actions"><button type="button" class="agy-action-btn" onclick="copyAgyMessage(\'' + safeId + '\', this)">Copy</button></div>' : "") +
     "</div>";
@@ -8079,6 +8206,9 @@ function renderAgyMessageHtml(m, shortModel) {
   const bodyInner = m.text
     ? formatAgyMarkdown(m.text, { streaming: isStreamingThis }) + (isStreamingThis ? '<span class="agy-cursor"></span>' : "")
     : (isStreamingThis ? '<span class="agy-stream-placeholder">Thinking&hellip;<span class="agy-cursor"></span></span>' : "");
+  const autoEmbedsHtml = !isStreamingThis && typeof AgyEmbeds !== "undefined" && AgyEmbeds && typeof AgyEmbeds.renderAutoEmbedsHtml === "function"
+    ? AgyEmbeds.renderAutoEmbedsHtml(m)
+    : "";
   const actionsHtml = !isStreamingThis && m.text && m.id
     ? '<div class="agy-msg-actions">' +
         '<button type="button" class="agy-action-btn" onclick="copyAgyMessage(\'' + safeId + '\', this)">Copy</button>' +
@@ -8094,6 +8224,7 @@ function renderAgyMessageHtml(m, shortModel) {
       thinkingHtml +
       toolsHtml +
       '<div class="agy-msg-content"' + (isStreamingThis ? ' id="agyStreamBody"' : "") + ">" + bodyInner + "</div>" +
+      (autoEmbedsHtml ? '<div class="agy-embeds-strip-auto">' + autoEmbedsHtml + "</div>" : "") +
       (m.error ? '<div class="small" style="color:#fca5a5;margin-top:8px">' + esc(m.error) + "</div>" : "") +
       actionsHtml +
     "</div>" +
@@ -9141,6 +9272,7 @@ function handleAgyPromptKeydown(event) {
 }
 
 const AGY_SVG_CAMERA = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>';
+const AGY_SVG_APPS = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>';
 const AGY_SVG_GLOBE = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>';
 const AGY_SVG_QUEUE = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>';
 const AGY_SVG_MIC = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>';
@@ -9331,6 +9463,9 @@ function renderAgyComposerHtml(ctx) {
         '<button type="button" id="agyAttachImgBtn" class="agy-tool-btn' + (hasImages ? " has-badge" : "") + '" onclick="document.getElementById(\'agyImageFileInput\').click()" title="Attach photo or take picture" aria-label="Attach photo">' +
           renderAgyAttachBtnInner() +
         '</button>' +
+        '<button type="button" id="agyAppOutputBtn" class="agy-tool-btn" onclick="if(typeof AgyEmbeds!==\'undefined\') AgyEmbeds.openAppOutputPicker()" title="Browse &amp; preview outputs from CAD Studio, Video Studio, Cel Sheets, Vision Lab, and all apps" aria-label="Open app outputs picker">' +
+          AGY_SVG_APPS + '<span class="agy-tool-label">Outputs</span>' +
+        '</button>' +
         '<button type="button" id="agyBrowserBtn" class="agy-tool-btn' + (agyUi.browserMode ? " is-active" : "") + '" onclick="toggleAgyBrowserMode()" aria-pressed="' + (agyUi.browserMode ? "true" : "false") + '" title="Run next turn with /browser pass-through" aria-label="Toggle /browser pass-through">' +
           AGY_SVG_GLOBE + '<span class="agy-tool-label">Browser</span>' +
         '</button>' +
@@ -9507,7 +9642,6 @@ function renderAgy() {
   };
 
   const pushCfg = (info && info.push) || {};
-  const pushActive = Boolean(pushCfg.enabled && pushCfg.topic);
   const settingsBar =
     '<div class="agy-settings-wrap' + (agyUi.settingsOpen ? " open" : "") + '" id="agySettingsWrap" onclick="if(event.target===this) closeAgySettings()">' +
       '<div class="agy-settings-sheet">' +
@@ -9526,33 +9660,14 @@ function renderAgy() {
         '</div>' +
         '<div class="agy-push-section">' +
           '<div class="agy-push-head">' +
-            '<span class="agy-push-title">iPhone Push (ntfy)</span>' +
-            '<span id="agyPushPill" class="pill ' + (pushActive ? "pill-green" : "pill-amber") + '">' + (pushActive ? "On" : "Off") + '</span>' +
+            '<span class="agy-push-title">iPhone Push (Pocket Cloud iOS / APNs)</span>' +
+            '<span id="agyApnsPill" class="pill pill-amber">Needs Key</span>' +
           '</div>' +
           '<label class="agy-push-toggle" for="agyPushEnabled">' +
             '<input type="checkbox" id="agyPushEnabled"' + (pushCfg.enabled ? " checked" : "") + '>' +
-            '<span>Enable iPhone push notifications (ntfy)</span>' +
-          '</label>' +
-          '<label class="agy-push-toggle" for="agyPushOpenUrlOnTap">' +
-            '<input type="checkbox" id="agyPushOpenUrlOnTap"' + (pushCfg.openUrlOnTap ? " checked" : "") + '>' +
-            '<span>Open automatically when tapping ntfy alert (best with Pocket Cloud iOS App — no extra browser tabs)</span>' +
+            '<span>Enable iPhone push notifications (APNs)</span>' +
           '</label>' +
           '<div class="agy-settings-grid">' +
-            '<div class="field">' +
-              '<label for="agyPushOpenTarget">Notification Tap Target</label>' +
-              '<select id="agyPushOpenTarget">' +
-                '<option value="ios_app"' + (pushCfg.openTarget !== "browser" ? " selected" : "") + '>Pocket Cloud iOS App (pocketcloud://)</option>' +
-                '<option value="browser"' + (pushCfg.openTarget === "browser" ? " selected" : "") + '>Web Browser (Chrome / Safari)</option>' +
-              '</select>' +
-            '</div>' +
-            '<div class="field">' +
-              '<label for="agyPushTopic">ntfy Topic</label>' +
-              '<div class="agy-push-row">' +
-                '<input type="text" id="agyPushTopic" value="' + esc(pushCfg.topic || "") + '" placeholder="pocket-cloud-agy-..." autocomplete="off">' +
-                '<button type="button" class="btn-sm" onclick="copyAgyPushTopic()">Copy</button>' +
-                '<button type="button" class="btn-sm" onclick="regenerateAgyPushTopic()">New</button>' +
-              '</div>' +
-            '</div>' +
             '<div class="field">' +
               '<label for="agyPushMode">Notify on</label>' +
               '<select id="agyPushMode">' +
@@ -9561,20 +9676,17 @@ function renderAgy() {
               '</select>' +
             '</div>' +
             '<div class="field">' +
-              '<label for="agyPushServerUrl">ntfy Server URL</label>' +
-              '<input type="url" id="agyPushServerUrl" value="' + esc(pushCfg.serverUrl || "https://ntfy.sh") + '" placeholder="https://ntfy.sh">' +
-            '</div>' +
-            '<div class="field">' +
-              '<label for="agyPushClickBaseUrl">Open URL on tap</label>' +
+              '<label for="agyPushClickBaseUrl">Base URL for deep links</label>' +
               '<input type="url" id="agyPushClickBaseUrl" value="' + esc(typeof pushCfg.clickBaseUrl === "string" ? pushCfg.clickBaseUrl : (pushCfg.defaultClickBaseUrl || "http://pocket-cloud.local:8080")) + '" placeholder="' + esc(pushCfg.defaultClickBaseUrl || "https://your-cluster.pocket-cloud.dev") + '">' +
             '</div>' +
           '</div>' +
+          '<div id="agyApnsDevices"></div>' +
           '<div class="agy-push-actions">' +
             '<button type="button" class="btn-sm btn-primary" onclick="saveAgyPushSettings()">Save</button>' +
-            '<button type="button" class="btn-sm btn-teal" onclick="sendTestAgyPush()">Send Test</button>' +
+            '<button type="button" class="btn-sm btn-teal" id="agyApnsTestBtn" onclick="sendTestAgyApnsPush()" disabled>Send Test Push</button>' +
             '<span class="agy-push-status" id="agyPushStatus">' + esc(agyUi.pushStatusMsg || "") + '</span>' +
           '</div>' +
-          '<div class="agy-push-hint">Install <strong>ntfy</strong> on your iPhone, tap <strong>+</strong>, paste the topic name above, and tap <strong>Subscribe</strong>.</div>' +
+          '<div class="agy-push-hint" id="agyApnsMeta">Checking APNs status...</div>' +
           '<div class="agy-webpush-box">' +
             '<div class="agy-push-head">' +
               '<span class="agy-push-title">Single-Tab Web Push (No Extra Tabs)</span>' +
@@ -9702,6 +9814,7 @@ function mountAgyView(containerEl) {
   const side = document.getElementById("agySidebarList");
   if (side && agyUi.scrollState.sidebar) side.scrollTop = agyUi.scrollState.sidebar;
   restoreAgyScrollBeforePaint();
+  if (typeof AgyEmbeds !== "undefined" && AgyEmbeds) AgyEmbeds.hydrateContainer(containerEl);
 }
 
 function updateAgyInPlace(opts = {}) {
@@ -9896,6 +10009,9 @@ function updateAgyInPlace(opts = {}) {
     agyUi.domKeys.chatLog = agyUi.subTab === "chat" ? computeAgyChatKey(ctx) : "";
     bindAgyScrollListeners();
     restoreAgyScrollBeforePaint(opts);
+    if (agyUi.subTab === "chat" && typeof AgyEmbeds !== "undefined" && AgyEmbeds) {
+      AgyEmbeds.hydrateContainer(pane);
+    }
     return;
   }
 
@@ -9963,6 +10079,7 @@ function updateAgyInPlace(opts = {}) {
     const prevDist = getAgyChatDistFromBottom(log);
     log.innerHTML = renderAgyChatLogInnerHtml(ctx);
     agyUi.domKeys.chatLog = chatKey;
+    if (typeof AgyEmbeds !== "undefined" && AgyEmbeds) AgyEmbeds.hydrateContainer(log);
     if (opts.scrollChatToBottom) {
       agyUi.autoFollow = true;
       agyUi.hasUnseenOutput = false;

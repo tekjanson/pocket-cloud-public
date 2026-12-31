@@ -21,6 +21,15 @@ function buildSemanticNodeText(node) {
     Array.isArray(attrs.bridgeAnchors) && attrs.bridgeAnchors.length
       ? `bridges:${attrs.bridgeAnchors.slice(0, 8).join("; ")}`
       : "",
+    attrs.capabilitySummary && attrs.capabilitySummary.oneLiner
+      ? `capability:${attrs.capabilitySummary.oneLiner}`
+      : "",
+    attrs.capabilitySummary && Array.isArray(attrs.capabilitySummary.providesPrimitives)
+      ? `provides:${attrs.capabilitySummary.providesPrimitives.join(" ")}`
+      : "",
+    attrs.capabilitySummary && Array.isArray(attrs.capabilitySummary.consumesNeeds)
+      ? `needs:${attrs.capabilitySummary.consumesNeeds.join(" ")}`
+      : "",
     attrs.summary || "",
     attrs.content ? String(attrs.content).slice(0, 400) : "",
   ]
@@ -228,6 +237,108 @@ async function embedGraphNodes(
 }
 
 /**
+ * Store split asymmetric nomic-embed-text vectors per Capability Card:
+ *   - `cap:provides:<ownerId>` (what this app/lib provides)
+ *   - `cap:needs:<ownerId>`    (what this app/lib consumes/needs)
+ * Hash-cached inside SQLite `embeddings` so unchanged cards skip re-embedding.
+ */
+async function embedCapabilityVectors(
+  store,
+  localAi,
+  { cards = [], vectorStore = null, model = "nomic-embed-text", force = false, concurrency = 4 } = {}
+) {
+  if (!localAi || typeof localAi.embed !== "function") {
+    return { ok: false, error: "Local AI client unavailable", embedded: 0, skipped: 0, failed: 0, totalVectors: 0 };
+  }
+  const vs =
+    vectorStore ||
+    createVectorStore(store && store.filePath ? store.filePath.replace(/\.json$/i, "") + ".vectors.json" : null, {
+      sqliteStore: (store && store._sqliteStore) || null,
+    });
+
+  const pending = [];
+  let skipped = 0;
+  for (const c of cards || []) {
+    if (!c || !c.ownerId) continue;
+    const providesText = [
+      c.displayName || c.ownerId,
+      c.oneLiner || "",
+      ...(c.providesPrimitives || []),
+      ...(c.transports || []),
+      ...(c.surfaces || []),
+      ...(c.artifactsProduced || []),
+      ...(c.coreCapabilities || []),
+    ]
+      .filter(Boolean)
+      .join(" | ")
+      .slice(0, 1200);
+    const needsText = [
+      c.displayName || c.ownerId,
+      "needs:",
+      ...(c.consumesNeeds || []),
+      ...(c.domains || []),
+      ...(c.constraints || []),
+    ]
+      .filter(Boolean)
+      .join(" | ")
+      .slice(0, 800);
+
+    for (const [key, text] of [
+      [`cap:provides:${c.ownerId}`, providesText],
+      [`cap:needs:${c.ownerId}`, needsText],
+    ]) {
+      const hash = hashText(text);
+      const existing = vs.getRecord(key);
+      if (!force && existing && existing.hash === hash && existing.model === model && Array.isArray(existing.vector)) {
+        skipped += 1;
+        continue;
+      }
+      pending.push({ key, text, hash });
+    }
+  }
+
+  const t0 = Date.now();
+  let embedded = 0;
+  let failed = 0;
+  let cursor = 0;
+  const workerCount = Math.min(Math.max(1, Number(concurrency) || 4), Math.max(1, pending.length));
+
+  async function worker() {
+    while (cursor < pending.length) {
+      const idx = cursor++;
+      const item = pending[idx];
+      try {
+        const res = await localAi.embed(item.text, { model });
+        if (res && res.ok && Array.isArray(res.vector)) {
+          vs.setRecord(item.key, { hash: item.hash, model: res.model || model, vector: res.vector });
+          embedded += 1;
+        } else {
+          failed += 1;
+        }
+      } catch {
+        failed += 1;
+      }
+    }
+  }
+
+  if (pending.length > 0) {
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    if (embedded > 0) vs.save();
+  }
+
+  return {
+    ok: failed === 0 || embedded > 0 || skipped > 0,
+    model,
+    cardCount: (cards || []).length,
+    embedded,
+    skipped,
+    failed,
+    totalVectors: vs.stats().count,
+    elapsedMs: Date.now() - t0,
+  };
+}
+
+/**
  * Compile privacy-scoped hybrid context combining FTS5, lexical matching, and sidecar vector cosine similarity.
  */
 async function semanticContextSearch(
@@ -347,6 +458,7 @@ module.exports = {
   buildSemanticNodeText,
   createVectorStore,
   embedGraphNodes,
+  embedCapabilityVectors,
   semanticContextSearch,
   adviseContradictions,
 };

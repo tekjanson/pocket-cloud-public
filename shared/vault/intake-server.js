@@ -144,6 +144,8 @@ async function startIntakeServer(opts = {}) {
   const category = String(opts.category || "Cluster").trim();
   const notes = String(opts.notes || "").trim();
   const reason = String(opts.reason || "").trim();
+  const mirrorLastPass = Boolean(opts.mirrorLastPass);
+  const lpFolder = String(opts.lpFolder || "").trim();
   const bindHost = String(opts.host || "0.0.0.0").trim();
   const listenPort = Number.isFinite(Number(opts.port)) ? Number(opts.port) : 0;
   const ttlMs = Math.max(5000, Number(opts.ttlMs) || 600000);
@@ -242,6 +244,8 @@ async function startIntakeServer(opts = {}) {
               url,
               category,
               notes,
+              mirrorLastPass,
+              lpFolder,
             });
           } catch (err) {
             state.status = "pending";
@@ -264,6 +268,7 @@ async function startIntakeServer(opts = {}) {
             site: saved.site,
             serviceId: saved.serviceId,
             encrypted: true,
+            lastpassMirrored: Boolean(saved.lastpass && saved.lastpass.ok),
           });
         }
       }

@@ -7,6 +7,7 @@ final class AppContainer: ObservableObject {
     let relayClient: PocketCloudRelayClient
     let appStore: ClusterAppStore
     let watchManager: WatchBridgeManager
+    let pushManager: PushNotificationManager
     let webBridge: WebBridge
 
     init() {
@@ -16,6 +17,7 @@ final class AppContainer: ObservableObject {
         let relayClient = PocketCloudRelayClient(config: config)
         let appStore = ClusterAppStore()
         let watchManager = WatchBridgeManager(relayClient: relayClient)
+        let pushManager = PushNotificationManager.shared
         let webBridge = WebBridge()
 
         self.config = config
@@ -24,7 +26,16 @@ final class AppContainer: ObservableObject {
         self.relayClient = relayClient
         self.appStore = appStore
         self.watchManager = watchManager
+        self.pushManager = pushManager
         self.webBridge = webBridge
+
+        pushManager.attach(
+            config: config,
+            relayClient: relayClient,
+            sessionStore: sessionStore,
+            audioManager: audioManager,
+            watchManager: watchManager
+        )
 
         // Wire JS -> Native callbacks
         webBridge.onSetCallAudioActive = { [weak audioManager] active, mode in
@@ -32,6 +43,15 @@ final class AppContainer: ObservableObject {
         }
         webBridge.onSetCallMuted = { [weak audioManager] muted in
             audioManager?.setCallMuted(muted)
+        }
+        webBridge.onPlayPcm = { [weak audioManager] data in
+            audioManager?.enqueuePlaybackPcm(data)
+        }
+        webBridge.onFlushPlayback = { [weak audioManager] in
+            audioManager?.flushPlayback()
+        }
+        webBridge.onEndOfTurnPlayback = { [weak audioManager] in
+            audioManager?.endOfTurnPlayback()
         }
         webBridge.onSendWatchFrame = { [weak watchManager] frame in
             watchManager?.sendRawFrame(frame)
@@ -41,8 +61,11 @@ final class AppContainer: ObservableObject {
                 BrowserLauncher.openInChrome(url)
             }
         }
-        webBridge.statusProvider = { [weak audioManager, weak watchManager, weak config] in
-            [
+        webBridge.statusProvider = { [weak audioManager, weak watchManager, weak pushManager, weak config] in
+            let audio: [String: Any] = audioManager?.statusPayload() ?? [:]
+            let watch: [String: Any] = watchManager?.statusPayload() ?? [:]
+            let push: [String: Any] = pushManager?.statusPayload() ?? [:]
+            let result: [String: Any] = [
                 "ok": true,
                 "native": true,
                 "portalBase": config?.activePortalBase ?? "",
@@ -50,9 +73,11 @@ final class AppContainer: ObservableObject {
                 "profileName": config?.activeProfile?.displayName ?? "",
                 "accountLabel": config?.activeProfile?.accountLabel ?? "",
                 "profileCount": config?.profiles.count ?? 0,
-                "audio": audioManager?.statusPayload() ?? [:],
-                "watch": watchManager?.statusPayload() ?? [:],
+                "audio": audio,
+                "watch": watch,
+                "push": push,
             ]
+            return result
         }
 
         // Wire Native -> JS callbacks
@@ -62,6 +87,15 @@ final class AppContainer: ObservableObject {
         audioManager.onRemoteCommand = { [weak webBridge] command in
             webBridge?.dispatchRemoteCommand(command)
         }
+        audioManager.onNativeDiag = { [weak webBridge] payload in
+            webBridge?.dispatchNativeDiag(payload)
+        }
+        audioManager.onCapturedAudioFrame = { [weak webBridge] rms, data in
+            webBridge?.dispatchAudioFrame(rms: rms, pcmData: data)
+        }
+        audioManager.onPlaybackStateChanged = { [weak webBridge] playing, bufferedMs, underruns in
+            webBridge?.dispatchPlaybackState(playing: playing, bufferedMs: bufferedMs, underruns: underruns)
+        }
         watchManager.onInboundFrame = { [weak webBridge] frame in
             webBridge?.dispatchWatchFrame(frame)
         }
@@ -70,6 +104,7 @@ final class AppContainer: ObservableObject {
 
 @main
 struct PocketCloudApp: App {
+    @UIApplicationDelegateAdaptor(PocketCloudAppDelegate.self) private var appDelegate
     @StateObject private var container = AppContainer()
     @Environment(\.scenePhase) private var scenePhase
 
@@ -82,6 +117,7 @@ struct PocketCloudApp: App {
                 relayClient: container.relayClient,
                 appStore: container.appStore,
                 watchManager: container.watchManager,
+                pushManager: container.pushManager,
                 webBridge: container.webBridge
             )
             .preferredColorScheme(.dark)
@@ -95,6 +131,8 @@ struct PocketCloudApp: App {
             .onChange(of: scenePhase) { phase in
                 if phase == .active {
                     container.watchManager.ensureConnectedIfNeeded()
+                    container.pushManager.refreshAuthorizationStatus()
+                    container.pushManager.syncRegistrationIfNeeded(force: false)
                 }
             }
         }
@@ -108,6 +146,7 @@ struct RootPortalView: View {
     let relayClient: PocketCloudRelayClient
     @ObservedObject var appStore: ClusterAppStore
     @ObservedObject var watchManager: WatchBridgeManager
+    @ObservedObject var pushManager: PushNotificationManager
     let webBridge: WebBridge
 
     @State private var showSwitcher = false
@@ -126,6 +165,7 @@ struct RootPortalView: View {
             if let pendingNav = config.pendingDeepLinkNavigation {
                 handlePendingDeepLinkNavigation(pendingNav)
             }
+            pushManager.refreshAuthorizationAndAutoRequestIfConfigured()
         }
         .onChange(of: config.pendingDeepLinkDraft) { pending in
             guard config.hasConfiguredProfile, let pending = pending else { return }
@@ -137,6 +177,7 @@ struct RootPortalView: View {
             handlePendingDeepLinkNavigation(pending)
         }
         .onChange(of: config.lastCookieSync) { _ in
+            pushManager.syncRegistrationIfNeeded(force: false)
             guard appStore.requiresSignIn, let profile = config.activeProfile else { return }
             Task {
                 await appStore.refresh(for: profile, using: relayClient)
@@ -241,6 +282,7 @@ struct RootPortalView: View {
                     audioManager: audioManager,
                     relayClient: relayClient,
                     watchManager: watchManager,
+                    pushManager: pushManager,
                     onSelectProfile: { target in
                         switchToProfile(target)
                     }
@@ -536,8 +578,12 @@ struct RootPortalView: View {
         case .call:
             sessionStore.selectedTab = .call
             if let target = nav.targetURL, config.isSameOrigin(url: target) {
-                sessionStore.callDeepLinkURL = target
-                sessionStore.reload(.call)
+                if !didSwitchProfile && webBridge.callWebView != nil {
+                    webBridge.dispatchDeepLink(tab: .call, sessionId: "", url: target.absoluteString)
+                } else {
+                    sessionStore.callDeepLinkURL = target
+                    sessionStore.reload(.call)
+                }
             }
         case .apps:
             let resolvedURL: URL? = {
@@ -569,5 +615,6 @@ struct RootPortalView: View {
         sessionStore.clearDeepLinkOverrides()
         config.selectProfile(target.id)
         sessionStore.reloadAll()
+        pushManager.syncRegistrationIfNeeded(force: true)
     }
 }

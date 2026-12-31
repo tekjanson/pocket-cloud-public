@@ -1,0 +1,14 @@
+{
+  "workflows": [
+    {
+      "id": "cel-sheet-sdk",
+      "user_intent": "Expose unified entry point for 12-frame cel sheet schema, compiler path, QA verifier path, and player",
+      "trigger": "cel_sheet.load_module",
+      "steps": [
+        "setup:load_schema_and_player_modules",
+        "transform:expose_compiler_verifier_restyler_redesigner_and_quality_grader_paths"
+      ],
+      "outcome": "Consistent shared cel-sheet factory SDK for CLI, games, and Video Studio"
+    }
+  ]
+}

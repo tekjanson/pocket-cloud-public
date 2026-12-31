@@ -8,6 +8,7 @@
     "exempt": [
       "**/test/**",
       "**/*.test.*",
+      "blink-drive-watch.test.js",
       "public/**",
       "**/public/**",
       "clusterctl.js",
@@ -129,7 +130,9 @@
       "severity": "error",
       "allow": [
         "**/test/**",
+        "*.test.*",
         "**/*.test.*",
+        "blink-drive-watch.test.js",
         "public/**",
         "**/public/**",
         "clusterctl.js",
@@ -191,6 +194,7 @@
       "severity": "error",
       "allow": [
         "**/test/**",
+        "*.test.*",
         "**/*.test.*",
         "public/**",
         "**/public/**"

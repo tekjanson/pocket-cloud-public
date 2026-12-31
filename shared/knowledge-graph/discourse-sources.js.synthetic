@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "knowledge-graph-discourse-sources",
+      "user_intent": "Collect multi-source discourse documents (including Waymark sheets, Drive docs, Video Studio scripts, agent outputs, and Blink the End book chapters) with vault/anti-echo filtering",
+      "trigger": "discourse:collect_sources",
+      "steps": [
+        "filter:exclude_vault_and_generated_context_docs",
+        "collect:read_local_dbs_and_split_blink_book_chapters",
+        "emit:tagged_docs_with_subgraph_domain_and_privacy"
+      ],
+      "outcome": "Balanced, privacy-safe discourse documents ready for GUMBridge extraction and sub-graph feathering"
+    }
+  ]
+}

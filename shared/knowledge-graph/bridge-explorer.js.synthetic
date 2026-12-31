@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "knowledge-graph-bridge-explorer",
+      "user_intent": "Pair capability cards asymmetrically using GUMBridge subtypes, validate against known breakthroughs, and synthesize grounded cross-app integration proposals",
+      "trigger": "combos:explore_or_benchmark",
+      "steps": [
+        "score:compute_asymmetric_complementarity_novelty_feasibility_and_seam_bonus",
+        "filter:enforce_anti_slop_grounding_gate_and_dismissal_penalties",
+        "persist:store_proposals_and_record_human_feedback"
+      ],
+      "outcome": "Calibrated, grounded cross-app bridge proposals validated by masked retrodiction"
+    }
+  ]
+}

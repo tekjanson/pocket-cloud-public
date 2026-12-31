@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "unified-height-scale",
+      "user_intent": "Anchor every sprite in the Knowledge Graph (heroes, creatures, enemies, mechs, canonical book world props, biome props) to one canonical heightM scale relative to hero-marcy (1.65m, 80 painted px at sc=1.0)",
+      "trigger": "height_scale.resolve",
+      "steps": [
+        "lookup:resolve_canonical_height_m_from_registry_or_family",
+        "map:convert_height_m_to_relative_scale_hit_radius_and_painted_px",
+        "sync:expose_height_metrics_across_kg_ontology_biome_vault_and_blink_renderers"
+      ],
+      "outcome": "Consistent real-world proportions across all sprites and props normalized to painted pixel height"
+    }
+  ]
+}

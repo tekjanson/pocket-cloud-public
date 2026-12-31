@@ -3,7 +3,7 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { execFile } = require("child_process");
+const { execFile, spawn } = require("child_process");
 
 const LPASS_FIELD_SEP = "\x1f";
 const LPASS_LS_FORMAT = [
@@ -153,6 +153,53 @@ function defaultExecFile(bin, args, options) {
   });
 }
 
+function defaultSpawnWithStdin(bin, args, options, stdinData = "") {
+  return new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let timedOut = false;
+
+    const child = spawn(bin, args, {
+      env: options.env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    const timer = options.timeout
+      ? setTimeout(() => {
+          timedOut = true;
+          try { child.kill("SIGTERM"); } catch {}
+        }, options.timeout)
+      : null;
+
+    const finish = (code, err = null) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      const finalErr = err || (timedOut ? Object.assign(new Error("Process timed out"), { killed: true }) : null);
+      resolve({
+        ok: !finalErr && code === 0,
+        exitCode: typeof code === "number" ? code : 1,
+        stdout,
+        stderr,
+        error: finalErr,
+      });
+    };
+
+    child.stdout.on("data", (c) => { stdout += String(c); });
+    child.stderr.on("data", (c) => { stderr += String(c); });
+    child.on("error", (err) => finish(1, err));
+    child.on("close", (code) => finish(code));
+
+    try {
+      if (stdinData !== undefined && stdinData !== null) {
+        child.stdin.write(String(stdinData));
+      }
+      child.stdin.end();
+    } catch {}
+  });
+}
+
 function normalizeSyncMode(sync) {
   const s = String(sync || "auto").trim().toLowerCase();
   return VALID_SYNC_MODES.has(s) ? s : "auto";
@@ -180,7 +227,7 @@ function classifyLpassError(res, actionLabel) {
 }
 
 /**
- * Create a read-only, non-interactive LastPass CLI (`lpass`) client.
+ * Create a non-interactive LastPass CLI (`lpass`) client with blind stdin-based writes.
  * Never exposes emails, usernames, session tokens, or passwords in metadata methods.
  */
 function createLastPassClient(opts = {}) {
@@ -189,6 +236,7 @@ function createLastPassClient(opts = {}) {
   const defaultSync = normalizeSyncMode(opts.sync);
   const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : 15000;
   const execFileFn = opts.execFileFn || defaultExecFile;
+  const spawnFn = opts.spawnFn || defaultSpawnWithStdin;
   const inferServiceId = typeof opts.inferServiceId === "function" ? opts.inferServiceId : null;
 
   function resolveBinary() {
@@ -212,6 +260,22 @@ function createLastPassClient(opts = {}) {
       timeout: timeoutMs,
       maxBuffer: 8 * 1024 * 1024,
     });
+    return { bin, ...res };
+  }
+
+  async function runLpassWithStdin(args, stdinData) {
+    const bin = resolveBinary();
+    if (!bin) {
+      throw Object.assign(
+        new Error("LastPass CLI (lpass) binary not found on PATH or ~/.local/bin/lpass"),
+        { statusCode: 503 }
+      );
+    }
+    const env = {
+      ...process.env,
+      LPASS_DISABLE_PINENTRY: "1",
+    };
+    const res = await spawnFn(bin, args, { env, timeout: timeoutMs }, stdinData);
     return { bin, ...res };
   }
 
@@ -285,9 +349,32 @@ function createLastPassClient(opts = {}) {
   }
 
   /**
-   * Runtime-only credential resolution via `lpass show --json -- <id>`.
+   * Search LastPass vault entries strictly by non-secret metadata fields.
+   * Never returns usernames or passwords.
    */
-  async function resolveSecret(query, callOpts = {}) {
+  async function searchEntries({ query = "", folder, sync } = {}) {
+    const entries = await listEntries({ folder, sync });
+    const q = String(query || "").trim().toLowerCase();
+    if (!q) return entries;
+    return entries.filter((e) => {
+      const hay = [
+        e.id || "",
+        e.site || "",
+        e.category || "",
+        e.url || "",
+        e.serviceId || "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  /**
+   * Resolve a single LastPass entry's LLM-safe metadata by strict priority order.
+   * Throws HTTP 409 with non-secret candidate list on ambiguous matches.
+   */
+  async function resolveEntryMetadata(query, callOpts = {}) {
     const rawQuery = String(query || "").trim();
     const q = rawQuery.toLowerCase();
     if (!q) {
@@ -296,21 +383,60 @@ function createLastPassClient(opts = {}) {
 
     const folder = callOpts.folder !== undefined ? String(callOpts.folder || "").trim() : defaultFolder;
     const sync = normalizeSyncMode(callOpts.sync !== undefined ? callOpts.sync : defaultSync);
+    const exact = Boolean(callOpts.exact);
     const entries = await listEntries({ folder, sync });
 
-    const match =
-      entries.find((e) => e.id && e.id.toLowerCase() === q) ||
-      entries.find((e) => e.serviceId && e.serviceId.toLowerCase() === q) ||
-      entries.find((e) => e.site.toLowerCase() === q) ||
-      entries.find((e) => e.site.toLowerCase().includes(q) || e.url.toLowerCase().includes(q));
-
-    if (!match) {
-      const scopeHint = folder ? ` within folder '${folder}'` : "";
-      throw Object.assign(
-        new Error(`No LastPass vault entry matching '${rawQuery}' found${scopeHint}`),
-        { statusCode: 404 }
+    const tiers = [
+      entries.filter((e) => e.id && e.id.toLowerCase() === q),
+      entries.filter((e) => {
+        if (!e.category) return false;
+        return `${e.category}/${e.site}`.toLowerCase() === q;
+      }),
+      entries.filter((e) => e.site.toLowerCase() === q),
+      entries.filter((e) => e.serviceId && e.serviceId.toLowerCase() === q),
+    ];
+    if (!exact) {
+      tiers.push(
+        entries.filter((e) => e.site.toLowerCase().includes(q) || (e.url && e.url.toLowerCase().includes(q)))
       );
     }
+
+    for (const matches of tiers) {
+      if (matches.length === 1) {
+        return matches[0];
+      }
+      if (matches.length > 1) {
+        const candidates = matches.map((m) => ({
+          id: m.id,
+          site: m.site,
+          category: m.category,
+          url: m.url,
+        }));
+        const summary = candidates
+          .map((c) => `${c.id} (${c.category ? `${c.category}/` : ""}${c.site})`)
+          .join(", ");
+        throw Object.assign(
+          new Error(`Ambiguous LastPass entry '${rawQuery}' matched ${matches.length} entries: ${summary}. Disambiguate by ID or folder/name.`),
+          { statusCode: 409, candidates }
+        );
+      }
+    }
+
+    const scopeHint = folder ? ` within folder '${folder}'` : "";
+    throw Object.assign(
+      new Error(`No LastPass vault entry matching '${rawQuery}' found${scopeHint}`),
+      { statusCode: 404 }
+    );
+  }
+
+  /**
+   * Runtime-only credential resolution via `lpass show --json -- <id>`.
+   */
+  async function resolveSecret(query, callOpts = {}) {
+    const rawQuery = String(query || "").trim();
+    const folder = callOpts.folder !== undefined ? String(callOpts.folder || "").trim() : defaultFolder;
+    const sync = normalizeSyncMode(callOpts.sync !== undefined ? callOpts.sync : defaultSync);
+    const match = await resolveEntryMetadata(rawQuery, { folder, sync, exact: Boolean(callOpts.exact) });
 
     const targetId = match.id || match.site;
     const res = await runLpass(["show", `--sync=${sync}`, "--color=never", "--json", "--", targetId]);
@@ -351,10 +477,156 @@ function createLastPassClient(opts = {}) {
     };
   }
 
+  /**
+   * Blindly create or update a LastPass entry via stdin pipes only (zero secrets in argv/returns).
+   */
+  async function upsertEntry({
+    id = "",
+    name = "",
+    folder = "",
+    username = "",
+    password = "",
+    url = "",
+    notes = "",
+    sync,
+  } = {}) {
+    const cleanId = String(id || "").trim();
+    const rawName = String(name || "").trim();
+    const cleanFolder = String(folder || "").trim().replace(/^\/+|\/+$/g, "");
+    const cleanUsername = String(username || "");
+    const cleanPassword = String(password || "");
+    const cleanUrl = String(url || "").trim();
+    const cleanNotes = String(notes || "");
+    const syncMode = normalizeSyncMode(sync !== undefined ? sync : defaultSync);
+
+    if (!cleanId && !rawName) {
+      throw Object.assign(new Error("LastPass upsertEntry requires id or name"), { statusCode: 400 });
+    }
+
+    const status = await getStatus();
+    if (!status.installed) {
+      throw Object.assign(new Error("LastPass CLI (lpass) is not installed"), { statusCode: 503 });
+    }
+    if (!status.loggedIn) {
+      throw Object.assign(
+        new Error("LastPass CLI is not logged in (run 'lpass login <email>' in your terminal)"),
+        { statusCode: 401 }
+      );
+    }
+
+    let fullName = rawName;
+    if (cleanFolder && rawName && !rawName.toLowerCase().startsWith(`${cleanFolder.toLowerCase()}/`)) {
+      fullName = `${cleanFolder}/${rawName}`;
+    }
+
+    const allEntries = await listEntries({ folder: "", sync: syncMode });
+    let existing = null;
+    if (cleanId) {
+      existing = allEntries.find((e) => e.id === cleanId) || null;
+    }
+    if (!existing && fullName) {
+      const targetFull = fullName.toLowerCase();
+      existing = allEntries.find((e) => {
+        const ef = e.category ? `${e.category}/${e.site}` : e.site;
+        return ef.toLowerCase() === targetFull;
+      }) || null;
+    }
+    if (!existing && cleanFolder && rawName) {
+      const nf = cleanFolder.toLowerCase();
+      const nn = rawName.toLowerCase();
+      existing = allEntries.find(
+        (e) => (e.category || "").toLowerCase() === nf && (e.site || "").toLowerCase() === nn
+      ) || null;
+    }
+
+    const editField = async (targetId, flag, val) => {
+      const payload = flag === "--notes" ? String(val) : `${String(val).replace(/[\r\n]+/g, " ")}\n`;
+      const res = await runLpassWithStdin(
+        ["edit", `--sync=${syncMode}`, "--non-interactive", "--color=never", flag, "--", targetId],
+        payload
+      );
+      if (!res.ok) {
+        throw Object.assign(
+          new Error(`LastPass CLI edit ${flag} failed (exit ${res.exitCode})`),
+          { statusCode: 502 }
+        );
+      }
+    };
+
+    const sanitizeReturn = (created, targetId, siteLabel, catLabel, urlLabel) => ({
+      ok: true,
+      created,
+      id: String(targetId || ""),
+      site: String(siteLabel || ""),
+      category: String(catLabel || ""),
+      url: String(urlLabel || ""),
+      hasUsername: Boolean(cleanUsername),
+      hasPassword: Boolean(cleanPassword),
+      source: "lastpass",
+    });
+
+    if (existing) {
+      if (cleanPassword) await editField(existing.id, "--password", cleanPassword);
+      if (cleanUsername) await editField(existing.id, "--username", cleanUsername);
+      if (cleanUrl) await editField(existing.id, "--url", cleanUrl);
+      if (cleanNotes) await editField(existing.id, "--notes", cleanNotes);
+      return sanitizeReturn(false, existing.id, existing.site, existing.category || cleanFolder, cleanUrl || existing.url);
+    }
+
+    const templateLines = [
+      `URL: ${cleanUrl.replace(/[\r\n]+/g, " ")}`,
+      `Username: ${cleanUsername.replace(/[\r\n]+/g, " ")}`,
+      `Password: ${cleanPassword.replace(/[\r\n]+/g, "")}`,
+      `Notes: ${cleanNotes}`,
+    ];
+    let createdRes = await runLpassWithStdin(
+      ["add", `--sync=${syncMode}`, "--non-interactive", "--color=never", "--", fullName],
+      templateLines.join("\n") + "\n"
+    );
+
+    let usedFieldFallback = false;
+    if (!createdRes.ok) {
+      usedFieldFallback = true;
+      createdRes = await runLpassWithStdin(
+        ["add", `--sync=${syncMode}`, "--non-interactive", "--color=never", "--password", "--", fullName],
+        `${cleanPassword.replace(/[\r\n]+/g, "")}\n`
+      );
+      if (!createdRes.ok) {
+        throw Object.assign(
+          new Error(`LastPass CLI add failed (exit ${createdRes.exitCode})`),
+          { statusCode: 502 }
+        );
+      }
+    }
+
+    let createdId = "";
+    const afterEntries = await listEntries({ folder: "", sync: syncMode }).catch(() => []);
+    const targetFull = fullName.toLowerCase();
+    const matched = afterEntries.find((e) => {
+      const ef = e.category ? `${e.category}/${e.site}` : e.site;
+      return ef.toLowerCase() === targetFull;
+    }) || afterEntries.find((e) => e.site.toLowerCase() === rawName.toLowerCase());
+    if (matched) createdId = matched.id;
+
+    if (usedFieldFallback) {
+      const targetRef = createdId || fullName;
+      if (cleanUsername) await editField(targetRef, "--username", cleanUsername);
+      if (cleanUrl) await editField(targetRef, "--url", cleanUrl);
+      if (cleanNotes) await editField(targetRef, "--notes", cleanNotes);
+    }
+
+    const siteDisplay = matched ? matched.site : rawName.includes("/") ? rawName.split("/").pop() : rawName;
+    const catDisplay = matched ? matched.category : cleanFolder;
+    return sanitizeReturn(true, createdId, siteDisplay, catDisplay, cleanUrl);
+  }
+
   return {
     getStatus,
     listEntries,
+    searchEntries,
+    resolveEntryMetadata,
     resolveSecret,
+    upsertEntry,
   };
 }
 

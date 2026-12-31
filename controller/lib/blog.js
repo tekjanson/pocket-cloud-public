@@ -219,7 +219,9 @@ function buildLaunchKit(post, { excerpt = "", siteOrigin = DEFAULT_SITE_ORIGIN, 
   const url = post.canonicalUrl || (post.docId ? canonicalPostUrl(sheetId, post.docId, siteOrigin) : "");
   const rssUrl = `${String(siteOrigin).replace(/\/+$/, "")}/waymark/public/${encodeURIComponent(sheetId)}/rss.xml`;
   const enriched = { ...post, url };
-  const shareLinks = buildLaunchShareLinks(enriched);
+  let siteDomain = "example.com";
+  try { siteDomain = new URL(url || siteOrigin).hostname; } catch { /* ignore */ }
+  const shareLinks = buildLaunchShareLinks(enriched, siteDomain);
   const markdown = buildLaunchKitMarkdown(enriched, { excerpt, blogRssUrl: rssUrl });
   return {
     title: post.title,
@@ -888,6 +890,14 @@ function parseBlogCliFlags(args) {
   return { positional, flags };
 }
 
+function resolveCliSiteOrigin(flags = {}, env = process.env, configPath = undefined) {
+  if (flags["--site-origin"]) return String(flags["--site-origin"]).trim().replace(/\/+$/, "");
+  if (env && env.SITE_ORIGIN) return String(env.SITE_ORIGIN).trim().replace(/\/+$/, "");
+  const cfgOrigin = loadBlogConfig(configPath).siteOrigin;
+  if (cfgOrigin) return String(cfgOrigin).trim().replace(/\/+$/, "");
+  return DEFAULT_SITE_ORIGIN;
+}
+
 /**
  * CLI handler for `clusterctl blog [list|publish|promote]`.
  * @param {string[]} rest
@@ -898,7 +908,7 @@ async function handleBlogCommand(rest = []) {
   const asJson = Boolean(flags["--json"]);
   const sheetId = flags["--sheet-id"] || DEFAULT_BLOG_SHEET_ID;
   const socialSheetId = flags["--social-sheet-id"] || DEFAULT_SOCIAL_SHEET_ID;
-  const siteOrigin = flags["--site-origin"] || DEFAULT_SITE_ORIGIN;
+  const siteOrigin = resolveCliSiteOrigin(flags, process.env);
   const sitePulseUrl = flags["--site-pulse-url"] || DEFAULT_SITE_PULSE_URL;
 
   if (sub === "list") {
@@ -1155,6 +1165,7 @@ module.exports = {
   DEFAULT_SITE_ORIGIN,
   DEFAULT_SITE_PULSE_URL,
   DEFAULT_KIT_DIR,
+  resolveCliSiteOrigin,
   extractDocId,
   isPublishedStatus,
   slugify,

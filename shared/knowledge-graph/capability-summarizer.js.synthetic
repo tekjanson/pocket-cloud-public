@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "knowledge-graph-capability-summarizer",
+      "user_intent": "Compress apps, shared libs, and integrations into uniform Layer-1 structural fact cards, Layer-2 provides/needs capability cards, and a Layer-3 capability atlas",
+      "trigger": "capabilities:build",
+      "steps": [
+        "extract:collect_transports_routes_mqtt_and_exports_deterministically",
+        "compress:build_uniform_provides_needs_card_with_grounding_check",
+        "persist:cache_by_evidence_hash_and_emit_atlas"
+      ],
+      "outcome": "Comparable, non-lossy capability cards indexed in SQLite and split embeddings"
+    }
+  ]
+}

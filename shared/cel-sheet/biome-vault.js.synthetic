@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "biome-vault-analyzer",
+      "user_intent": "Catalog cross-studio biomes shared by Blink the End and Video Studio, infer biome assignments for world prop and parallax packs, and identify biome prop coverage gaps",
+      "trigger": "biome_vault.analyze",
+      "steps": [
+        "setup:load_six_canonical_biomes_and_palette_tokens",
+        "scan:index_prop_and_biome_cel_packs_from_store_root",
+        "emit:return_biomes_world_props_and_biome_gaps"
+      ],
+      "outcome": "Queryable biome and world prop inventory linked into the Knowledge Graph and Blink A/B Vault"
+    }
+  ]
+}

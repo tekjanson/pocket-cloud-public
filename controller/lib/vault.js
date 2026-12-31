@@ -103,6 +103,39 @@ function formatLastPassSummary(lp = {}) {
   return parts.join(" | ");
 }
 
+function printLastPassSearchTable(entries) {
+  if (!entries.length) {
+    console.log("  (no matching LastPass entries found)");
+    return;
+  }
+  console.log("  ID                   Folder               Site                      User?  URL");
+  console.log("  -------------------  -------------------  ------------------------  -----  --------------------------------");
+  for (const e of entries) {
+    console.log(
+      `  ${String(e.id || "-").slice(0, 19).padEnd(19)}  ${String(e.category || "-").slice(0, 19).padEnd(19)}  ${String(e.site || "-").slice(0, 24).padEnd(24)}  ${(e.hasUsername ? "yes" : "no").padEnd(5)}  ${String(e.url || "").slice(0, 48)}`
+    );
+  }
+}
+
+function collectPositionalArgs(args = [], valueFlags = []) {
+  const out = [];
+  const valSet = new Set(valueFlags);
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === "--") {
+      out.push(...args.slice(i + 1));
+      break;
+    }
+    if (valSet.has(a)) {
+      i += 1;
+      continue;
+    }
+    if (a.startsWith("--")) continue;
+    out.push(a);
+  }
+  return out;
+}
+
 function parseSourceFlag(args) {
   const raw = parseFlag(args, "--source");
   if (!raw) return "auto";
@@ -252,7 +285,108 @@ async function handleSecretsCommand(args = []) {
       return;
     }
 
-    throw new Error(`Unknown secrets lastpass action '${action}' (expected status|enable|disable)`);
+    if (action === "search") {
+      const folder = parseFlag(actionArgs, "--folder");
+      const pos = collectPositionalArgs(actionArgs, ["--folder", "--sync"]);
+      const query = pos.join(" ").trim();
+      const entries = await vault.searchLastPassEntries({
+        query,
+        folder: folder !== null ? folder : undefined,
+      });
+      if (asJson) {
+        console.log(JSON.stringify({ ok: true, count: entries.length, entries }, null, 2));
+        return;
+      }
+      printLastPassSearchTable(entries);
+      return;
+    }
+
+    throw new Error(`Unknown secrets lastpass action '${action}' (expected status|enable|disable|search)`);
+  }
+
+  if (sub === "pull-lastpass" || sub === "import-lastpass" || sub === "bridge") {
+    const queries = collectPositionalArgs(rest, ["--site", "--service", "--category", "--folder", "--notes", "--sync"]);
+    if (queries.length === 0) {
+      throw new Error(
+        "Usage: clusterctl secrets pull-lastpass <id-or-name...> [--site <label>] [--service <id>] [--category <cat>] [--folder <f>] [--notes <n>] [--dry-run] [--no-overwrite] [--json]"
+      );
+    }
+    const siteOverride = parseFlag(rest, "--site");
+    const serviceOverride = parseFlag(rest, "--service");
+    const categoryOverride = parseFlag(rest, "--category") || "";
+    const folderOverride = parseFlag(rest, "--folder") || "";
+    const notesOverride = parseFlag(rest, "--notes") || "";
+    const syncOverride = parseFlag(rest, "--sync") || undefined;
+    const dryRun = rest.includes("--dry-run");
+    const overwrite = !rest.includes("--no-overwrite");
+
+    if ((siteOverride || serviceOverride) && queries.length > 1) {
+      throw new Error("Do not combine --site or --service with multiple LastPass queries in a single call.");
+    }
+
+    const specs = queries.map((q) => ({
+      query: q,
+      ...(siteOverride ? { site: siteOverride } : {}),
+      ...(serviceOverride ? { serviceId: serviceOverride } : {}),
+      ...(categoryOverride ? { category: categoryOverride } : {}),
+      ...(folderOverride ? { folder: folderOverride } : {}),
+      ...(notesOverride ? { notes: notesOverride } : {}),
+    }));
+
+    const result = await vault.importFromLastPass(specs, {
+      folder: folderOverride,
+      category: categoryOverride,
+      sync: syncOverride,
+      dryRun,
+      overwrite,
+    });
+    if (asJson) {
+      console.log(JSON.stringify(result, null, 2));
+      if (!result.ok) process.exitCode = 1;
+      return;
+    }
+    console.log(`Blind LastPass -> Waymark Vault ${dryRun ? "(dry-run)" : "transfer"}: imported=${result.imported.length}, skipped=${result.skipped.length}, errors=${result.errors.length}`);
+    for (const item of result.imported) {
+      console.log(
+        `  - ${dryRun ? "[DRY]" : `[row ${item.rowNumber}]`} ${item.site} (lpId=${item.matchedId}, service=${item.serviceId || "-"}, cat=${item.category || "-"})`
+      );
+    }
+    for (const sk of result.skipped) {
+      console.log(`  - [SKIP:${sk.reason}] ${sk.site || sk.query} (lpId=${sk.matchedId || "-"})`);
+    }
+    for (const er of result.errors) {
+      console.error(`  - [ERR] ${er.query}: ${er.error}`);
+    }
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (sub === "push-lastpass" || sub === "export-lastpass") {
+    const queries = collectPositionalArgs(rest, ["--lp-folder", "--sync"]);
+    if (queries.length === 0) {
+      throw new Error("Usage: clusterctl secrets push-lastpass <site-or-service...> [--lp-folder <f>] [--dry-run] [--json]");
+    }
+    const lpFolder = parseFlag(rest, "--lp-folder") || "Social";
+    const syncOverride = parseFlag(rest, "--sync") || undefined;
+    const dryRun = rest.includes("--dry-run");
+
+    const result = await vault.exportToLastPass(queries, { lpFolder, sync: syncOverride, dryRun });
+    if (asJson) {
+      console.log(JSON.stringify(result, null, 2));
+      if (!result.ok) process.exitCode = 1;
+      return;
+    }
+    console.log(`Blind Waymark Vault -> LastPass ${dryRun ? "(dry-run)" : "transfer"}: exported=${result.exported.length}, errors=${result.errors.length}`);
+    for (const item of result.exported) {
+      console.log(
+        `  - ${dryRun ? "[DRY]" : item.created ? "[CREATED]" : "[UPDATED]"} ${item.category ? `${item.category}/` : ""}${item.site}${item.id ? ` (id=${item.id})` : ""}`
+      );
+    }
+    for (const er of result.errors) {
+      console.error(`  - [ERR] ${er.query}: ${er.error}`);
+    }
+    if (!result.ok) process.exitCode = 1;
+    return;
   }
 
   if (sub === "init") {
@@ -340,9 +474,11 @@ async function handleSecretsCommand(args = []) {
     const url = parseFlag(rest, "--url") || "";
     const category = parseFlag(rest, "--category") || "Cluster";
     const notes = parseFlag(rest, "--notes") || "";
+    const mirrorLastPass = rest.includes("--also-lastpass");
+    const lpFolder = parseFlag(rest, "--lp-folder") || "";
     if (!site && !serviceId) {
       throw new Error(
-        "Usage: clusterctl secrets set --site <name> [--service <id>] [--username <u>] [--url <url>] [--category <cat>] [--notes <notes>]"
+        "Usage: clusterctl secrets set --site <name> [--service <id>] [--username <u>] [--url <url>] [--category <cat>] [--notes <notes>] [--also-lastpass] [--lp-folder <f>]"
       );
     }
     const nonFlagArgs = rest.filter((a, i) => {
@@ -354,11 +490,26 @@ async function handleSecretsCommand(args = []) {
       throw new Error("Do not pass passwords on the command line; pipe via stdin or enter at the hidden prompt.");
     }
     const password = await readPassphraseHidden("Enter secret/password (input hidden): ");
-    const res = await vault.setSecretEntry({ site: site || serviceId, serviceId, username, password, url, category, notes });
+    const res = await vault.setSecretEntry({
+      site: site || serviceId,
+      serviceId,
+      username,
+      password,
+      url,
+      category,
+      notes,
+      mirrorLastPass,
+      lpFolder,
+    });
     if (asJson) {
       console.log(JSON.stringify({ ok: true, ...res }, null, 2));
     } else {
-      console.log(`Saved encrypted entry (row ${res.rowNumber}): ${res.site} [service=${res.serviceId || "-"}]`);
+      const lpNote = res.lastpass
+        ? res.lastpass.ok
+          ? ` | LastPass=${res.lastpass.created ? "created" : "updated"}`
+          : ` | LastPass=skipped (${res.lastpass.error})`
+        : "";
+      console.log(`Saved encrypted entry (row ${res.rowNumber}): ${res.site} [service=${res.serviceId || "-"}]${lpNote}`);
     }
     return;
   }
@@ -374,9 +525,11 @@ async function handleSecretsCommand(args = []) {
     const ttlSecRaw = parseFlag(rest, "--ttl-sec");
     const portRaw = parseFlag(rest, "--port");
     const shouldOpen = rest.includes("--open");
+    const mirrorLastPass = rest.includes("--also-lastpass");
+    const lpFolder = parseFlag(rest, "--lp-folder") || "";
     if (!site && !serviceId) {
       throw new Error(
-        "Usage: clusterctl secrets request --site <name> [--service <id>] [--username <u>] [--url <url>] [--category <cat>] [--notes <notes>] [--reason \"...\"] [--ttl-sec 600] [--port 0] [--open] [--json]"
+        "Usage: clusterctl secrets request --site <name> [--service <id>] [--username <u>] [--url <url>] [--category <cat>] [--notes <notes>] [--reason \"...\"] [--also-lastpass] [--lp-folder <f>] [--ttl-sec 600] [--port 0] [--open] [--json]"
       );
     }
     const ttlMs = ttlSecRaw ? Math.max(5000, (parseInt(ttlSecRaw, 10) || 600) * 1000) : 600000;
@@ -393,6 +546,8 @@ async function handleSecretsCommand(args = []) {
       reason,
       port,
       ttlMs,
+      mirrorLastPass,
+      lpFolder,
     });
 
     const onSignal = () => {
@@ -579,7 +734,7 @@ async function handleSecretsCommand(args = []) {
   }
 
   throw new Error(
-    `Unknown secrets subcommand '${sub}' (expected status|list|lastpass|init|set-key|set|request|encrypt-sheet|sync|add-placeholder|sudo|run)`
+    `Unknown secrets subcommand '${sub}' (expected status|list|lastpass|pull-lastpass|push-lastpass|init|set-key|set|request|encrypt-sheet|sync|add-placeholder|sudo|run)`
   );
 }
 

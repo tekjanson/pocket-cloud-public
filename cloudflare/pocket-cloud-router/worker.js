@@ -1169,6 +1169,36 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
     return await handleAdminInvites(request, env, p);
   }
 
+  if (p === "/robots.txt" && (method === "GET" || method === "HEAD")) {
+    const body = "User-agent: *\nAllow: /\n";
+    return new Response(method === "HEAD" ? null : body, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "public, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+      },
+    });
+  }
+
+  if (p === "/.well-known/security.txt" && (method === "GET" || method === "HEAD")) {
+    const body =
+      `Contact: https://github.com/tekjanson/pocket-cloud-public/security\n` +
+      `Policy: https://github.com/tekjanson/pocket-cloud-public/blob/main/SECURITY.md\n` +
+      `Canonical: https://${domain}/.well-known/security.txt\n` +
+      `Expires: 2028-12-31T00:00:00.000Z\n`;
+    return new Response(method === "HEAD" ? null : body, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "public, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+        "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+      },
+    });
+  }
+
   if (p === "/favicon.ico" && (method === "GET" || method === "HEAD")) {
     const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#080d16"/><rect x="4" y="4" width="24" height="24" rx="5" fill="#101827" stroke="#3b82f6" stroke-width="2"/><path d="M11 22V10h6a4 4 0 0 1 0 8h-3v4h-3zm3-7h3a1.5 1.5 0 0 0 0-3h-3v3z" fill="#60a5fa"/></svg>';
     return new Response(method === "HEAD" ? null : svg, {

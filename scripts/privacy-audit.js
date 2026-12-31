@@ -68,6 +68,7 @@ const SECRET_REGEX_RULES = [
 const PLACEHOLDER_VALUE_RE = /^(?:YOUR_|<[^>]+>|example|changeme|placeholder|test|dummy|fake|redacted|\*{4,})/i;
 
 const ALLOWED_PRIVATE_IPS = new Set([
+  "10.0.0.1",
   "192.168.1.254",
   "192.168.80.1",
   "192.168.4.1",

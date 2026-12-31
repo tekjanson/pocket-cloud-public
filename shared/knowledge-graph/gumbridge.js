@@ -1,6 +1,130 @@
 "use strict";
 
+const { spawn } = require("child_process");
+const os = require("os");
 const { GUMBRIDGE_SUBTYPES, slugify } = require("./schema");
+const { inferDomain } = require("./discourse-store");
+
+function resolveCheapAgyModel(override = null) {
+  if (override && String(override).trim()) return String(override).trim();
+  try {
+    const harness = require("../agent-harness");
+    if (harness && typeof harness.resolveModelTier === "function") {
+      return harness.resolveModelTier("fast") || "gemini-helium-low";
+    }
+  } catch {}
+  return "gemini-helium-low";
+}
+
+/**
+ * Create a lightweight JSON extractor powered by the fast/cheap AGY model tier
+ * (default: gemini-helium-low via shared/agent-harness). Fails gracefully without throwing.
+ */
+function createAgyJsonExtractor({ model = null, timeoutMs = 45000, harness = null } = {}) {
+  const resolvedModel = resolveCheapAgyModel(model);
+  let harnessMod = null;
+  let driver = null;
+  try {
+    harnessMod = require("../agent-harness");
+    driver = harnessMod.resolveDriver(harness);
+  } catch {
+    driver = null;
+  }
+
+  function resolveBin() {
+    if (!driver || typeof driver.resolveBinary !== "function") return null;
+    try {
+      return driver.resolveBinary({ homeDir: os.homedir() });
+    } catch {
+      return null;
+    }
+  }
+
+  function available() {
+    return Boolean(resolveBin());
+  }
+
+  async function extractJson({ system = "", prompt = "", jsonSchema = null, timeoutMs: callTimeout = null } = {}) {
+    const resolved = resolveBin();
+    if (!resolved) {
+      return { ok: false, data: null, error: "AGY CLI unavailable", model: resolvedModel };
+    }
+    const combinedPrompt = system ? `${system}\n\n${prompt}` : String(prompt || "");
+    const built = typeof driver.buildJsonPromptArgs === "function"
+      ? driver.buildJsonPromptArgs({ prompt: combinedPrompt, model: resolvedModel, jsonSchema, effort: null, mode: "plan" })
+      : { args: driver.buildChatArgs({ prompt: combinedPrompt, model: resolvedModel, mode: "plan" }), cleanup: null };
+    const args = Array.isArray(built) ? built : built.args;
+    const cleanup = built && typeof built.cleanup === "function" ? built.cleanup : null;
+    const effectiveTimeout = Math.max(5000, Number(callTimeout) || Number(timeoutMs) || 45000);
+
+    return new Promise((resolve) => {
+      const childEnv = typeof driver.buildChildEnv === "function"
+        ? { ...driver.buildChildEnv({ homeDir: os.homedir() }), POCKET_CLOUD_SUPPRESS_PUSH: "1" }
+        : { ...process.env, POCKET_CLOUD_AGY: "1", POCKET_CLOUD_HARNESS: driver.id, POCKET_CLOUD_SUPPRESS_PUSH: "1" };
+
+      const child = spawn(resolved.bin, args, {
+        cwd: os.tmpdir(),
+        stdio: ["ignore", "pipe", "pipe"],
+        shell: Boolean(resolved.useShell),
+        env: childEnv,
+      });
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const finish = (payload) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (cleanup) {
+          try { cleanup(); } catch {}
+        }
+        resolve(payload);
+      };
+      const timer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch {}
+        finish({ ok: false, data: null, error: `AGY extractor timeout (${effectiveTimeout}ms)`, model: resolvedModel });
+      }, effectiveTimeout);
+      if (typeof timer.unref === "function") timer.unref();
+
+      child.stdout.on("data", (d) => { stdout += d.toString("utf8"); });
+      child.stderr.on("data", (d) => { stderr = (stderr + d.toString("utf8")).slice(-600); });
+      child.on("error", (err) => {
+        finish({ ok: false, data: null, error: (err && err.message) || "AGY spawn error", model: resolvedModel });
+      });
+      child.on("close", (code) => {
+        let parsedData = null;
+        let parseErr = null;
+        try {
+          if (typeof driver.parseJsonPromptOutput === "function") {
+            const p = driver.parseJsonPromptOutput(stdout);
+            parsedData = p && p.data;
+            parseErr = p && p.error;
+          } else if (harnessMod && typeof harnessMod.parseJsonLoose === "function") {
+            parsedData = harnessMod.parseJsonLoose(stdout);
+          }
+        } catch (err) {
+          parseErr = err && err.message;
+        }
+        if (code === 0 && parsedData && typeof parsedData === "object") {
+          finish({ ok: true, data: parsedData, model: resolvedModel, harness: driver.id });
+        } else {
+          finish({
+            ok: false,
+            data: null,
+            error: parseErr || stderr.trim() || `AGY exited ${code}`,
+            model: resolvedModel,
+          });
+        }
+      });
+    });
+  }
+
+  return {
+    model: resolvedModel,
+    available,
+    extractJson,
+  };
+}
 
 const GUMBRIDGE_TAXONOMY = Object.freeze([
   {
@@ -424,14 +548,19 @@ function violatesNegativeRule(antecedent, anaphor, fullText, anteSpan, anaSpan) 
 }
 
 function buildExtractionSystemPrompt() {
-  const taxLines = GUMBRIDGE_TAXONOMY.map((t) => `- ${t.id}: ${t.example}`).join("\n");
+  const taxLines = GUMBRIDGE_TAXONOMY.map((t) => `- ${t.id}: ${t.description} (${t.example})`).join("\n");
   return [
     "Extract salient entities and GUMBridge bridging pairs from text.",
-    "A bridging pair links an EARLIER 'antecedent' phrase to a LATER non-identical 'anaphor' phrase whose meaning depends on it.",
-    "Subtypes:",
+    "A bridging pair links an EARLIER exact 'antecedent' substring from the text to a LATER non-identical exact 'anaphor' substring whose meaning depends on it.",
+    "Aim for broad subtype coverage across ALL 11 GUMBridge subtypes when genuinely supported by the text:",
     taxLines,
-    "Skip identical coreference, 'X of Y' contained phrases, generics, and explicit possessives ('his X').",
-    'Return JSON only: {"entities":[{"label":"phrase","type":"person|place|object|abstract|event|time","infstat":"new|giv|acc"}],"bridges":[{"antecedent":"earlier phrase","anaphor":"later phrase","subtypes":["entity-associative"],"confidence":0.85,"rationale":"short reason","resolvedDate":null}]}',
+    "STRICT NEGATIVE RULES:",
+    "1. Skip identical coreference (same entity repeated).",
+    "2. Skip 'X of Y' bridging-contained phrases.",
+    "3. Skip generics/world-knowledge without an explicit prior antecedent substring in the text.",
+    "4. Skip explicit possessives ('his X', 'her X', 'their X', 'its X', 'my X', 'our X').",
+    "5. Both antecedent and anaphor MUST appear verbatim in the text, with antecedent appearing BEFORE anaphor.",
+    'Return ONLY valid JSON (no markdown fences): {"entities":[{"label":"exact phrase","type":"person|place|object|abstract|event|time","infstat":"new|giv|acc"}],"bridges":[{"antecedent":"earlier exact phrase","anaphor":"later exact phrase","subtypes":["entity-associative"],"confidence":0.85,"rationale":"short reason","resolvedDate":null}]}',
   ].join("\n");
 }
 
@@ -611,7 +740,7 @@ function heuristicExtractWindow(windowText, anchorDate = null) {
   // Deterministic bridging cue patterns for offline tests / zero-GPU fallback & hybrid boost
   const cueRules = [
     {
-      re: /\b((?:the\s+)?(?:following|next|previous)\s+(?:week|day|month|morning|evening|year|session|version|build|run))\b/gi,
+      re: /\b((?:the\s+)?(?:following|next|previous)\s+(?:week|day|month|morning|evening|year|session|version|build|run|spring|summer|winter|autumn|fall))\b/gi,
       subtype: "comparison-time",
       anteRe: /\b(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?|\d{4}-\d{2}-\d{2}|v\d+\.\d+\.\d+)(?:\s+\d{1,2}(?:st|nd|rd|th)?)?\b/i,
     },
@@ -621,14 +750,49 @@ function heuristicExtractWindow(windowText, anchorDate = null) {
       anteRe: /\b(?:the|a|an)\s+[A-Za-z][a-z]+\s+[a-z]{3,}\b/,
     },
     {
-      re: /\b(the\s+(?:door|roof|screen|battery|sensor|kitchen|deductible|driver|author|title|chapter|engine|wheels|handle|plug|cord|port|logs?|config|schema|table|endpoint|route|service|daemon|agent|token|key|socket|pipe|frame|rig|joint|voice|audio))\b/gi,
-      subtype: "entity-meronomy",
-      anteRe: /\b(?:a|an|the)\s+(?:house|car|policy|insurance|book|phone|device|room|wedding|play|office|laptop|cluster|server|app|video|short|database|sqlite|api|broker|container|bridge|script|model|pipeline|node)\b/i,
+      re: /\b((?:the\s+)?(?:other|second|third|next|older|newer|larger|smaller|faster|same)\s+(?:app|node|phone|room|door|chapter|book|model|file|sheet|machine|robot|radio|signal|version|build|tier|station|house|road|card|bridge|one))\b/gi,
+      subtype: "comparison-relative",
+      anteRe: /\b(?:a|an|the|first|one)\s+(?:app|node|phone|room|door|chapter|book|model|file|sheet|machine|robot|radio|signal|version|build|tier|station|house|road|card|bridge|sweeper|archive)\b/i,
     },
     {
-      re: /\b(the\s+(?:handler|caller|subscriber|publisher|worker|client|server|response|payload|migration|backup|restart|deploy|build|fix|patch|error|crash|timeout|failure))\b/gi,
+      re: /\b(the\s+(?:door|roof|screen|battery|sensor|kitchen|deductible|driver|author|title|chapter|engine|wheels|handle|plug|cord|port|logs?|config|schema|table|endpoint|route|service|daemon|agent|token|key|socket|pipe|frame|rig|joint|voice|audio|porch|window|margin|reactor|console|speaker|antenna|dial|switch))\b/gi,
+      subtype: "entity-meronomy",
+      anteRe: /\b(?:a|an|the)\s+(?:house|car|policy|insurance|book|phone|device|room|wedding|play|office|laptop|cluster|server|app|video|short|database|sqlite|api|broker|container|bridge|script|model|pipeline|node|radio|station|city|archive|sanctum|foundry|sweeper|bus|cabinet)\b/i,
+    },
+    {
+      re: /\b(the\s+(?:handler|caller|subscriber|publisher|worker|client|server|response|payload|migration|backup|restart|deploy|build|fix|patch|error|crash|timeout|failure|signal|broadcast|listener|operator|caretaker|steward|guard|audience))\b/gi,
       subtype: "entity-associative",
-      anteRe: /\b(?:apps|shared|controller|scripts|agent|firmware)\/[A-Za-z0-9_./-]+\.(?:js|mjs|cjs|py|sh|java|cpp|h|sql)|(?:a|an|the)\s+(?:endpoint|route|topic|table|service|app|script|deploy|request|broker|node|phone)\b/i,
+      anteRe: /\b(?:apps|shared|controller|scripts|agent|firmware)\/[A-Za-z0-9_./-]+\.(?:js|mjs|cjs|py|sh|java|cpp|h|sql)|(?:a|an|the)\s+(?:endpoint|route|topic|table|service|app|script|deploy|request|broker|node|phone|radio|station|city|reactor|archive|war|riot|broadcast)\b/i,
+    },
+    {
+      re: /\b(the\s+(?:latency|framerate|temperature|warmth|silence|quiet|hum|static|weight|smell|scent|aroma|color|rhythm|schema|protocol|throughput|budget|tension|glow|light|cold|heat|rust|dust|salt|ache|size|length|speed|delay|volume|brightness|clarity|shape))\b/gi,
+      subtype: "entity-property",
+      anteRe: /\b(?:a|an|the)\s+(?:house|room|city|station|radio|reactor|machine|robot|sweeper|porch|fire|candle|coffee|tea|book|paper|voice|app|server|cluster|node|bridge|network|video|audio|stream|game|model|screen|engine|city|winter|afternoon)\b/i,
+    },
+    {
+      re: /\b(?:produces|generates|compiles to|renders into|transforms into|outputs|unlocks|leaves behind|triggers|builds|turns into|becomes|creates|emits)\s+((?:the|a|an)\s+[a-z][a-z0-9_-]*(?:\s+[a-z][a-z0-9_-]*)?)\b/gi,
+      subtype: "entity-resultative",
+      anteRe: /\b(?:a|an|the)\s+(?:pipeline|script|compiler|encoder|builder|sync|collector|model|reactor|fire|storm|riot|breach|sweeper|foundry|engine|app|server|service|query|index|extract(?:or)?|dough|command|prompt|call|test|deploy|video|book)\b/i,
+    },
+    {
+      re: /\b((?:the\s+(?:first|last|oldest|youngest|smallest|largest|lead|lone|only)\s+(?:one|app|node|phone|machine|robot|tier|chapter|sheet|room|file|worker|door|book|station))|(?:a\s+single\s+(?:app|node|phone|machine|robot|tier|chapter|sheet|room|file|worker|voice|signal|light)))\b/gi,
+      subtype: "set-member",
+      anteRe: /\b(?:the\s+)?(?:apps|nodes|phones|machines|robots|tiers|chapters|sheets|rooms|files|workers|devices|books|stations|services|tools|sensors|plugs|speakers|agents|models|circuits|people|survivors|volunteers)\b/i,
+    },
+    {
+      re: /\b((?:the\s+(?:remaining|older|newer|smaller|larger|active|quiet|broken|retired|other|rest)\s+(?:apps|nodes|phones|machines|robots|tiers|chapters|sheets|rooms|files|workers|devices|books|services|sensors|lights|ones))|(?:some\s+(?:apps|nodes|phones|machines|robots|tiers|chapters|sheets|rooms|files|workers|devices)))\b/gi,
+      subtype: "set-subset",
+      anteRe: /\b(?:the\s+)?(?:apps|nodes|phones|machines|robots|tiers|chapters|sheets|rooms|files|workers|devices|books|services|tools|sensors|plugs|speakers|agents|models|circuits|people|survivors)\b/i,
+    },
+    {
+      re: /\b(the\s+(?:morning|afternoon|evening|night|dawn|dusk|first\s+half|second\s+half|final\s+hour|beginning|end|opening|middle|closing)|phase\s+(?:one|two|three|four|\d+)|stage\s+(?:one|two|three|four|\d+)|that\s+(?:winter|summer|spring|autumn|fall|night|morning))\b/gi,
+      subtype: "set-span-interval",
+      anteRe: /\b(?:a|an|the|last|this|every|many|one|three|four|ten)?\s*(?:week|day|month|year|season|seasons|winter|summer|spring|autumn|journey|trip|sprint|part|plan|war|decade|afternoon|evening|morning|life|cycle|tour|campaign)\b/i,
+    },
+    {
+      re: /\b(the\s+(?:consequence|aftermath|reason|trade-off|tradeoff|echo|remainder|gap|cost|risk|lesson|shift|pattern|fallback))\b/gi,
+      subtype: "other",
+      anteRe: /\b(?:a|an|the)\s+(?:breach|crash|outage|riot|migration|decision|change|promise|goodbye|loss|quiet|silence|deploy|upgrade|refactor|experiment|benchmark|sync|failure|collapse|fire|rumor)\b/i,
     },
   ];
 
@@ -672,23 +836,85 @@ function buildDecontextualizedText(rawText, bridges) {
 
 /**
  * Extract document-level entities, coref mentions, graded salience, and GUMBridge typed bridging links.
+ * Supports hybrid cheap-AGY extraction (gemini-helium-low), local Ollama fallback, and deterministic heuristic merge.
  */
 async function extractDocumentDiscourse(
-  { docId = null, title = "", text = "", genre = "general", sourceKind = "document", parentNodeId = null, anchorDate = null } = {},
-  { localAi = null, model = "qwen2.5:3b", mode = "auto", maxChunks = 5, windowChars = 1150, timeoutMs = 25000 } = {}
+  {
+    docId = null,
+    title = "",
+    text = "",
+    genre = "general",
+    sourceKind = "document",
+    parentNodeId = null,
+    anchorDate = null,
+    privacyScope = "private",
+    subgraphId = "",
+    domain = null,
+  } = {},
+  {
+    agyExtractor = null,
+    useAgy = false,
+    agyModel = null,
+    localAi = null,
+    model = "qwen2.5:3b",
+    mode = "auto",
+    maxChunks = 5,
+    windowChars = 1150,
+    timeoutMs = 25000,
+    agyTimeoutMs = 45000,
+  } = {}
 ) {
+  const safePrivacy = String(privacyScope || "private").toLowerCase();
+  if (safePrivacy === "vault") {
+    return { ok: false, rejected: "vault", docId: docId || null };
+  }
+  const resolvedDomain = String(domain || inferDomain(sourceKind, genre)).trim() || "engineering";
+  const resolvedSubgraphId = String(subgraphId || "").trim();
   const fullText = String(text || "").trim();
   const resolvedDocId = docId || `doc_${slugify(title || "untitled")}_${Date.now()}`;
-  const windows = splitIntoDiscourseWindows(fullText, { windowChars, overlapChars: 180, maxChunks });
+
+  const wantsAgy = mode === "agy" || mode === "hybrid-agy" || (mode === "auto" && (useAgy || Boolean(agyExtractor)));
+  const activeAgy = wantsAgy
+    ? agyExtractor || createAgyJsonExtractor({ model: agyModel, timeoutMs: agyTimeoutMs })
+    : null;
+  const agyReady = Boolean(activeAgy && typeof activeAgy.extractJson === "function" && (!activeAgy.available || activeAgy.available()));
+
+  // Use wider windows when calling AGY so an entire chapter/doc completes in 1-2 fast calls
+  const effWindowChars = agyReady ? Math.max(windowChars, 3200) : windowChars;
+  const effMaxChunks = agyReady ? Math.min(maxChunks, 2) : maxChunks;
+  const windows = splitIntoDiscourseWindows(fullText, { windowChars: effWindowChars, overlapChars: 220, maxChunks: effMaxChunks });
   const sysPrompt = buildExtractionSystemPrompt();
 
   const rawEntities = [];
   const rawBridges = [];
   let extractorUsed = "heuristic";
+  let localAiDead = false;
 
   for (const w of windows) {
     let parsed = null;
-    if (mode !== "heuristic" && localAi && typeof localAi.extractJson === "function") {
+    let windowBackend = null;
+
+    if (agyReady && mode !== "heuristic" && mode !== "llm") {
+      const prompt = [
+        `Document Title: ${title || resolvedDocId} (genre: ${genre}, source: ${sourceKind}${anchorDate ? `, date: ${anchorDate}` : ""})`,
+        `Text Window (${w.index + 1}/${windows.length}):`,
+        w.text,
+      ].join("\n\n");
+      try {
+        const res = await activeAgy.extractJson({
+          system: sysPrompt,
+          prompt,
+          timeoutMs: agyTimeoutMs,
+        });
+        if (res && res.ok && res.data && typeof res.data === "object") {
+          parsed = res.data;
+          windowBackend = `agy:${res.model || activeAgy.model || "gemini-helium-low"}`;
+          extractorUsed = windowBackend;
+        }
+      } catch {}
+    }
+
+    if (!parsed && !localAiDead && mode !== "heuristic" && mode !== "agy" && localAi && typeof localAi.extractJson === "function") {
       const prompt = [
         `Document Title: ${title || resolvedDocId} (genre: ${genre}${anchorDate ? `, date: ${anchorDate}` : ""})`,
         `Text Window (${w.index + 1}/${windows.length}):`,
@@ -700,18 +926,25 @@ async function extractDocumentDiscourse(
           system: sysPrompt,
           prompt,
           timeoutMs,
-          options: { temperature: 0.1, num_predict: 280, num_ctx: 1536 },
+          options: { temperature: 0.1, num_predict: 320, num_ctx: 1536 },
         });
         if (res && res.ok && res.data && typeof res.data === "object") {
           parsed = res.data;
-          extractorUsed = `ollama:${model}`;
+          windowBackend = `ollama:${model}`;
+          extractorUsed = windowBackend;
+        } else if (res && res.error && /ECONNREFUSED|ENOTFOUND|fetch failed|timeout|abort/i.test(String(res.error))) {
+          localAiDead = true;
         }
-      } catch {}
+      } catch {
+        localAiDead = true;
+      }
     }
-    const heur = mode === "heuristic" || mode === "auto" ? heuristicExtractWindow(w.text, anchorDate) : null;
-    if (parsed && heur && mode === "auto") {
+
+    const wantHeuristic = mode === "heuristic" || mode === "auto" || mode === "hybrid-agy" || (!parsed && mode !== "agy");
+    const heur = wantHeuristic ? heuristicExtractWindow(w.text, anchorDate) : null;
+    if (parsed && heur && (mode === "auto" || mode === "hybrid-agy")) {
       // Hybrid merge: keep LLM entities/bridges first and boost with deterministic heuristic pairs
-      // whose anaphor was not already bridged by the LLM (prevents e.g. "Tuesday" vs "Tuesday, Feb 2nd" duplicates).
+      // whose anaphor was not already bridged by the LLM (prevents duplicate pairs).
       const seenPair = new Set(
         (Array.isArray(parsed.bridges) ? parsed.bridges : [])
           .filter((b) => b && b.antecedent && b.anaphor)
@@ -746,7 +979,7 @@ async function extractDocumentDiscourse(
         }
       }
       parsed = { entities: mergedEntities, bridges: mergedBridges };
-      extractorUsed = `hybrid:${model}+heuristic`;
+      extractorUsed = `hybrid:${windowBackend || model}+heuristic`;
     } else if (!parsed && heur) {
       parsed = heur;
     }
@@ -929,6 +1162,9 @@ async function extractDocumentDiscourse(
     title: title || resolvedDocId,
     genre,
     sourceKind,
+    privacyScope: ["public", "lan", "private"].includes(safePrivacy) ? safePrivacy : "private",
+    subgraphId: resolvedSubgraphId,
+    domain: resolvedDomain,
     extractor: extractorUsed,
     rawText: fullText,
     decontextualizedText,
@@ -1087,6 +1323,8 @@ module.exports = {
   GUMBRIDGE_TAXONOMY,
   GUMBRIDGE_SUBTYPES,
   GUMBRIDGE_NEGATIVE_RULES,
+  createAgyJsonExtractor,
+  resolveCheapAgyModel,
   parseWebAnnoTsv,
   splitIntoDiscourseWindows,
   extractDocumentDiscourse,

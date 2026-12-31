@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "animation-ontology-analyzer",
+      "user_intent": "Model biomechanical animation families, canonical moveset archetypes, and choreography grammar edges while scanning cel packs, motion refs, Omni directors, and BVH clips into a unified graph and gap report",
+      "trigger": "animation_ontology.analyze",
+      "steps": [
+        "setup:load_animation_families_and_moveset_archetypes",
+        "scan:index_cel_packs_motion_refs_omni_directors_and_bvh_clips",
+        "emit:return_nodes_relationship_edges_source_breakdown_and_coverage_gaps"
+      ],
+      "outcome": "Queryable animation stack knowledge graph with retargeting pairs and prioritized coverage gaps"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "deliver-native-ios-apns-push",
+      "user_intent": "Manage Apple APNs .p8 JWT signing, register native iOS device tokens with environment awareness, and deliver HTTP/2 push notifications with action categories directly to Pocket Cloud iOS",
+      "trigger": "apns-push:register_and_deliver",
+      "steps": [
+        "validate:hex_device_token_and_upsert_by_device_id",
+        "sign:es256_provider_jwt_cached_45m",
+        "external:post_http2_apns_alert_and_prune_unregistered"
+      ],
+      "outcome": "Registered iPhones receive native Pocket Cloud push alerts with warm-resume deep links and automatic stale-token pruning"
+    }
+  ]
+}

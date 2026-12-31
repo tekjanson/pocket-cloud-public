@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "cel-sheet-schema",
+      "user_intent": "Define canonical 12-frame cel sheet templates, style packs, Nano Banana 3x2 prompts, and manifest validation",
+      "trigger": "cel_sheet.schema",
+      "steps": [
+        "setup:select_template_and_style_pack",
+        "transform:generate_sheet_a_sheet_b_and_reroll_prompts",
+        "verify:validate_cel_manifest_schema"
+      ],
+      "outcome": "Seed-locked repeatable prompts and validated cel sheet metadata shared across games and Video Studio"
+    }
+  ]
+}

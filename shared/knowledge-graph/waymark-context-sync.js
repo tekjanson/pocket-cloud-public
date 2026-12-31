@@ -839,6 +839,31 @@ function compileContextBundle({
     .sort((a, b) => b[1] - a[1])
     .map(([k, v]) => `${k}: ${v}`);
 
+  const animFamilies = nodesOf("animation_family");
+  const animMovesets = nodesOf("moveset_archetype");
+  const animPacks = nodesOf("animation_pack");
+  const animRefs = nodesOf("motion_reference");
+  const animClips = nodesOf("motion_clip");
+  const animBiomes = nodesOf("biome");
+  const animProps = nodesOf("world_prop");
+  const srcCounts = {};
+  for (const p of animPacks) {
+    const st = (p.attrs && p.attrs.sourceType) || "nano-banana";
+    srcCounts[st] = (srcCounts[st] || 0) + 1;
+  }
+  const omniRefCount = animRefs.filter((r) => r.attrs && r.attrs.sourceKind === "omni-director").length;
+  const animGapLabels = animFamilies
+    .filter((f) => !(f.attrs && f.attrs.celPackCount > 0))
+    .map((f) => String(f.label || f.id).replace(/^Animation Family:\s*/i, ""))
+    .slice(0, 8);
+  const animSummaryLines = animFamilies.length
+    ? [
+        `Sources: ${Object.entries(srcCounts).map(([k, v]) => `${k}=${v}`).join(", ") || "none"} | Omni directors=${omniRefCount} | video refs=${animRefs.length - omniRefCount} | BVH clips=${animClips.length}`,
+        `Taxonomy: ${animFamilies.length} biomechanical families, ${animMovesets.length} canonical moveset archetypes, ${animPacks.length} cel packs, ${animBiomes.length} biomes, ${animProps.length} world prop/layer packs (TRANSITIONS_TO / PAIRS_WITH / COUNTERS_MOVESET / RETARGETS_TO / CALIBRATED_BY / PLACED_IN_BIOME / INHABITS_BIOME).`,
+        animGapLabels.length ? `Top family gaps needing first cel pack: ${animGapLabels.join(", ")}` : "All biomechanical families have at least one cel pack.",
+      ]
+    : ["Animation stack collector not yet synced."];
+
   const doc02 = buildBoundedDoc({
     ...DOC_DEF_BY_KEY.doc02,
     subtitle,
@@ -870,6 +895,10 @@ function compileContextBundle({
       {
         heading: "5. Sibling Git Repositories",
         blocks: [{ type: "ul", items: siblingItems.length ? siblingItems : ["No sibling repositories provided."] }],
+      },
+      {
+        heading: "6. Animation Stack & Moveset Graph",
+        blocks: [{ type: "ul", items: animSummaryLines }],
       },
     ],
   });
@@ -2046,6 +2075,8 @@ module.exports = {
   SHEET_DEFS,
   DOC_DEFS,
   CANONICAL_WAYMARK_SHEETS,
+  SENSITIVE_DENYLIST_RE,
+  FORBIDDEN_BUNDLE_LITERALS,
   loadSyncState,
   saveSyncState,
   getExcludedContextDocIds,

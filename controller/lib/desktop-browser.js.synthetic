@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "desktop-browser-automation",
+      "user_intent": "Manage the live headed desktop browser via Chrome DevTools Protocol with air-gapped Vault form fill and human CAPTCHA/2FA pause and resume",
+      "trigger": "clusterctl.browser",
+      "steps": [
+        "setup:discover_or_launch_headed_brave_or_chrome_cdp_session",
+        "transform:inspect_tabs_fill_forms_from_vault_or_pause_for_human_gate",
+        "emit:return_redacted_browser_status_tab_list_or_resume_state"
+      ],
+      "outcome": "Safe live desktop browser automation without leaking secrets or bypassing CAPTCHA/2FA gates"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "build-book-props-nano",
+      "user_intent": "Generate and chroma-key canonical physical world-building props referenced in The End of Us into 512x512 Blink-Nano cel-sheet packs mirrored into Blink the End",
+      "trigger": "cli:build-book-props-nano",
+      "steps": [
+        "generate:render_six_props_on_chroma_green_via_gemini_nano",
+        "key:flood_fill_key_despill_and_compile_512_pngs",
+        "mirror:copy_clean_props_to_blink_breaker_and_emit_contact_sheet"
+      ],
+      "outcome": "Six transparent 512x512 canonical book world props ready for procedural floor generation and the Test Cell Room Builder"
+    }
+  ]
+}

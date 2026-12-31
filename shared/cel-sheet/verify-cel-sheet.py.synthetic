@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "cel-sheet-verifier",
+      "user_intent": "Run automated 5-point QA checks against a compiled 12-frame cel sprite strip and manifest",
+      "trigger": "cel_sheet.verify",
+      "steps": [
+        "setup:load_cel12_manifest_strip_and_template_metadata",
+        "validate:check_border_clip_seed_identity_scale_drift_foot_jitter_and_motion_contrast",
+        "emit:return_pass_score_failed_frames_and_per_frame_metrics_json"
+      ],
+      "outcome": "Objective automated QA verdict catching clipping, drift, jitter, and frozen duplicate frames"
+    }
+  ]
+}

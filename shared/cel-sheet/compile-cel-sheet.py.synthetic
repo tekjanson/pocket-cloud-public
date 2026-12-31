@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "cel-sheet-compiler",
+      "user_intent": "Compile two 3x2 #00FF00 cel sheets or 12 raw frames (and single-frame reroll patches) into a stabilized RGBA strip, JSON manifest, QA sheet, and animated WebP preview",
+      "trigger": "cel_sheet.compile",
+      "steps": [
+        "setup:load_template_schema_and_source_sheets",
+        "transform:chroma_cutout_despill_harmonize_and_align_12_frames",
+        "emit:write_cel12_strip_manifest_qa_sheet_and_webp_preview"
+      ],
+      "outcome": "Deterministic 12-frame cel sprite strip ready for QA verification and runtime playback"
+    }
+  ]
+}

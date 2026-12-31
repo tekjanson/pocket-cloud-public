@@ -174,6 +174,41 @@ if (alreadyMatch) {
   fs.renameSync(tmp, configPath);
   console.log("[agy-tools] Registered mcpServers['android-cluster'] cleanly.");
 }
+
+// 2a. Idempotently ensure chrome-devtools MCP points at local desktop browser profile
+const os = require("os");
+if (cfg.mcpServers["chrome-devtools"] && typeof cfg.mcpServers["chrome-devtools"] === "object") {
+  console.log("[agy-tools] MCP server 'chrome-devtools' is already configured.");
+} else {
+  const home = os.homedir();
+  const profileCandidates = [
+    process.env.CLUSTER_BROWSER_USER_DATA_DIR || "",
+    path.join(home, ".config", "BraveSoftware", "Brave-Browser"),
+    path.join(home, ".config", "google-chrome"),
+    path.join(home, ".config", "chromium"),
+  ].filter(Boolean);
+  const detectedDir = profileCandidates.find((d) => fs.existsSync(d)) || "";
+  if (detectedDir) {
+    const devtoolsEntry = {
+      command: "npx",
+      args: ["-y", "chrome-devtools-mcp@latest", "--autoConnect", "--userDataDir", detectedDir],
+      disabled: false,
+    };
+    if (dryRun) {
+      console.log("[agy-tools] [dry-run] Would set mcpServers['chrome-devtools'] =", JSON.stringify(devtoolsEntry));
+    } else {
+      cfg.mcpServers["chrome-devtools"] = devtoolsEntry;
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      const tmp = `${configPath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+      fs.renameSync(tmp, configPath);
+      console.log(`[agy-tools] Registered mcpServers['chrome-devtools'] for profile ${detectedDir}.`);
+    }
+  } else {
+    console.log("[agy-tools] No local desktop browser profile found; skipping 'chrome-devtools' MCP setup.");
+  }
+}
+
 console.log("[agy-tools] Registered MCP servers:", Object.keys(cfg.mcpServers).join(", "));
 NODE
 

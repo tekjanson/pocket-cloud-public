@@ -7,6 +7,7 @@ const { createVaultClient } = require("../../shared/vault");
 
 const DEFAULT_LEDGER_PATH = path.join(os.homedir(), ".cluster", "blog-promotions.json");
 const TIER1_PLATFORMS = ["bluesky", "devto", "hashnode"];
+const HASHNODE_GQL_URL = "https://gql-beta.hashnode.com/";
 
 const VAULT_SERVICE_IDS = {
   bluesky: { api: "blog-bluesky-api", account: "blog-bluesky-account" },
@@ -167,6 +168,10 @@ function inferDevtoTags(post) {
     const clean = String(t).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 20);
     if (clean && tags.length < 4 && !tags.includes(clean)) tags.push(clean);
   };
+  if (/game|roguelite|indie|blink|canvas/.test(hay)) add("gamedev");
+  if (/knowledge.?graph|loop.?graph|roguelite/.test(hay)) {
+    add(/knowledge.?graph|loop.?graph/.test(hay) ? "knowledgegraph" : "indiegames");
+  }
   if (/\bai\b|llm|agent|agentic|voice|whisper|kokoro/.test(hay)) add("ai");
   if (/architecture|copy-not-cut|production|loop|pipeline/.test(hay)) add("architecture");
   if (/self.?host|cluster|pocket.?cloud|homelab|home/.test(hay)) add("selfhosted");
@@ -190,9 +195,13 @@ function inferHashnodeTags(post) {
  */
 function buildBlueskyPost(post, excerpt = "") {
   const hay = `${post?.title || ""} ${post?.category || ""}`.toLowerCase();
-  const hashtags = ["#PocketCloud"];
-  if (/\bai\b|llm|agent|voice/.test(hay)) hashtags.push("#AI");
-  if (/self.?host|cluster|homelab|architecture|waymark/.test(hay)) hashtags.push("#SelfHosted");
+  const hashtags = [];
+  if (/game|roguelite|indie|blink|canvas/.test(hay)) {
+    hashtags.push("#GameDev", "#IndieGame");
+  }
+  if (!hashtags.includes("#PocketCloud")) hashtags.push("#PocketCloud");
+  if (/\bai\b|llm|agent|voice/.test(hay) && hashtags.length < 3) hashtags.push("#AI");
+  if (/self.?host|cluster|homelab|architecture|waymark/.test(hay) && hashtags.length < 3) hashtags.push("#SelfHosted");
   if (hashtags.length < 3) hashtags.push("#OpenSource");
   const tagLine = hashtags.slice(0, 3).join(" ");
 
@@ -304,20 +313,112 @@ async function publishToDevto(post, { markdown, apiKey, fetchFn = globalThis.fet
   };
 }
 
-async function verifyHashnodeCredentials({ token, publicationId = "", fetchFn = globalThis.fetch } = {}) {
+function extractNonJsonDetail(rawText) {
+  const s = String(rawText || "");
+  if (!s.trim()) return "";
+  const titleMatch = s.match(/<title[^>]*>([^<]+)<\/title>/i);
+  if (titleMatch && titleMatch[1].trim()) {
+    return titleMatch[1].replace(/\s+/g, " ").trim().slice(0, 160);
+  }
+  return s
+    .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 160);
+}
+
+async function postHashnodeGraphql({
+  query,
+  variables,
+  token,
+  endpoint = process.env.HASHNODE_GQL_URL || HASHNODE_GQL_URL,
+  timeoutMs = 10000,
+  action = "request",
+  fetchFn = globalThis.fetch,
+}) {
+  const payload = variables ? { query, variables } : { query };
+  const res = await fetchFn(endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined,
+  });
+
+  const contentType = String(res.headers?.get?.("content-type") || "").trim();
+  const location = String(res.headers?.get?.("location") || "").trim();
+  const finalUrl = String(res.url || "").trim();
+  const redirected = Boolean(res.redirected);
+
+  if (res.status >= 300 && res.status < 400) {
+    throw Object.assign(
+      new Error(`Hashnode ${action} failed: endpoint redirected (HTTP ${res.status}${location ? ` -> ${location}` : ""})`),
+      { statusCode: res.status }
+    );
+  }
+
+  let data;
+  let rawText = "";
+  let parseFailed = false;
+  try {
+    if (typeof res.text === "function") {
+      rawText = await res.text();
+      data = JSON.parse(rawText);
+    } else if (typeof res.json === "function") {
+      data = await res.json();
+    } else {
+      parseFailed = true;
+    }
+  } catch {
+    parseFailed = true;
+  }
+
+  if (parseFailed || !data || typeof data !== "object" || Array.isArray(data)) {
+    const detail = extractNonJsonDetail(rawText);
+    const meta = [
+      `HTTP ${res.status}`,
+      contentType,
+      redirected && finalUrl ? `redirected to ${finalUrl}` : "",
+    ].filter(Boolean).join(", ");
+    const msg = `Hashnode ${action} failed: non-JSON response (${meta})${detail ? ` — ${detail}` : ""}`;
+    throw Object.assign(new Error(msg), {
+      statusCode: res.status,
+      nonJson: true,
+      ...(finalUrl ? { finalUrl } : {}),
+    });
+  }
+
+  return { res, data };
+}
+
+async function verifyHashnodeCredentials({ token, publicationId = "", endpoint, fetchFn = globalThis.fetch } = {}) {
   const pat = String(token || "").trim();
   if (!pat) throw new Error("Hashnode Personal Access Token is required");
   const query = `query { me { id username name publications(first: 10) { edges { node { id title url } } } } }`;
-  const res = await fetchFn("https://gql.hashnode.com/", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: pat },
-    body: JSON.stringify({ query }),
-    signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
+  const { res, data } = await postHashnodeGraphql({
+    query,
+    token: pat,
+    endpoint,
+    timeoutMs: 10000,
+    action: "auth",
+    fetchFn,
   });
-  const data = await res.json().catch(() => ({}));
   if (!res.ok || data.errors?.length || !data.data?.me) {
-    const msg = data.errors?.[0]?.message || `HTTP ${res.status}`;
-    throw new Error(`Hashnode auth failed: ${msg}`);
+    const gqlErr = data.errors?.[0];
+    const code = gqlErr?.extensions?.code || "";
+    const msg = gqlErr?.message
+      ? `${gqlErr.message}${code ? ` (${code})` : ""}`
+      : !res.ok
+        ? `HTTP ${res.status}`
+        : `unexpected response missing data.me (HTTP ${res.status})`;
+    throw Object.assign(
+      new Error(`Hashnode auth failed: ${msg}`),
+      { statusCode: res.status, ...(code ? { code } : {}) }
+    );
   }
   const pubs = (data.data.me.publications?.edges || []).map((e) => e.node).filter(Boolean);
   const chosen = (publicationId && pubs.find((p) => p.id === publicationId)) || pubs[0] || null;
@@ -333,12 +434,12 @@ async function verifyHashnodeCredentials({ token, publicationId = "", fetchFn = 
   };
 }
 
-async function publishToHashnode(post, { markdown, token, publicationId = "", fetchFn = globalThis.fetch } = {}) {
+async function publishToHashnode(post, { markdown, token, publicationId = "", endpoint, fetchFn = globalThis.fetch } = {}) {
   const pat = String(token || "").trim();
   if (!pat) throw new Error("Hashnode Personal Access Token is required");
   let pubId = String(publicationId || "").trim();
   if (!pubId) {
-    const info = await verifyHashnodeCredentials({ token: pat, fetchFn });
+    const info = await verifyHashnodeCredentials({ token: pat, endpoint, fetchFn });
     pubId = info.publicationId;
   }
 
@@ -357,23 +458,37 @@ async function publishToHashnode(post, { markdown, token, publicationId = "", fe
     tags: inferHashnodeTags(post),
   };
   if (post.photo) {
-    input.coverImageOptions = { coverImageURL: post.photo };
+    input.coverImage = post.photo;
   }
 
-  const res = await fetchFn("https://gql.hashnode.com/", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: pat },
-    body: JSON.stringify({ query: mutation, variables: { input } }),
-    signal: AbortSignal.timeout ? AbortSignal.timeout(12000) : undefined,
+  const { res, data } = await postHashnodeGraphql({
+    query: mutation,
+    variables: { input },
+    token: pat,
+    endpoint,
+    timeoutMs: 12000,
+    action: "publish",
+    fetchFn,
   });
-  const data = await res.json().catch(() => ({}));
   const published = data.data?.publishPost?.post;
   if (!res.ok || data.errors?.length || !published) {
     const retryAfter = res.headers?.get?.("retry-after") || "";
+    const gqlErr = data.errors?.[0];
+    const code = gqlErr?.extensions?.code || "";
+    const proRequired = code === "FORBIDDEN" && /pro plan/i.test(gqlErr?.message || "");
     const msg = res.status === 429
       ? `Hashnode rate limited (HTTP 429${retryAfter ? `, retry-after ${retryAfter}s` : ""})`
-      : `Hashnode publish failed: ${data.errors?.[0]?.message || `HTTP ${res.status}`}`;
-    throw Object.assign(new Error(msg), { statusCode: res.status, rateLimited: res.status === 429 });
+      : gqlErr?.message
+        ? `Hashnode publish failed: ${gqlErr.message}${code ? ` (${code})` : ""}`
+        : !res.ok
+          ? `Hashnode publish failed: HTTP ${res.status}`
+          : `Hashnode publish failed: unexpected response missing data.publishPost.post (HTTP ${res.status})`;
+    throw Object.assign(new Error(msg), {
+      statusCode: res.status,
+      rateLimited: res.status === 429,
+      ...(code ? { code } : {}),
+      ...(proRequired ? { proRequired: true } : {}),
+    });
   }
   return {
     ok: true,
@@ -660,6 +775,7 @@ async function crossPostArticles(posts, opts = {}) {
 module.exports = {
   DEFAULT_LEDGER_PATH,
   TIER1_PLATFORMS,
+  HASHNODE_GQL_URL,
   VAULT_SERVICE_IDS,
   extractDriveIdFromUri,
   docJsonToMarkdown,

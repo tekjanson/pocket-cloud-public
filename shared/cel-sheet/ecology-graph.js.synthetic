@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "ecology-graph-builder",
+      "user_intent": "Define canonical species combat traits (maxHp, damage, speed, sight, attack, flee, role) and directed animal-kingdom Knowledge Graph edges (HUNTS, FEARS, HERDS_WITH, TERRITORIAL_AGAINST, CURIOUS_OF) driving live Test Cell NPC ecosystem AI",
+      "trigger": "ecology_graph.build",
+      "steps": [
+        "setup:load_species_traits_and_family_defaults",
+        "emit:construct_directed_ecological_edges_with_inferred_fear_links",
+        "sync:expose_ecology_graph_via_animation_ontology_and_knowledge_graph"
+      ],
+      "outcome": "Queryable ecological KG graph governing predator/prey behavior, herding, territorial charges, and killable NPC stats"
+    }
+  ]
+}

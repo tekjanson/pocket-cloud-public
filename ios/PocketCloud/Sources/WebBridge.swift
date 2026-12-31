@@ -22,6 +22,9 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
 
     var onSetCallAudioActive: ((Bool, String) -> Void)?
     var onSetCallMuted: ((Bool) -> Void)?
+    var onPlayPcm: ((Data) -> Void)?
+    var onFlushPlayback: (() -> Void)?
+    var onEndOfTurnPlayback: (() -> Void)?
     var onSendWatchFrame: (([String: Any]) -> Void)?
     var onOpenInChrome: ((URL) -> Void)?
     var statusProvider: (() -> [String: Any])?
@@ -49,11 +52,21 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
           };
 
           window.PocketCloudNative = {
+            hasNativeAudioEngine: true,
             setCallAudioActive: function (active, mode) {
               return post("setCallAudioActive", { active: !!active, mode: mode || "voice" });
             },
             setCallMuted: function (muted) {
               return post("setCallMuted", { muted: !!muted });
+            },
+            playPcm: function (b64) {
+              return post("playPcm", { b64: String(b64 || "") });
+            },
+            flushPlayback: function () {
+              return post("flushPlayback", {});
+            },
+            endOfTurnPlayback: function () {
+              return post("endOfTurnPlayback", {});
             },
             sendWatchFrame: function (frame) {
               if (!frame || typeof frame !== "object") return false;
@@ -110,6 +123,18 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
             let muted = body["muted"] as? Bool ?? false
             onSetCallMuted?(muted)
 
+        case "playPcm":
+            if let b64 = body["b64"] as? String,
+               let data = Data(base64Encoded: b64) {
+                onPlayPcm?(data)
+            }
+
+        case "flushPlayback":
+            onFlushPlayback?()
+
+        case "endOfTurnPlayback":
+            onEndOfTurnPlayback?()
+
         case "sendWatchFrame":
             if let frame = body["frame"] as? [String: Any] {
                 onSendWatchFrame?(frame)
@@ -141,6 +166,35 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
 
     func dispatchRemoteCommand(_ command: String) {
         dispatchCustomEvent(name: "pc-native-remote-command", detail: ["command": command], targets: [callWebView])
+    }
+
+    func dispatchNativeDiag(_ payload: [String: Any]) {
+        dispatchCustomEvent(name: "pc-native-diag", detail: payload, targets: [callWebView])
+    }
+
+    func dispatchAudioFrame(rms: Float, pcmData: Data) {
+        guard let target = callWebView else { return }
+        let safeRms = rms.isFinite ? rms : 0.0
+        let b64 = pcmData.base64EncodedString()
+        let js = "window.__pcNativeAudioFrame && window.__pcNativeAudioFrame(\(safeRms),\"\(b64)\");"
+        DispatchQueue.main.async {
+            target.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    func dispatchPlaybackState(playing: Bool, bufferedMs: Int, underruns: Int) {
+        guard let target = callWebView,
+              let jsonString = Self.jsonString(from: [
+                "playing": playing,
+                "bufferedMs": bufferedMs,
+                "underruns": underruns,
+              ]) else {
+            return
+        }
+        let js = "window.__pcNativePlaybackState && window.__pcNativePlaybackState(\(jsonString));"
+        DispatchQueue.main.async {
+            target.evaluateJavaScript(js, completionHandler: nil)
+        }
     }
 
     func dispatchWatchFrame(_ frame: [String: Any]) {

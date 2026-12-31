@@ -474,7 +474,8 @@ const VERSION = (() => {
 })();
 
 const STARTED_AT = new Date().toISOString();
-const MAX_BODY_BYTES = 25 * 1024 * 1024;
+const MAX_BODY_BYTES = 64 * 1024 * 1024;
+const MAX_DEPLOY_BODY_BYTES = 64 * 1024 * 1024;
 const watchTelemetryPath = path.join(CLUSTER_DIR, "watch-telemetry.json");
 let watchTelemetryState = {
   watchName: null,
@@ -843,6 +844,8 @@ function proxyAgyHttp(req, res, peer, reqPathWithQuery, rawBodyBuf = null, extra
         Accept: req.headers.accept || "*/*",
         ...extraHeaders,
       };
+      if (req.headers.range) headers.Range = req.headers.range;
+      if (req.headers["if-none-match"]) headers["If-None-Match"] = req.headers["if-none-match"];
       if (CLUSTER_TOKEN) headers["X-Cluster-Token"] = CLUSTER_TOKEN;
       if (rawBodyBuf && rawBodyBuf.length) {
         headers["Content-Type"] = req.headers["content-type"] || "application/json";
@@ -868,11 +871,18 @@ function proxyAgyHttp(req, res, peer, reqPathWithQuery, rawBodyBuf = null, extra
             "Content-Type": ct || "application/json; charset=utf-8",
             "Cache-Control": upRes.headers["cache-control"] || "no-cache",
           };
-          if (upRes.headers["content-length"]) {
-            outHeaders["Content-Length"] = upRes.headers["content-length"];
-          }
-          if (upRes.headers["x-content-type-options"]) {
-            outHeaders["X-Content-Type-Options"] = upRes.headers["x-content-type-options"];
+          for (const hName of [
+            "content-length",
+            "content-range",
+            "accept-ranges",
+            "etag",
+            "content-security-policy",
+            "x-content-type-options",
+          ]) {
+            if (upRes.headers[hName]) {
+              const canon = hName.replace(/(^|-)\w/g, (c) => c.toUpperCase());
+              outHeaders[canon] = upRes.headers[hName];
+            }
           }
           if (ct.includes("text/event-stream")) {
             outHeaders.Connection = "keep-alive";
@@ -1966,12 +1976,24 @@ async function listLaunchdUserServices(procSnap) {
 
 async function listSystemdUserServices(procSnap) {
   const unitDir = path.join(HOME, ".config", "systemd", "user");
-  let files = [];
+  const fileSet = new Set();
   try {
-    files = fs.readdirSync(unitDir).filter((f) => /^pocket-cloud-.*\.service$/.test(f));
+    for (const f of fs.readdirSync(unitDir)) {
+      if (/^pocket-cloud-.*\.service$/.test(f)) fileSet.add(f);
+    }
   } catch {
     return [];
   }
+  try {
+    const localApps = appsProxy.loadLocalApps(CLUSTER_DIR);
+    for (const appName of Object.keys(localApps || {})) {
+      const unitFile = resolveSystemdUnitFile(appName);
+      if (unitFile && NAME_RE.test(unitFile) && fs.existsSync(path.join(unitDir, unitFile))) {
+        fileSet.add(unitFile);
+      }
+    }
+  } catch {}
+  const files = Array.from(fileSet);
   if (!files.length) return [];
 
   const unitArgs = files
@@ -4205,7 +4227,7 @@ async function handleDeploy(req, res) {
 }
 
 async function handleCreateApp(req, res) {
-  const body = await readJsonBody(req);
+  const body = await readJsonBody(req, MAX_DEPLOY_BODY_BYTES);
   const {
     name,
     displayName,
@@ -5150,6 +5172,7 @@ const agentPublicCache = new Map();
 const AGENT_PUBLIC_MIME = {
   ".css": "text/css; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
   ".html": "text/html; charset=utf-8",
   ".svg": "image/svg+xml",
   ".json": "application/json; charset=utf-8",
@@ -5387,6 +5410,9 @@ async function handleRequest(req, res) {
       ) {
         return sendJson(res, 403, { error: "Cross-site state-changing request blocked" });
       }
+      if (appMatch.app && (appMatch.app.authRequired || appMatch.app.private) && !isAuthorized(req, urlObj)) {
+        return appsProxy.sendAppAuthRequired(res, req, appMatch.app, p + (urlObj.search || ""));
+      }
       if (appMatch.redirectTo) {
         res.writeHead(302, { Location: appMatch.redirectTo, "Cache-Control": "no-store" });
         return res.end();
@@ -5402,6 +5428,9 @@ async function handleRequest(req, res) {
       if (!upstream) {
         return appsProxy.sendAppUnavailable(res, appMatch.app, HA_HOSTNAME, PORT);
       }
+      if (upstream.viaAgent && req.headers["x-pocket-cloud-relay-hop"]) {
+        return appsProxy.sendAppUnavailable(res, appMatch.app, HA_HOSTNAME, PORT, "Refused multi-hop app proxy loop.");
+      }
       if (req.method === "GET" && appMatch.app && appMatch.app.name && !appMatch.app.system) {
         const acceptHdr = String((req.headers && req.headers.accept) || "").toLowerCase();
         const destHdr = String((req.headers && req.headers["sec-fetch-dest"]) || "").toLowerCase();
@@ -5416,7 +5445,10 @@ async function handleRequest(req, res) {
           }
         }
       }
-      return appsProxy.proxyHttpRequest(req, res, upstream, appMatch.targetPath, appMatch.app, HA_HOSTNAME, PORT);
+      return appsProxy.proxyHttpRequest(req, res, upstream, appMatch.targetPath, appMatch.app, HA_HOSTNAME, PORT, {
+        clusterToken: CLUSTER_TOKEN,
+        originalPath: p + (urlObj.search || ""),
+      });
     }
 
     if (p === "/health" && (req.method === "GET" || req.method === "HEAD")) {
@@ -5613,7 +5645,7 @@ async function handleRequest(req, res) {
     }
 
     if (
-      req.method === "GET" &&
+      (req.method === "GET" || req.method === "HEAD") &&
       (p === "/api/agy/models" ||
         p === "/api/agy/harnesses" ||
         p === "/api/agy/usage" ||
@@ -5624,7 +5656,10 @@ async function handleRequest(req, res) {
         p === "/api/agy/default-session" ||
         p === "/api/agy/notify" ||
         p === "/api/agy/push/status" ||
+        p === "/api/agy/push/apns/status" ||
         p === "/api/agy/whisper/status" ||
+        p === "/api/agy/artifact" ||
+        p === "/api/agy/app-outputs" ||
         /^\/api\/agy\/sessions\/[^/]+$/.test(p) ||
         /^\/api\/agy\/uploads\/[^/]+\/[^/]+$/.test(p) ||
         p === "/api/agy/queue")
@@ -5635,7 +5670,10 @@ async function handleRequest(req, res) {
         p === "/api/agy/default-session" ||
         p === "/api/agy/notify" ||
         p === "/api/agy/push/status" ||
+        p === "/api/agy/push/apns/status" ||
         p === "/api/agy/queue" ||
+        p === "/api/agy/artifact" ||
+        p === "/api/agy/app-outputs" ||
         /^\/api\/agy\/sessions\/[^/]+$/.test(p) ||
         /^\/api\/agy\/uploads\/[^/]+\/[^/]+$/.test(p);
       if (sensitiveAgyGet && !isAuthorized(req, urlObj)) {
@@ -5703,6 +5741,12 @@ async function handleRequest(req, res) {
             ...agyCore.getWebPushStatus(),
           });
         }
+        if (p === "/api/agy/push/apns/status") {
+          return sendJson(res, 200, {
+            hostNodeId: NODE_ID,
+            ...agyCore.getApnsStatus(),
+          });
+        }
         if (p === "/api/agy/whisper/status") {
           const healthUrl = WHISPER_URL.replace(/\/inference(?:\?.*)?$/, "/health");
           let reachable = false;
@@ -5726,6 +5770,135 @@ async function handleRequest(req, res) {
         }
         if (p === "/api/agy/queue") {
           return sendJson(res, 200, { ok: true, hostNodeId: NODE_ID, jobs: agyCore.listQueue() });
+        }
+        if (p === "/api/agy/artifact") {
+          const rawArtPath = urlObj.searchParams.get("path") || "";
+          const art = agyCore.resolveSafeArtifactPath(rawArtPath);
+          if (!art.ok) {
+            return sendJson(res, art.status || 403, { ok: false, error: art.error || "Forbidden" });
+          }
+          const etag = `W/"${art.size}-${art.mtimeMs}"`;
+          const baseHeaders = {
+            "Content-Type": art.mimeType,
+            ETag: etag,
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, max-age=60",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+          };
+          const inm = String((req.headers && req.headers["if-none-match"]) || "").trim();
+          if (inm && inm === etag) {
+            res.writeHead(304, baseHeaders);
+            return res.end();
+          }
+          const rangeHdr = String((req.headers && req.headers.range) || "").trim();
+          if (rangeHdr && rangeHdr.startsWith("bytes=")) {
+            const m = rangeHdr.match(/^bytes=(\d*)-(\d*)$/);
+            if (!m) {
+              res.writeHead(416, { ...baseHeaders, "Content-Range": `bytes */${art.size}` });
+              return res.end();
+            }
+            const startRaw = m[1];
+            const endRaw = m[2];
+            let start = startRaw ? parseInt(startRaw, 10) : 0;
+            let end = endRaw ? parseInt(endRaw, 10) : art.size - 1;
+            if (!startRaw && endRaw) {
+              const suffix = parseInt(endRaw, 10);
+              if (!Number.isFinite(suffix) || suffix <= 0) {
+                res.writeHead(416, { ...baseHeaders, "Content-Range": `bytes */${art.size}` });
+                return res.end();
+              }
+              start = Math.max(0, art.size - suffix);
+              end = art.size - 1;
+            }
+            if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= art.size || end < start) {
+              res.writeHead(416, { ...baseHeaders, "Content-Range": `bytes */${art.size}` });
+              return res.end();
+            }
+            end = Math.min(end, art.size - 1);
+            const chunkLen = end - start + 1;
+            res.writeHead(206, {
+              ...baseHeaders,
+              "Content-Range": `bytes ${start}-${end}/${art.size}`,
+              "Content-Length": String(chunkLen),
+            });
+            if (req.method === "HEAD") return res.end();
+            return fs.createReadStream(art.filePath, { start, end }).pipe(res);
+          }
+          res.writeHead(200, { ...baseHeaders, "Content-Length": String(art.size) });
+          if (req.method === "HEAD") return res.end();
+          return fs.createReadStream(art.filePath).pipe(res);
+        }
+        if (p === "/api/agy/app-outputs") {
+          const fetchLocalJson = (localUrl) =>
+            new Promise((resolve) => {
+              const r = http.get(localUrl, { timeout: 1800 }, (up) => {
+                if (up.statusCode < 200 || up.statusCode >= 300) {
+                  up.resume();
+                  return resolve(null);
+                }
+                const chunks = [];
+                let total = 0;
+                up.on("data", (c) => {
+                  total += c.length;
+                  if (total <= 2 * 1024 * 1024) chunks.push(c);
+                });
+                up.on("end", () => {
+                  try {
+                    resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+                  } catch {
+                    resolve(null);
+                  }
+                });
+                up.on("error", () => resolve(null));
+              });
+              r.on("timeout", () => {
+                r.destroy();
+                resolve(null);
+              });
+              r.on("error", () => resolve(null));
+            });
+          const [cadRaw, videoRaw, visionRaw] = await Promise.all([
+            fetchLocalJson("http://127.0.0.1:3500/cad-studio/api/projects"),
+            fetchLocalJson("http://127.0.0.1:4700/video-studio/api/projects"),
+            fetchLocalJson("http://127.0.0.1:3700/vision-lab/api/gallery"),
+          ]);
+          const cadList = (cadRaw && (cadRaw.projects || cadRaw.items)) || (Array.isArray(cadRaw) ? cadRaw : []);
+          const cadProjects = cadList.slice(0, 40).map((cp) => ({
+            id: cp.id,
+            title: cp.title || cp.id,
+            description: String(cp.description || "").slice(0, 140),
+            hasBuild: Boolean(cp.hasBuild),
+            bbox: (cp.metrics && cp.metrics.bbox) || null,
+            updatedAt: cp.updatedAt || null,
+            previewUrl: cp.hasBuild ? `/cad-studio/api/projects/${encodeURIComponent(cp.id)}/files/preview.png` : null,
+          }));
+          const videoList = (videoRaw && (videoRaw.projects || videoRaw.items)) || (Array.isArray(videoRaw) ? videoRaw : []);
+          const videoProjects = videoList.slice(0, 40).map((vp) => ({
+            id: vp.id,
+            title: vp.title || vp.name || vp.id,
+            format: vp.format || (vp.storyboard && vp.storyboard.format) || "16:9",
+            status: vp.status || null,
+            scenesCount: Array.isArray(vp.scenes) ? vp.scenes.length : Number(vp.scenesCount || 0),
+            hasBuild: Boolean(vp.latestBuild || vp.hasBuild),
+            updatedAt: vp.updatedAt || null,
+          }));
+          const visionList = (visionRaw && (visionRaw.items || visionRaw.gallery)) || (Array.isArray(visionRaw) ? visionRaw : []);
+          const visionGallery = visionList.slice(0, 40).map((vi) => ({
+            id: vi.id || vi.filename || vi.name,
+            title: vi.prompt || vi.title || vi.id || vi.filename || "Vision image",
+            url: vi.url || (vi.id ? `/vision-lab/api/gallery/${encodeURIComponent(vi.id)}` : null),
+            createdAt: vi.createdAt || vi.updatedAt || null,
+          })).filter((vi) => vi.id);
+          const celSheets = typeof agyCore.listLocalCelSheets === "function" ? agyCore.listLocalCelSheets() : [];
+          return sendJson(res, 200, {
+            ok: true,
+            hostNodeId: NODE_ID,
+            cadProjects,
+            videoProjects,
+            visionGallery,
+            celSheets,
+          });
         }
         const uploadMatch = p.match(/^\/api\/agy\/uploads\/([^/]+)\/([^/]+)$/);
         if (uploadMatch) {
@@ -6752,6 +6925,22 @@ async function handleRequest(req, res) {
           const out = await agyCore.deliverWebPush(parsedBody);
           return sendJson(res, out.ok ? 200 : 502, { hostNodeId: NODE_ID, ...out });
         }
+        if (p === "/api/agy/push/apns/config" && req.method === "POST") {
+          const out = agyCore.configureApns(parsedBody);
+          return sendJson(res, out.ok ? 200 : 400, { hostNodeId: NODE_ID, ...out });
+        }
+        if (p === "/api/agy/push/apns/register" && req.method === "POST") {
+          const out = agyCore.registerApnsDevice(parsedBody);
+          return sendJson(res, out.ok ? 200 : 400, { hostNodeId: NODE_ID, ...out });
+        }
+        if (p === "/api/agy/push/apns/unregister" && req.method === "POST") {
+          const out = agyCore.unregisterApnsDevice(parsedBody);
+          return sendJson(res, out.ok ? 200 : 400, { hostNodeId: NODE_ID, ...out });
+        }
+        if (p === "/api/agy/push/apns/test" && req.method === "POST") {
+          const out = await agyCore.sendApnsTestPush(parsedBody);
+          return sendJson(res, out.ok ? 200 : out.skipped ? 400 : 502, { hostNodeId: NODE_ID, ...out });
+        }
         if (sessDefaultMatch && req.method === "POST") {
           const sid = decodeURIComponent(sessDefaultMatch[1]);
           const enable = parsedBody.enabled !== false;
@@ -7147,6 +7336,12 @@ function handleUpgrade(req, socket, head) {
       socket.destroy();
       return;
     }
+    const isPrivateApp = Boolean(appMatch.app && (appMatch.app.authRequired || appMatch.app.private));
+    if (isPrivateApp && !isAuthorized(req, urlObj)) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
     const net = getNetworkSummary();
     const upstream = appsProxy.selectUpstream(
       appMatch.app,
@@ -7159,7 +7354,15 @@ function handleUpgrade(req, socket, head) {
       socket.destroy();
       return;
     }
-    appsProxy.proxyUpgradeRequest(req, socket, head, upstream, appMatch.targetPath);
+    if (upstream.viaAgent && req.headers["x-pocket-cloud-relay-hop"]) {
+      socket.destroy();
+      return;
+    }
+    appsProxy.proxyUpgradeRequest(req, socket, head, upstream, appMatch.targetPath, {
+      clusterToken: CLUSTER_TOKEN,
+      originalPath: urlObj.pathname + (urlObj.search || ""),
+      stripAuth: isPrivateApp,
+    });
   } catch {
     try {
       socket.destroy();

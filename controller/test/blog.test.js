@@ -9,6 +9,7 @@ const { describe, it } = require("node:test");
 const {
   DEFAULT_BLOG_SHEET_ID,
   DEFAULT_SOCIAL_SHEET_ID,
+  resolveCliSiteOrigin,
   parseBlogSheetRows,
   resolvePostSelection,
   preflightPostForPublish,
@@ -120,6 +121,20 @@ describe("controller/lib/blog helpers", () => {
     assert.ok(md.includes("canonical_url"));
     assert.ok(md.includes("Human in Production"));
     assert.equal(md.includes("@gmail.com"), false);
+  });
+
+  it("resolves CLI siteOrigin from flag, env, blog-config.json, then default", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pc-blog-origin-"));
+    const cfgPath = path.join(tmpDir, "blog-config.json");
+    fs.writeFileSync(cfgPath, JSON.stringify({ siteOrigin: "https://blog.example.com/" }));
+    try {
+      assert.equal(resolveCliSiteOrigin({ "--site-origin": "https://flag.test/" }, { SITE_ORIGIN: "https://env.test" }, cfgPath), "https://flag.test");
+      assert.equal(resolveCliSiteOrigin({}, { SITE_ORIGIN: "https://env.test/" }, cfgPath), "https://env.test");
+      assert.equal(resolveCliSiteOrigin({}, {}, cfgPath), "https://blog.example.com");
+      assert.equal(resolveCliSiteOrigin({}, {}, path.join(tmpDir, "missing.json")), "https://example.com");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -186,6 +186,29 @@
     </div>
   </div>
 
+  <div class="modal-backdrop agy-embed-modal-backdrop" id="agyEmbedModal" onclick="if(event.target===this && typeof AgyEmbeds!=='undefined') AgyEmbeds.closeExpandModal()">
+    <div class="agy-embed-modal-panel">
+      <div class="agy-embed-modal-head">
+        <span id="agyEmbedModalTitle" class="agy-embed-modal-title">App Output</span>
+        <div class="agy-embed-modal-actions">
+          <a id="agyEmbedModalOpenLink" class="btn-sm btn-ghost" href="#" target="_blank" rel="noopener noreferrer" hidden>Open App &#8599;</a>
+          <button type="button" class="btn-sm btn-ghost" onclick="if(typeof AgyEmbeds!=='undefined') AgyEmbeds.closeExpandModal()">&#10005; Close</button>
+        </div>
+      </div>
+      <div class="agy-embed-modal-body" id="agyEmbedModalBody"></div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop agy-picker-backdrop" id="agyAppPickerModal" onclick="if(event.target===this && typeof AgyEmbeds!=='undefined') AgyEmbeds.closeAppOutputPicker()">
+    <div class="agy-picker-panel">
+      <div class="agy-embed-modal-head">
+        <span class="agy-embed-modal-title">App Outputs &amp; Live Views</span>
+        <button type="button" class="btn-sm btn-ghost" onclick="if(typeof AgyEmbeds!=='undefined') AgyEmbeds.closeAppOutputPicker()">&#10005; Close</button>
+      </div>
+      <div class="agy-picker-body" id="agyAppPickerBody"></div>
+    </div>
+  </div>
+
   <div class="modal-backdrop sheet-backdrop" id="actionSheet" onclick="if(event.target===this) closeActionSheet()">
     <div class="sheet-panel">
       <div class="sheet-handle"></div>
@@ -248,6 +271,7 @@
   </div>
 
   <script src="/shared-ui/dom.js"></script>
+  <script src="/agent-ui/agy-embeds.js"></script>
   <script src="/agent-ui/app.js"></script>
 </body>
 </html>

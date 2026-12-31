@@ -132,6 +132,8 @@ async function ensureAccountPasswords({ email, platforms, vaultClient }) {
         url: PLATFORM_SIGNUP_URLS[platform] || "",
         category: "Blog",
         notes: `service=${svc.account}; tier1-account`,
+        mirrorLastPass: true,
+        lpFolder: "Social",
       });
     }
     results[platform] = true;
@@ -167,6 +169,8 @@ async function connectTier1Platform({
       url: "https://bsky.app/settings/app-passwords",
       category: "Blog",
       notes: `service=${svc.api}; did=${verified.did}`,
+      mirrorLastPass: true,
+      lpFolder: "Social",
     });
     return { platform: "bluesky", verified: { handle: verified.handle, did: verified.did } };
   }
@@ -181,6 +185,8 @@ async function connectTier1Platform({
       url: "https://dev.to/settings/extensions",
       category: "Blog",
       notes: `service=${svc.api}`,
+      mirrorLastPass: true,
+      lpFolder: "Social",
     });
     return { platform: "devto", verified: { username: verified.username, name: verified.name } };
   }
@@ -194,6 +200,8 @@ async function connectTier1Platform({
     url: "https://hashnode.com/settings/developer",
     category: "Blog",
     notes: `service=${svc.api}; pubId=${verified.publicationId}`,
+    mirrorLastPass: true,
+    lpFolder: "Social",
   });
   return {
     platform: "hashnode",
@@ -295,7 +303,7 @@ function createBlogOnboardServer(opts = {}) {
       ledgerEntries: status.ledgerEntries,
       checklistUrl: cfg.checklistSheetId ? waymarkSheetUrl(cfg.checklistSheetId, siteOrigin) : "",
       workbenchUrl: cfg.workbenchSheetId ? waymarkSheetUrl(cfg.workbenchSheetId, siteOrigin) : "",
-      vaultUrl: waymarkSheetUrl(DEFAULT_VAULT_SHEET_ID, siteOrigin),
+      vaultUrl: waymarkSheetUrl((vaultClient.getConfig && vaultClient.getConfig()?.sheetId) || DEFAULT_VAULT_SHEET_ID, siteOrigin),
       checklistProgress: lastChecklistProgress || { done: fallbackDone, total: SETUP_CHECKLIST_STEPS.length },
       indexNow: {
         configured: Boolean(key),
@@ -468,8 +476,23 @@ function loadPlaywrightOptional() {
   return null;
 }
 
+function resolveBrowserExecutable() {
+  const candidates = [
+    process.env.CLUSTER_BROWSER_BIN,
+    "/usr/bin/brave-browser",
+    "/opt/brave.com/brave/brave",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  ].filter(Boolean);
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) return cand;
+  }
+  return undefined;
+}
+
 /**
- * Start the Onboarding Handoff server and open a headed Chrome window with the handoff tab
+ * Start the Onboarding Handoff server and open a headed browser window with the handoff tab
  * and selected Tier 1 signup tabs so the user can complete CAPTCHAs and email verification.
  */
 async function startBlogOnboarding({
@@ -514,13 +537,13 @@ async function startBlogOnboarding({
   ];
 
   const pw = loadPlaywrightOptional();
+  const browserBin = resolveBrowserExecutable();
   if (pw && pw.chromium) {
     try {
       fs.mkdirSync(profileDir, { recursive: true });
-      const chromePath = fs.existsSync("/usr/bin/google-chrome") ? "/usr/bin/google-chrome" : undefined;
       const context = await pw.chromium.launchPersistentContext(profileDir, {
         headless: false,
-        executablePath: chromePath,
+        executablePath: browserBin,
         viewport: { width: 1360, height: 880 },
         env: { ...process.env, DISPLAY: process.env.DISPLAY || ":0" },
       });
@@ -544,16 +567,16 @@ async function startBlogOnboarding({
       }
 
       await handoffPage.bringToFront();
-      console.log("Headed Google Chrome launched with Onboarding Handoff UI + Tier 1 signup tabs.");
+      console.log(`Headed browser launched (${browserBin || "playwright-chromium"}) with Onboarding Handoff UI + Tier 1 signup tabs.`);
       return { ...info, server: srv, context };
     } catch (err) {
-      console.warn(`Playwright headed launch fell back to direct chrome spawn: ${err.message}`);
+      console.warn(`Playwright headed launch fell back to direct browser spawn: ${err.message}`);
     }
   }
 
-  if (fs.existsSync("/usr/bin/google-chrome")) {
+  if (browserBin) {
     const child = spawn(
-      "/usr/bin/google-chrome",
+      browserBin,
       [`--user-data-dir=${profileDir}`, info.url, ...targetTabs.map((t) => t.url)],
       {
         detached: true,
@@ -562,7 +585,7 @@ async function startBlogOnboarding({
       }
     );
     child.unref();
-    console.log("Spawned /usr/bin/google-chrome with Onboarding Handoff UI + Tier 1 signup tabs.");
+    console.log(`Spawned ${browserBin} with Onboarding Handoff UI + Tier 1 signup tabs.`);
   }
 
   return { ...info, server: srv };
@@ -571,6 +594,7 @@ async function startBlogOnboarding({
 module.exports = {
   PLATFORM_SIGNUP_URLS,
   DEFAULT_VAULT_SHEET_ID,
+  resolveBrowserExecutable,
   createBlogOnboardServer,
   connectTier1Platform,
   ensureAccountPasswords,

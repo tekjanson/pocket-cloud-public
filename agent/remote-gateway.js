@@ -124,6 +124,7 @@ function sendJson(res, statusCode, payload, extraHeaders = {}) {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "same-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
     ...extraHeaders,
   });
   res.end(body);
@@ -138,6 +139,7 @@ function sendHtml(res, statusCode, html, extraHeaders = {}) {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "same-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
     "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
     ...extraHeaders,
   });
@@ -315,7 +317,13 @@ function renderLoginPage({ configured, totpEnabled, safeNext }) {
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.ok) {
-          errBox.textContent = data.error || ("Sign-in failed (" + res.status + ")");
+          if (res.status === 403 && !data.error) {
+            errBox.textContent = res.headers.get("cf-mitigated")
+              ? "Blocked by Cloudflare security challenge (HTTP 403). Reload this page and try again."
+              : "Blocked upstream with HTTP 403 before reaching Pocket Cloud (likely a corporate IT web filter or proxy policy).";
+          } else {
+            errBox.textContent = data.error || ("Sign-in failed (" + res.status + ")");
+          }
           errBox.classList.add("show");
           return;
         }
@@ -678,11 +686,59 @@ function createRemoteGateway(opts = {}) {
     };
   }
 
+  function buildHttpsHeaders(httpsReq) {
+    return httpsReq ? { "Strict-Transport-Security": "max-age=31536000; includeSubDomains" } : {};
+  }
+
+  function sanitizeLogVal(val, maxLen = 80) {
+    return String(val === undefined || val === null ? "" : val)
+      .replace(/[\r\n\t]+/g, " ")
+      .trim()
+      .slice(0, maxLen);
+  }
+
+  function logGatewayEvent(kind, fields = {}) {
+    const parts = [];
+    for (const [k, v] of Object.entries(fields)) {
+      if (v === undefined || v === null || v === "") continue;
+      const limit = k === "ua" ? 60 : 80;
+      parts.push(`${k}=${JSON.stringify(sanitizeLogVal(v, limit))}`);
+    }
+    console.log(`[remote-gateway] ${new Date().toISOString()} ${kind}${parts.length ? " " + parts.join(" ") : ""}`);
+  }
+
+  function normalizeHostForScheme(rawHost, isHttps) {
+    const lower = String(rawHost || "").trim().toLowerCase();
+    const defaultPort = isHttps ? ":443" : ":80";
+    return lower.endsWith(defaultPort) ? lower.slice(0, -defaultPort.length) : lower;
+  }
+
+  function isExactSameOrigin(req) {
+    const rawOrigin = String((req.headers && req.headers.origin) || "").trim();
+    const rawHost = String((req.headers && req.headers.host) || "").trim();
+    if (!rawOrigin || rawOrigin.toLowerCase() === "null" || !rawHost) return false;
+    let parsed;
+    try {
+      parsed = new URL(rawOrigin);
+    } catch {
+      return false;
+    }
+    const httpsReq = isHttpsRequest(req);
+    const expectedProto = httpsReq ? "https:" : "http:";
+    return (
+      parsed.protocol === expectedProto &&
+      normalizeHostForScheme(parsed.host, httpsReq) === normalizeHostForScheme(rawHost, httpsReq)
+    );
+  }
+
   function isCrossSiteMutation(req) {
     const method = String(req.method || "GET").toUpperCase();
     if (method === "GET" || method === "HEAD" || method === "OPTIONS") return false;
     const sfs = String((req.headers && req.headers["sec-fetch-site"]) || "").trim().toLowerCase();
-    return sfs === "cross-site";
+    if (sfs === "cross-site") {
+      return !isExactSameOrigin(req);
+    }
+    return false;
   }
 
   function buildForwardHeaders(req, { forUpgrade = false, stripCrossSite = false } = {}) {
@@ -811,6 +867,14 @@ function createRemoteGateway(opts = {}) {
             resHeaders.location = resHeaders.location.slice(prefix.length) || "/";
           }
         }
+        if (upRes.statusCode === 403) {
+          const reqPath = String(req.url || "/").split("?")[0];
+          logGatewayEvent("upstream-403", {
+            method: String(req.method || "GET").toUpperCase(),
+            path: reqPath,
+            ip: getClientIp(req),
+          });
+        }
         res.writeHead(upRes.statusCode || 502, resHeaders);
         if (isSse && typeof res.flushHeaders === "function") {
           res.flushHeaders();
@@ -851,8 +915,14 @@ function createRemoteGateway(opts = {}) {
       const method = String(req.method || "GET").toUpperCase();
       const httpsReq = isHttpsRequest(req);
 
+      const httpsHeaders = buildHttpsHeaders(httpsReq);
+
       if (!isAllowedHost(req)) {
-        return sendJson(res, 421, { ok: false, error: "Misdirected host" });
+        logGatewayEvent("421 misdirected-host", {
+          host: (req.headers && req.headers.host) || "",
+          ip: getClientIp(req),
+        });
+        return sendJson(res, 421, { ok: false, error: "Misdirected host" }, httpsHeaders);
       }
 
       const corsHeaders = isCorsAllowedPath(p) ? buildCorsHeaders(req) : {};
@@ -860,6 +930,7 @@ function createRemoteGateway(opts = {}) {
         res.writeHead(204, {
           "Cache-Control": "no-store",
           "X-Content-Type-Options": "nosniff",
+          ...httpsHeaders,
           ...corsHeaders,
         });
         return res.end();
@@ -884,17 +955,74 @@ function createRemoteGateway(opts = {}) {
         hasScopedBearer ||
         hasGoogleBearer ||
         hasCallbackToken;
+      const rawSfs = String((req.headers && req.headers["sec-fetch-site"]) || "").trim().toLowerCase();
       if (isCrossSiteMutation(req) && !allowCrossSite) {
-        return sendJson(res, 403, { ok: false, error: "Cross-site request blocked" });
+        logGatewayEvent("403 csrf-blocked", {
+          method,
+          path: p,
+          sfs: rawSfs,
+          origin: (req.headers && req.headers.origin) || "",
+          host: (req.headers && req.headers.host) || "",
+          ip: getClientIp(req),
+          ua: (req.headers && req.headers["user-agent"]) || "",
+        });
+        return sendJson(res, 403, { ok: false, error: "Cross-site request blocked" }, httpsHeaders);
       }
 
-      // Unauthenticated allowlist (strictly limited to health, sign-in shell, and Google OAuth endpoints)
+      // Unauthenticated allowlist (strictly limited to health, static trust metadata, sign-in shell, and Google OAuth endpoints)
       if (p === "/_remote/health" && (method === "GET" || method === "HEAD")) {
         if (method === "HEAD") {
-          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...httpsHeaders });
           return res.end();
         }
-        return sendJson(res, 200, { ok: true });
+        return sendJson(res, 200, { ok: true }, httpsHeaders);
+      }
+
+      if (p === "/robots.txt" && (method === "GET" || method === "HEAD")) {
+        const body = Buffer.from("User-agent: *\nDisallow: /\n", "utf8");
+        res.writeHead(200, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Content-Length": String(body.length),
+          "Cache-Control": "public, max-age=86400",
+          "X-Content-Type-Options": "nosniff",
+          ...httpsHeaders,
+        });
+        return res.end(method === "HEAD" ? undefined : body);
+      }
+
+      if (p === "/favicon.ico" && (method === "GET" || method === "HEAD")) {
+        const svg = Buffer.from(
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#080d16"/><rect x="4" y="4" width="24" height="24" rx="5" fill="#101827" stroke="#3b82f6" stroke-width="2"/><path d="M11 22V10h6a4 4 0 0 1 0 8h-3v4h-3zm3-7h3a1.5 1.5 0 0 0 0-3h-3v3z" fill="#60a5fa"/></svg>',
+          "utf8"
+        );
+        res.writeHead(200, {
+          "Content-Type": "image/svg+xml; charset=utf-8",
+          "Content-Length": String(svg.length),
+          "Cache-Control": "public, max-age=86400",
+          "X-Content-Type-Options": "nosniff",
+          ...httpsHeaders,
+        });
+        return res.end(method === "HEAD" ? undefined : svg);
+      }
+
+      if (p === "/.well-known/security.txt" && (method === "GET" || method === "HEAD")) {
+        const handle = auth.getStatus().handle;
+        const canonicalHost = handle ? `${handle}.${remoteDomain}` : remoteDomain;
+        const body = Buffer.from(
+          `Contact: https://github.com/tekjanson/pocket-cloud-public/security\n` +
+            `Policy: https://github.com/tekjanson/pocket-cloud-public/blob/main/SECURITY.md\n` +
+            `Canonical: https://${canonicalHost}/.well-known/security.txt\n` +
+            `Expires: 2028-12-31T00:00:00.000Z\n`,
+          "utf8"
+        );
+        res.writeHead(200, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Content-Length": String(body.length),
+          "Cache-Control": "public, max-age=86400",
+          "X-Content-Type-Options": "nosniff",
+          ...httpsHeaders,
+        });
+        return res.end(method === "HEAD" ? undefined : body);
       }
 
       if (p === "/_remote/oauth/authorize" && (method === "GET" || method === "HEAD")) {
@@ -930,7 +1058,7 @@ function createRemoteGateway(opts = {}) {
           redirectUri,
           state,
         });
-        return sendHtml(res, 200, html);
+        return sendHtml(res, 200, html, httpsHeaders);
       }
 
       if (p === "/_remote/oauth/authorize" && method === "POST") {
@@ -1073,24 +1201,33 @@ function createRemoteGateway(opts = {}) {
         const safeNext = sanitizeNextPath(urlObj.searchParams.get("next"));
         const html = renderLoginPage({ configured: st.configured, totpEnabled: st.totpEnabled, safeNext });
         if (method === "HEAD") {
-          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+          res.writeHead(200, {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Referrer-Policy": "same-origin",
+            "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+            ...httpsHeaders,
+          });
           return res.end();
         }
-        return sendHtml(res, 200, html);
+        return sendHtml(res, 200, html, httpsHeaders);
       }
 
       if (p === "/_remote/api/login" && method === "POST") {
         if (!auth.isConfigured()) {
-          return sendJson(res, 503, { ok: false, error: "Remote passphrase is not configured on this cluster yet" });
+          return sendJson(res, 503, { ok: false, error: "Remote passphrase is not configured on this cluster yet" }, httpsHeaders);
         }
         const ip = getClientIp(req);
         const rl = checkRateLimit(ip);
         if (rl.limited) {
+          logGatewayEvent("login-rate-limited", { ip, status: 429, waitSec: rl.waitSec });
           return sendJson(
             res,
             429,
             { ok: false, error: `Too many failed sign-in attempts. Try again in ${rl.waitSec}s.` },
-            { "Retry-After": String(rl.waitSec) }
+            { "Retry-After": String(rl.waitSec), ...httpsHeaders }
           );
         }
         const body = await readJsonBody(req);
@@ -1099,17 +1236,19 @@ function createRemoteGateway(opts = {}) {
         const totpOk = !st.totpEnabled || auth.verifyTotp(body.totp || "");
         if (!passOk || !totpOk) {
           recordFailure(ip);
+          logGatewayEvent("login-failed", { ip, status: 401 });
           await new Promise((r) => setTimeout(r, 250));
-          return sendJson(res, 401, { ok: false, error: "Invalid passphrase or authenticator code" });
+          return sendJson(res, 401, { ok: false, error: "Invalid passphrase or authenticator code" }, httpsHeaders);
         }
         clearFailures(ip);
+        logGatewayEvent("login-ok", { ip, status: 200 });
         const cookie = auth.issueSessionCookie({ isHttps: httpsReq });
         const redirect = sanitizeNextPath(body.next);
         return sendJson(
           res,
           200,
           { ok: true, authenticated: true, redirect },
-          { "Set-Cookie": cookie.header }
+          { "Set-Cookie": cookie.header, ...httpsHeaders }
         );
       }
 
@@ -1228,10 +1367,10 @@ function createRemoteGateway(opts = {}) {
       if (p === "/_remote/security" && (method === "GET" || method === "HEAD")) {
         const st = auth.getStatus();
         if (method === "HEAD") {
-          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", ...httpsHeaders });
           return res.end();
         }
-        return sendHtml(res, 200, renderSecurityPage({ handle: st.handle, totpEnabled: st.totpEnabled }));
+        return sendHtml(res, 200, renderSecurityPage({ handle: st.handle, totpEnabled: st.totpEnabled }), httpsHeaders);
       }
 
       if (p === "/_remote/api/session" && method === "GET") {
@@ -1241,7 +1380,7 @@ function createRemoteGateway(opts = {}) {
           authenticated: true,
           totpEnabled: st.totpEnabled,
           handle: st.handle,
-        });
+        }, httpsHeaders);
       }
 
       if (p === "/_remote/api/totp/setup" && method === "POST") {
@@ -1302,6 +1441,7 @@ function createRemoteGateway(opts = {}) {
         );
       }
 
+      const stripCrossSite = rawSfs === "cross-site";
       if (p.startsWith("/_vault-drop/")) {
         const dropStatePath = path.join(clusterDir, "secret-drop.json");
         let dropPort = 0;
@@ -1312,18 +1452,18 @@ function createRemoteGateway(opts = {}) {
           dropExp = Number(raw && raw.expiresAt) || 0;
         } catch {}
         if (!dropPort || dropPort < 1024 || dropPort > 65535 || (dropExp && Date.now() > dropExp)) {
-          return sendJson(res, 404, { ok: false, error: "No active secret drop session" });
+          return sendJson(res, 404, { ok: false, error: "No active secret drop session" }, httpsHeaders);
         }
         const subPath = p.slice("/_vault-drop".length) + (urlObj.search || "");
-        return proxyHttpRequest(req, res, { targetPort: dropPort, targetPath: subPath });
+        return proxyHttpRequest(req, res, { targetPort: dropPort, targetPath: subPath, stripCrossSite });
       }
 
       if (rewriteTargetPath) {
         console.log("[remote-gateway] even-ai", method, p, "->", rewriteTargetPath);
-        return proxyHttpRequest(req, res, { targetPath: rewriteTargetPath });
+        return proxyHttpRequest(req, res, { targetPath: rewriteTargetPath, stripCrossSite });
       }
 
-      return proxyHttpRequest(req, res);
+      return proxyHttpRequest(req, res, { stripCrossSite });
     } catch (err) {
       const code = err && err.statusCode ? err.statusCode : 500;
       return sendJson(res, code, { ok: false, error: err && err.message ? err.message : "Internal gateway error" });

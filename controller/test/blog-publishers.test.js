@@ -7,9 +7,12 @@ const path = require("node:path");
 const { describe, it } = require("node:test");
 
 const {
+  HASHNODE_GQL_URL,
   docJsonToMarkdown,
+  inferDevtoTags,
   buildBlueskyPost,
   publishToDevto,
+  verifyHashnodeCredentials,
   publishToHashnode,
   publishToBluesky,
   crossPostArticles,
@@ -134,6 +137,26 @@ describe("blog-publishers docJsonToMarkdown & Bluesky formatting", () => {
       assert.equal(slice, `#${f.features[0].tag}`);
     }
   });
+
+  it("selects game-dev & knowledge-graph tags for Dev.to and Bluesky", () => {
+    const gamePost = {
+      title: "Building a Knowledge-Graph-Driven Roguelite: Blink the End",
+      category: "Game Dev & Knowledge Graph",
+    };
+    const devtoTags = inferDevtoTags(gamePost);
+    assert.ok(devtoTags.includes("gamedev"));
+    assert.ok(devtoTags.includes("knowledgegraph"));
+    assert.ok(devtoTags.length <= 4);
+
+    const bsky = buildBlueskyPost(gamePost, "A 22-node loop graph drives every run.");
+    assert.ok(bsky.text.includes("#GameDev"));
+    assert.ok(bsky.text.includes("#IndieGame"));
+    assert.ok(bsky.facets.length === 3);
+    const buf = Buffer.from(bsky.text, "utf8");
+    for (const f of bsky.facets) {
+      assert.equal(buf.subarray(f.index.byteStart, f.index.byteEnd).toString("utf8"), `#${f.features[0].tag}`);
+    }
+  });
 });
 
 describe("blog-publishers Tier 1 API calls & ledger idempotency", () => {
@@ -168,7 +191,9 @@ describe("blog-publishers Tier 1 API calls & ledger idempotency", () => {
         assert.equal(body.article.canonical_url, "https://example.com/waymark/public/1/post/doc123456789012345678");
         return { ok: true, status: 201, json: async () => ({ id: 99, url: "https://dev.to/alex/post-99" }) };
       }
-      if (url === "https://gql.hashnode.com/") {
+      if (url === HASHNODE_GQL_URL) {
+        assert.equal(HASHNODE_GQL_URL, "https://gql-beta.hashnode.com/");
+        assert.equal(opts.headers.Authorization, "Bearer hn-pat-123");
         const body = JSON.parse(opts.body);
         if (body.query.includes("publications(")) {
           hits.hashnodeMe += 1;
@@ -182,6 +207,8 @@ describe("blog-publishers Tier 1 API calls & ledger idempotency", () => {
         }
         hits.hashnodePub += 1;
         assert.equal(body.variables.input.publicationId, "pub123");
+        assert.equal(body.variables.input.coverImage, post.photo);
+        assert.equal(body.variables.input.coverImageOptions, undefined);
         return {
           ok: true,
           status: 200,
@@ -328,6 +355,124 @@ describe("blog-publishers Tier 1 API calls & ledger idempotency", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("blog-publishers Hashnode GraphQL endpoint & error handling", () => {
+  it("reports explicit non-JSON redirect error when Hashnode returns an HTML announcement page", async () => {
+    const mockFetch = async () => ({
+      ok: true,
+      status: 200,
+      redirected: true,
+      url: "https://hashnode.com/changelog/2026-05-13-graphql-api-paid-access",
+      headers: { get: (k) => (k.toLowerCase() === "content-type" ? "text/html; charset=utf-8" : "") },
+      text: async () => "<!DOCTYPE html><html><head><title>GraphQL API is moving to a paid offering | Hashnode</title></head><body>Moved</body></html>",
+    });
+
+    await assert.rejects(
+      () => verifyHashnodeCredentials({ token: "hn-pat-123", fetchFn: mockFetch }),
+      (err) => {
+        assert.equal(err.nonJson, true);
+        assert.equal(err.statusCode, 200);
+        assert.equal(err.finalUrl, "https://hashnode.com/changelog/2026-05-13-graphql-api-paid-access");
+        assert.match(err.message, /non-JSON response/);
+        assert.match(err.message, /HTTP 200/);
+        assert.match(err.message, /text\/html/);
+        assert.match(err.message, /redirected to https:\/\/hashnode\.com\/changelog\/2026-05-13-graphql-api-paid-access/);
+        assert.match(err.message, /GraphQL API is moving to a paid offering \| Hashnode/);
+        return true;
+      }
+    );
+  });
+
+  it("reports explicit redirect error on unfollowed 301 response", async () => {
+    const mockFetch = async () => ({
+      ok: false,
+      status: 301,
+      headers: { get: (k) => (k.toLowerCase() === "location" ? "https://hashnode.com/announcements/graphql-api" : "") },
+    });
+
+    await assert.rejects(
+      () => verifyHashnodeCredentials({ token: "hn-pat-123", fetchFn: mockFetch }),
+      (err) => {
+        assert.equal(err.statusCode, 301);
+        assert.match(err.message, /endpoint redirected \(HTTP 301 -> https:\/\/hashnode\.com\/announcements\/graphql-api\)/);
+        return true;
+      }
+    );
+  });
+
+  it("surfaces GraphQL error message and code from verifyHashnodeCredentials", async () => {
+    const mockFetch = async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json; charset=utf-8" : "") },
+      text: async () => JSON.stringify({
+        errors: [{ message: "You must be logged in", extensions: { code: "UNAUTHENTICATED" } }],
+        data: { me: null },
+      }),
+    });
+
+    await assert.rejects(
+      () => verifyHashnodeCredentials({ token: "bad-pat", fetchFn: mockFetch }),
+      (err) => {
+        assert.equal(err.code, "UNAUTHENTICATED");
+        assert.equal(err.message, "Hashnode auth failed: You must be logged in (UNAUTHENTICATED)");
+        return true;
+      }
+    );
+  });
+
+  it("reports non-JSON HTML errors and Pro-plan FORBIDDEN errors from publishToHashnode", async () => {
+    const post = {
+      docId: "doc123",
+      title: "Test Post",
+      category: "AI",
+      canonicalUrl: "https://example.com/post/1",
+    };
+
+    const htmlFetch = async () => ({
+      ok: true,
+      status: 200,
+      redirected: true,
+      url: "https://hashnode.com/changelog/2026-05-13-graphql-api-paid-access",
+      headers: { get: (k) => (k.toLowerCase() === "content-type" ? "text/html; charset=utf-8" : "") },
+      text: async () => "<html><head><title>GraphQL API moved</title></head></html>",
+    });
+
+    await assert.rejects(
+      () => publishToHashnode(post, { markdown: "Body", token: "hn-pat", publicationId: "pub1", fetchFn: htmlFetch }),
+      (err) => {
+        assert.equal(err.nonJson, true);
+        assert.match(err.message, /Hashnode publish failed: non-JSON response/);
+        assert.match(err.message, /GraphQL API moved/);
+        return true;
+      }
+    );
+
+    const proFetch = async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: (k) => (k.toLowerCase() === "content-type" ? "application/json" : "") },
+      text: async () => JSON.stringify({
+        errors: [{
+          message: "Publication does not have an active Pro plan. Upgrade in your dashboard to access this via the API.",
+          extensions: { code: "FORBIDDEN" },
+        }],
+        data: null,
+      }),
+    });
+
+    await assert.rejects(
+      () => publishToHashnode(post, { markdown: "Body", token: "hn-pat", publicationId: "pub1", fetchFn: proFetch }),
+      (err) => {
+        assert.equal(err.code, "FORBIDDEN");
+        assert.equal(err.proRequired, true);
+        assert.match(err.message, /Hashnode publish failed: Publication does not have an active Pro plan/);
+        assert.match(err.message, /\(FORBIDDEN\)/);
+        return true;
+      }
+    );
   });
 });
 

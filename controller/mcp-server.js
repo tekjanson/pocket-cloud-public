@@ -429,6 +429,11 @@ const TOOLS = [
             "growth",
             "context_sync",
             "context_sync_status",
+            "discourse_subgraphs",
+            "capabilities",
+            "explore_combos",
+            "combo_benchmark",
+            "combo_feedback",
           ],
           description: "Graph operation (default: summary)",
         },
@@ -670,6 +675,9 @@ const TOOLS = [
             "colab_stop",
             "series_status",
             "series_create",
+            "cel_series_status",
+            "cel_series_create",
+            "cel_series_reroll_beat",
             "burner_status",
             "burner_config",
             "burner_start",
@@ -677,6 +685,13 @@ const TOOLS = [
             "burner_spin",
             "burner_queue_add",
             "burner_queue_remove",
+            "motion_ref_search",
+            "motion_ref_list",
+            "motion_ref_import",
+            "motion_fit_evaluate",
+            "motion_fit_optimize",
+            "motion_fit_approve",
+            "motion_fit_render_compare",
           ],
           description: "Video Studio operation (default: list)",
         },
@@ -708,7 +723,9 @@ const TOOLS = [
         includeWarnings: { type: "boolean", description: "Also pipe QA warnings into feedback queue for action=qa" },
         launchAgent: { type: "boolean", description: "Launch multimodal AGY visual QA agent ('bullshit detector') for action=qa" },
         autoRevise: { type: "boolean", description: "Automatically trigger AGY revision if QA finds open issues" },
-        sceneId: { type: "string", description: "Target scene ID for reroll_scene or add_feedback" },
+        sceneId: { type: "string", description: "Target scene ID for reroll_scene, cel_series_reroll_beat, or add_feedback" },
+        premiseId: { type: "string", description: "Premise ID for cel_series_create" },
+        beatPatch: { type: "object", description: "Beat override fields for cel_series_reroll_beat" },
         timestampSec: { type: "number", description: "Video timestamp in seconds for add_feedback" },
         note: { type: "string", description: "Feedback text or build note" },
         description: { type: "string", description: "Video description override for update_youtube" },
@@ -724,6 +741,15 @@ const TOOLS = [
         codeOrUrl: { type: "string", description: "Google OAuth code or callback URL for colab_exchange_code" },
         keepSession: { type: "boolean", description: "Keep Colab VM running after colab_render completes" },
         privacyStatus: { type: "string", enum: ["public", "unlisted", "private"], description: "YouTube upload privacy (daily_run defaults to public; regular publish defaults to unlisted)" },
+        refId: { type: "string", description: "Motion reference clip ID for motion_fit_*" },
+        actorId: { type: "string", description: "StageKit actor ID for motion_fit_*" },
+        query: { type: "string", description: "Search query for motion_ref_search" },
+        creature: { type: "string", description: "Creature/character name for motion_ref_search / motion_ref_import" },
+        actionName: { type: "string", description: "Target motion action (e.g. trot, jump, flap) for motion_ref_search / motion_ref_import" },
+        clipUrl: { type: "string", description: "Direct or YouTube video URL for motion_ref_import" },
+        maxIterations: { type: "integer", description: "Auto-Fit iteration budget (8-200) for motion_fit_optimize" },
+        allowCadenceTune: { type: "boolean", description: "Allow optimizer to tune scene cadence FPS for motion_fit_optimize" },
+        approve: { type: "boolean", description: "Automatically approve and apply winning fit for motion_fit_optimize" },
       },
     },
   },
@@ -1520,6 +1546,91 @@ async function runTool(name, args = {}) {
       const { standards } = require("../shared/knowledge-graph");
       return standards.waymarkContextSync.getContextSyncStatus();
     }
+    if (act === "discourse_subgraphs") {
+      const { standards } = require("../shared/knowledge-graph");
+      const dStore = standards.createDiscourseStore();
+      return { ok: true, stats: dStore.getStats(), subgraphs: dStore.listSubgraphs() };
+    }
+    if (act === "capabilities") {
+      const { standards } = require("../shared/knowledge-graph");
+      const sq = store._sqliteStore;
+      const recs = sq && typeof sq.listCapabilitySummaries === "function" ? sq.listCapabilitySummaries() : [];
+      return {
+        ok: true,
+        count: recs.length,
+        cards: recs.map((r) => r.capabilityCard).filter(Boolean),
+        atlas: standards.capabilitySummarizer.buildCapabilityAtlas(recs.map((r) => r.capabilityCard).filter(Boolean)),
+      };
+    }
+    if (act === "explore_combos") {
+      const { standards } = require("../shared/knowledge-graph");
+      const sq = store._sqliteStore;
+      const cStore = standards.createCodeStore();
+      const dStore = standards.createDiscourseStore();
+      const stored = sq && typeof sq.listCapabilitySummaries === "function" ? sq.listCapabilitySummaries() : [];
+      const cards = stored.length
+        ? stored.filter((r) => r.kind === "app" || r.kind === "shared_lib").map((r) => r.capabilityCard).filter(Boolean)
+        : (await standards.capabilitySummarizer.buildAllCapabilityCards({
+            store,
+            codeStore: cStore.isAvailable() ? cStore : null,
+            discourseStore: dStore.isAvailable() ? dStore : null,
+            repoRoot: REPO_ROOT,
+            mode: "deterministic",
+            includeIntegrations: false,
+          })).cards;
+      const vs = standards.semantic.createVectorStore(
+        store.filePath ? store.filePath.replace(/\.json$/i, "") + ".vectors.json" : null,
+        { sqliteStore: sq || null }
+      );
+      return await standards.bridgeExplorer.exploreBridgeCombos({
+        store,
+        codeStore: cStore.isAvailable() ? cStore : null,
+        discourseStore: dStore.isAvailable() ? dStore : null,
+        cards,
+        vectorStore: vs,
+        mode: "deterministic",
+        top: args.limit || 20,
+        ownerFilter: args.nodeId || null,
+        persist: true,
+      });
+    }
+    if (act === "combo_benchmark") {
+      const { standards } = require("../shared/knowledge-graph");
+      const sq = store._sqliteStore;
+      const cStore = standards.createCodeStore();
+      const dStore = standards.createDiscourseStore();
+      const stored = sq && typeof sq.listCapabilitySummaries === "function" ? sq.listCapabilitySummaries() : [];
+      const cards = stored.length
+        ? stored.filter((r) => r.kind === "app" || r.kind === "shared_lib").map((r) => r.capabilityCard).filter(Boolean)
+        : (await standards.capabilitySummarizer.buildAllCapabilityCards({
+            store,
+            codeStore: cStore.isAvailable() ? cStore : null,
+            discourseStore: dStore.isAvailable() ? dStore : null,
+            repoRoot: REPO_ROOT,
+            mode: "deterministic",
+            includeIntegrations: false,
+          })).cards;
+      const vs = standards.semantic.createVectorStore(
+        store.filePath ? store.filePath.replace(/\.json$/i, "") + ".vectors.json" : null,
+        { sqliteStore: sq || null }
+      );
+      return standards.bridgeExplorer.runRetrodictionBenchmark({
+        store,
+        codeStore: cStore.isAvailable() ? cStore : null,
+        discourseStore: dStore.isAvailable() ? dStore : null,
+        cards,
+        vectorStore: vs,
+      });
+    }
+    if (act === "combo_feedback") {
+      const { standards } = require("../shared/knowledge-graph");
+      const id = args.proposalId || args.target || "";
+      if (!id) throw new Error("Missing proposalId for cluster_graph action=combo_feedback");
+      return standards.bridgeExplorer.recordComboFeedback(store, id, {
+        status: args.query || "accepted",
+        feedbackNote: (args.params && args.params.note) || "",
+      });
+    }
     if (act === "context_sync") {
       const { standards } = require("../shared/knowledge-graph");
       const wcs = standards.waymarkContextSync;
@@ -1909,6 +2020,25 @@ async function runTool(name, args = {}) {
         ...(args.voiceId ? { voice: { voiceId: args.voiceId, mode: args.voiceMode || "cloned" } } : {}),
       });
     }
+    if (act === "cel_series_status") {
+      return await callVideoStudio("GET", "/api/series/cel");
+    }
+    if (act === "cel_series_create") {
+      return await callVideoStudio("POST", "/api/series/cel/episodes", {
+        ...(args.projectId ? { projectId: args.projectId } : {}),
+        ...(args.premiseId ? { premiseId: args.premiseId } : {}),
+        ...(args.title ? { title: args.title } : {}),
+        ...(args.format ? { format: args.format } : {}),
+        ...(args.voiceId ? { voice: { voiceId: args.voiceId, mode: args.voiceMode || "baseline" } } : {}),
+      });
+    }
+    if (act === "cel_series_reroll_beat") {
+      if (!args.projectId || !args.sceneId) throw new Error("projectId and sceneId are required for cel_series_reroll_beat");
+      return await callVideoStudio("POST", `/api/series/cel/episodes/${encodeURIComponent(args.projectId)}/reroll-beat`, {
+        sceneId: args.sceneId,
+        beatPatch: args.beatPatch && typeof args.beatPatch === "object" ? args.beatPatch : {},
+      });
+    }
     if (act === "burner_status") {
       return await callVideoStudio("GET", `/api/burner/status${args.force ? "?refresh=1" : ""}`);
     }
@@ -1993,6 +2123,91 @@ async function runTool(name, args = {}) {
     if (act === "context_sync_status") {
       const { standards } = require("../shared/knowledge-graph");
       return standards.waymarkContextSync.getContextSyncStatus();
+    }
+    if (act === "discourse_subgraphs") {
+      const { standards } = require("../shared/knowledge-graph");
+      const dStore = standards.createDiscourseStore();
+      return { ok: true, stats: dStore.getStats(), subgraphs: dStore.listSubgraphs() };
+    }
+    if (act === "capabilities") {
+      const { standards } = require("../shared/knowledge-graph");
+      const sq = store._sqliteStore;
+      const recs = sq && typeof sq.listCapabilitySummaries === "function" ? sq.listCapabilitySummaries() : [];
+      return {
+        ok: true,
+        count: recs.length,
+        cards: recs.map((r) => r.capabilityCard).filter(Boolean),
+        atlas: standards.capabilitySummarizer.buildCapabilityAtlas(recs.map((r) => r.capabilityCard).filter(Boolean)),
+      };
+    }
+    if (act === "explore_combos") {
+      const { standards } = require("../shared/knowledge-graph");
+      const sq = store._sqliteStore;
+      const cStore = standards.createCodeStore();
+      const dStore = standards.createDiscourseStore();
+      const stored = sq && typeof sq.listCapabilitySummaries === "function" ? sq.listCapabilitySummaries() : [];
+      const cards = stored.length
+        ? stored.filter((r) => r.kind === "app" || r.kind === "shared_lib").map((r) => r.capabilityCard).filter(Boolean)
+        : (await standards.capabilitySummarizer.buildAllCapabilityCards({
+            store,
+            codeStore: cStore.isAvailable() ? cStore : null,
+            discourseStore: dStore.isAvailable() ? dStore : null,
+            repoRoot: REPO_ROOT,
+            mode: "deterministic",
+            includeIntegrations: false,
+          })).cards;
+      const vs = standards.semantic.createVectorStore(
+        store.filePath ? store.filePath.replace(/\.json$/i, "") + ".vectors.json" : null,
+        { sqliteStore: sq || null }
+      );
+      return await standards.bridgeExplorer.exploreBridgeCombos({
+        store,
+        codeStore: cStore.isAvailable() ? cStore : null,
+        discourseStore: dStore.isAvailable() ? dStore : null,
+        cards,
+        vectorStore: vs,
+        mode: "deterministic",
+        top: args.limit || 20,
+        ownerFilter: args.nodeId || null,
+        persist: true,
+      });
+    }
+    if (act === "combo_benchmark") {
+      const { standards } = require("../shared/knowledge-graph");
+      const sq = store._sqliteStore;
+      const cStore = standards.createCodeStore();
+      const dStore = standards.createDiscourseStore();
+      const stored = sq && typeof sq.listCapabilitySummaries === "function" ? sq.listCapabilitySummaries() : [];
+      const cards = stored.length
+        ? stored.filter((r) => r.kind === "app" || r.kind === "shared_lib").map((r) => r.capabilityCard).filter(Boolean)
+        : (await standards.capabilitySummarizer.buildAllCapabilityCards({
+            store,
+            codeStore: cStore.isAvailable() ? cStore : null,
+            discourseStore: dStore.isAvailable() ? dStore : null,
+            repoRoot: REPO_ROOT,
+            mode: "deterministic",
+            includeIntegrations: false,
+          })).cards;
+      const vs = standards.semantic.createVectorStore(
+        store.filePath ? store.filePath.replace(/\.json$/i, "") + ".vectors.json" : null,
+        { sqliteStore: sq || null }
+      );
+      return standards.bridgeExplorer.runRetrodictionBenchmark({
+        store,
+        codeStore: cStore.isAvailable() ? cStore : null,
+        discourseStore: dStore.isAvailable() ? dStore : null,
+        cards,
+        vectorStore: vs,
+      });
+    }
+    if (act === "combo_feedback") {
+      const { standards } = require("../shared/knowledge-graph");
+      const id = args.proposalId || args.target || "";
+      if (!id) throw new Error("Missing proposalId for cluster_graph action=combo_feedback");
+      return standards.bridgeExplorer.recordComboFeedback(store, id, {
+        status: args.query || "accepted",
+        feedbackNote: (args.params && args.params.note) || "",
+      });
     }
     if (act === "context_sync") {
       const { standards } = require("../shared/knowledge-graph");
@@ -2093,6 +2308,85 @@ async function runTool(name, args = {}) {
         privacyStatus: args.privacyStatus || undefined,
         rerenderThumbnail: Boolean(args.rerenderThumbnail),
       });
+    }
+    if (act === "motion_ref_list") {
+      const qs = new URLSearchParams();
+      if (args.query) qs.set("q", String(args.query));
+      const suf = qs.toString() ? `?${qs.toString()}` : "";
+      return await callVideoStudio("GET", `/api/motion-refs${suf}`);
+    }
+    if (act === "motion_ref_search") {
+      return await callVideoStudio("POST", "/api/motion-refs/search", {
+        query: args.query || "",
+        creature: args.creature || "",
+        action: args.actionName || "",
+      });
+    }
+    if (act === "motion_ref_import") {
+      if (!args.clipUrl) throw new Error("clipUrl is required for motion_ref_import");
+      return await callVideoStudio("POST", "/api/motion-refs/import", {
+        sourceType: "url",
+        url: args.clipUrl,
+        label: args.title || "",
+        creature: args.creature || "",
+        action: args.actionName || "",
+      });
+    }
+    if (act === "motion_fit_evaluate") {
+      if (!args.sceneId || !args.actorId || !args.refId) {
+        throw new Error("sceneId, actorId, and refId are required for motion_fit_evaluate");
+      }
+      return await callVideoStudio(
+        "POST",
+        `/api/projects/${pid}/manual/scenes/${encodeURIComponent(args.sceneId)}/motion-fit/evaluate`,
+        { actorId: args.actorId, refId: args.refId }
+      );
+    }
+    if (act === "motion_fit_optimize") {
+      if (!args.sceneId || !args.actorId || !args.refId) {
+        throw new Error("sceneId, actorId, and refId are required for motion_fit_optimize");
+      }
+      const res = await callVideoStudio(
+        "POST",
+        `/api/projects/${pid}/manual/scenes/${encodeURIComponent(args.sceneId)}/motion-fit/optimize`,
+        {
+          actorId: args.actorId,
+          refId: args.refId,
+          maxIterations: args.maxIterations || 60,
+          allowCadenceTune: Boolean(args.allowCadenceTune),
+          sync: true,
+        },
+        { timeoutMs: 120000 }
+      );
+      if (args.approve && res && res.result) {
+        await callVideoStudio(
+          "POST",
+          `/api/projects/${pid}/manual/scenes/${encodeURIComponent(args.sceneId)}/motion-fit/approve`,
+          { actorId: args.actorId }
+        );
+      }
+      return res;
+    }
+    if (act === "motion_fit_approve") {
+      if (!args.sceneId || !args.actorId) {
+        throw new Error("sceneId and actorId are required for motion_fit_approve");
+      }
+      return await callVideoStudio(
+        "POST",
+        `/api/projects/${pid}/manual/scenes/${encodeURIComponent(args.sceneId)}/motion-fit/approve`,
+        { actorId: args.actorId }
+      );
+    }
+    if (act === "motion_fit_render_compare") {
+      if (!args.sceneId || !args.refId) {
+        throw new Error("sceneId and refId are required for motion_fit_render_compare");
+      }
+      return await callVideoStudio(
+        "POST",
+        `/api/projects/${pid}/manual/scenes/${encodeURIComponent(args.sceneId)}/motion-fit/render-compare`,
+        { actorId: args.actorId || "", refId: args.refId },
+        { timeoutMs: 180000 }
+      );
     }
     throw new Error(`Unsupported cluster_video action '${act}'`);
   }

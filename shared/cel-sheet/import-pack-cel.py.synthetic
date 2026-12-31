@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "premade-2d-pack-importer",
+      "user_intent": "Normalize premade 2D sprite strips, subfolders, or PNG sequences (Kenney, itch.io, CraftPix) into canonical schemaVersion 2 cel-sheet atlases with silhouette landmarks, QA sheets, and WebP previews",
+      "trigger": "cel_sheet.import_pack",
+      "steps": [
+        "setup:load_sprite_frames_from_dir_strip_or_explicit_list",
+        "transform:key_background_normalize_framing_apply_outline_and_extract_landmarks",
+        "emit:write_cel12_atlas_manifest_qa_sheet_webp_preview_and_spec"
+      ],
+      "outcome": "Normalized premade 2D cel sprite pack ready for QA and Video Studio or Blink the End playback"
+    }
+  ]
+}

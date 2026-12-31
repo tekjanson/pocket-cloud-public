@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "cel-sheet-grade-animation-quality",
+      "user_intent": "Grade compiled cel-sheet packs on movement realism, loop closure, framing, grounding, and B2E style integrity so animation repairs run worst-first",
+      "trigger": "cel_sheet.grade_animation_quality",
+      "steps": [
+        "setup:load_atlas_frames_manifest_and_seed_image",
+        "transform:score_locomotion_biomechanics_smoothness_framing_grounding_and_style",
+        "verify:emit_letter_grade_worst_clip_defects_and_recommended_strategy"
+      ],
+      "outcome": "Deterministic 0-100 animation movement quality score and defect report for worst-first remediation"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "paper-motion-sprite",
+      "user_intent": "Render Canvas 2D die-cut cream paper rim sprites with LRU caching, altitude-scaled contact shadows, and edge-darken flips",
+      "trigger": "paper_motion.sprite",
+      "steps": [
+        "setup:lookup_or_bake_8dir_die_cut_rim_canvas_in_lru_cache",
+        "transform:apply_scale_rotation_anchor_alpha_and_altitude_shadow",
+        "render:draw_paper_actor_and_contact_shadow_onto_2d_context"
+      ],
+      "outcome": "Crisp cached die-cut paper actors with grounded shadows at 60fps"
+    }
+  ]
+}

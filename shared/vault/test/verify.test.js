@@ -657,4 +657,270 @@ describe("shared/vault LastPass CLI client & multi-provider vault", () => {
     assert.equal(lpOnlyMeta.entries.length, 2);
     assert.equal((await lpOnlyVault.resolveSecret("GitHub PAT")).password, "ghp_lastpass_token_123");
   });
+
+  it("supports searchEntries, ambiguity rejection, and blind stdin-only upsertEntry on createLastPassClient", async () => {
+    const tmpBin = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "pc-lpass-rw-")), "lpass");
+    fs.writeFileSync(tmpBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+    const store = [
+      { id: "9001", name: "reddit.com", group: "", url: "https://reddit.com", username: "user-a", password: "SecretA!", note: "note-a" },
+      { id: "9002", name: "reddit.com", group: "Social", url: "https://reddit.com", username: "user-b", password: "SecretB!", note: "note-b" },
+      { id: "9003", name: "Discord", group: "Social", url: "https://discord.com", username: "disc-u", password: "SecretDisc!", note: "private note" },
+    ];
+
+    const spawnCalls = [];
+    const buildLs = () =>
+      store
+        .map((e) => [e.id, e.name, "", e.group, e.url, e.username].join(LPASS_FIELD_SEP))
+        .join("\n");
+
+    const lp = createLastPassClient({
+      binary: tmpBin,
+      sync: "auto",
+      inferServiceId,
+      execFileFn: async (_bin, args) => {
+        if (args[0] === "--version") return { ok: true, exitCode: 0, stdout: "LastPass CLI v1.6.2\n", stderr: "" };
+        if (args[0] === "status") return { ok: true, exitCode: 0, stdout: "", stderr: "" };
+        if (args[0] === "ls") return { ok: true, exitCode: 0, stdout: buildLs(), stderr: "" };
+        if (args[0] === "show") {
+          const targetId = args[args.length - 1];
+          const found = store.find((s) => s.id === targetId);
+          return found
+            ? { ok: true, exitCode: 0, stdout: JSON.stringify([found]), stderr: "" }
+            : { ok: false, exitCode: 1, stdout: "", stderr: "not found" };
+        }
+        return { ok: false, exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+      spawnFn: async (_bin, args, opts, stdinData) => {
+        spawnCalls.push({ args, stdinData, pinentry: opts.env.LPASS_DISABLE_PINENTRY });
+        if (args[0] === "add") {
+          const fullName = args[args.length - 1];
+          const slash = fullName.indexOf("/");
+          const group = slash > 0 ? fullName.slice(0, slash) : "";
+          const name = slash > 0 ? fullName.slice(slash + 1) : fullName;
+          store.push({ id: "9004", name, group, url: "https://bsky.app", username: "new", password: "pw", note: "" });
+          return { ok: true, exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (args[0] === "edit") {
+          return { ok: true, exitCode: 0, stdout: "", stderr: "" };
+        }
+        return { ok: false, exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+    });
+
+    const found = await lp.searchEntries({ query: "reddit" });
+    assert.equal(found.length, 2);
+    assert.equal(JSON.stringify(found).includes("user-a"), false);
+    assert.equal(JSON.stringify(found).includes("user-b"), false);
+
+    // Ambiguous match must throw 409 without leaking usernames or passwords
+    await assert.rejects(
+      () => lp.resolveEntryMetadata("reddit.com"),
+      (err) =>
+        err.statusCode === 409 &&
+        err.candidates.length === 2 &&
+        !JSON.stringify(err.candidates).includes("user-a") &&
+        !err.message.includes("SecretA!")
+    );
+
+    // Disambiguate by exact ID or folder/name
+    assert.equal((await lp.resolveEntryMetadata("9002")).category, "Social");
+    assert.equal((await lp.resolveEntryMetadata("Social/reddit.com")).id, "9002");
+
+    // Blind create sends password ONLY via stdin, never in argv or return
+    const created = await lp.upsertEntry({
+      name: "Bluesky API",
+      folder: "Social",
+      username: "brand.bsky.social",
+      password: "SuperBlindBskyPassword!1",
+      url: "https://bsky.app",
+      notes: "service=blog-bluesky-api",
+    });
+    assert.equal(created.ok, true);
+    assert.equal(created.created, true);
+    assert.equal(created.id, "9004");
+    assert.equal(JSON.stringify(created).includes("SuperBlindBskyPassword!1"), false);
+    assert.equal(JSON.stringify(created).includes("brand.bsky.social"), false);
+    assert.equal(spawnCalls[0].pinentry, "1");
+    assert.equal(spawnCalls[0].args.join(" ").includes("SuperBlindBskyPassword!1"), false);
+    assert.ok(spawnCalls[0].stdinData.includes("Password: SuperBlindBskyPassword!1"));
+
+    // Blind update edits fields via stdin only
+    const updated = await lp.upsertEntry({
+      name: "Discord",
+      folder: "Social",
+      username: "disc-u2",
+      password: "UpdatedDiscPassword!2",
+      url: "https://discord.com",
+    });
+    assert.equal(updated.ok, true);
+    assert.equal(updated.created, false);
+    assert.equal(updated.id, "9003");
+    assert.equal(JSON.stringify(updated).includes("UpdatedDiscPassword!2"), false);
+    const editCalls = spawnCalls.slice(1);
+    assert.ok(editCalls.some((c) => c.args.includes("--password") && c.stdinData === "UpdatedDiscPassword!2\n"));
+    assert.ok(editCalls.every((c) => !c.args.join(" ").includes("UpdatedDiscPassword!2")));
+  });
+
+  it("blindly cross-saves credentials via importFromLastPass, exportToLastPass, and mirrorLastPass", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pc-vault-bridge-"));
+    const sheetId = "sheet-bridge-123";
+    const pass = "BridgeVaultKey!999";
+    const rowsState = [
+      ["Site", "Username", "Password", "URL", "Category", "Notes"],
+    ];
+
+    const mockSheets = {
+      hasServiceAccount: () => true,
+      async getValues() {
+        return rowsState.map((r) => [...r]);
+      },
+      async updateRange(_sid, range, values) {
+        const m = String(range).match(/^([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?$/);
+        assert.ok(m, `unexpected range ${range}`);
+        const rowIdx = parseInt(m[2], 10) - 1;
+        const startCol = m[1].charCodeAt(0) - 65;
+        while (rowsState.length <= rowIdx) rowsState.push([]);
+        for (let c = 0; c < values[0].length; c += 1) {
+          rowsState[rowIdx][startCol + c] = values[0][c];
+        }
+        return { updatedCells: values[0].length };
+      },
+    };
+
+    const lpEntries = [
+      { id: "5001", name: "reddit.com", category: "Social", url: "https://reddit.com", username: "brand_u", password: "BrandRedditPassword!", notes: "SENSITIVE RAW NOTE" },
+      { id: "5002", name: "reddit.com", category: "", url: "https://reddit.com", username: "other_u", password: "OtherRedditPassword!", notes: "" },
+    ];
+    const upserted = [];
+    let lpLoggedIn = true;
+
+    const mockLp = {
+      async getStatus() {
+        return { installed: true, binaryPath: "/usr/bin/lpass", version: "1.6.2", loggedIn: lpLoggedIn, error: null };
+      },
+      async listEntries() {
+        return lpEntries.map((e) => ({
+          id: e.id,
+          site: e.name,
+          category: e.category,
+          url: e.url,
+          serviceId: null,
+          hasUsername: Boolean(e.username),
+          hasPassword: true,
+          source: "lastpass",
+        }));
+      },
+      async resolveEntryMetadata(query) {
+        const matches = lpEntries.filter(
+          (e) => e.id === query || `${e.category}/${e.name}`.toLowerCase() === String(query).toLowerCase() || e.name.toLowerCase() === String(query).toLowerCase()
+        );
+        if (matches.length === 1) {
+          const m = matches[0];
+          return { id: m.id, site: m.name, category: m.category, url: m.url, serviceId: null, hasUsername: true, hasPassword: true, source: "lastpass" };
+        }
+        if (matches.length > 1) {
+          throw Object.assign(new Error("Ambiguous LastPass entry"), {
+            statusCode: 409,
+            candidates: matches.map((m) => ({ id: m.id, site: m.name, category: m.category, url: m.url })),
+          });
+        }
+        throw Object.assign(new Error("Not found"), { statusCode: 404 });
+      },
+      async resolveSecret(id) {
+        const m = lpEntries.find((e) => e.id === id);
+        if (!m) throw Object.assign(new Error("Not found"), { statusCode: 404 });
+        return { id: m.id, site: m.name, serviceId: null, username: m.username, password: m.password, url: m.url, category: m.category, notes: m.notes, source: "lastpass" };
+      },
+      async upsertEntry(entry) {
+        if (!lpLoggedIn) {
+          throw Object.assign(new Error("LastPass CLI is not logged in"), { statusCode: 401 });
+        }
+        upserted.push({ ...entry });
+        return {
+          ok: true,
+          created: true,
+          id: `lp-${upserted.length}`,
+          site: entry.name,
+          category: entry.folder,
+          url: entry.url,
+          hasUsername: Boolean(entry.username),
+          hasPassword: Boolean(entry.password),
+          source: "lastpass",
+        };
+      },
+    };
+
+    const vault = createVaultClient({ clusterDir: tmpDir, sheetsClient: mockSheets, lastpassClient: mockLp });
+    vault.saveConfig({ sheetId });
+    vault.saveLastPassConfig({ enabled: true });
+    vault.writeLocalKey(pass);
+
+    // Dry-run does not mutate Waymark sheet
+    const dryRes = await vault.importFromLastPass([{ query: "5001", site: "Reddit (brand)", serviceId: "social-reddit-brand", category: "Social" }], { dryRun: true });
+    assert.equal(dryRes.ok, true);
+    assert.equal(dryRes.imported.length, 1);
+    assert.equal(rowsState.length, 1);
+
+    // Ambiguous name fails closed with 409
+    const ambigRes = await vault.importFromLastPass(["reddit.com"]);
+    assert.equal(ambigRes.ok, false);
+    assert.equal(ambigRes.errors[0].statusCode, 409);
+    assert.equal(JSON.stringify(ambigRes).includes("BrandRedditPassword!"), false);
+
+    // Exact ID transfers blindly, encrypts password, omits raw LP notes and secrets from return
+    const pullRes = await vault.importFromLastPass([
+      { query: "5001", site: "Reddit (brand)", serviceId: "social-reddit-brand", category: "Social" },
+    ]);
+    assert.equal(pullRes.ok, true);
+    assert.equal(pullRes.imported.length, 1);
+    assert.equal(JSON.stringify(pullRes).includes("BrandRedditPassword!"), false);
+    assert.equal(JSON.stringify(pullRes).includes("brand_u"), false);
+    assert.equal(JSON.stringify(pullRes).includes("SENSITIVE RAW NOTE"), false);
+    assert.equal(isEncrypted(rowsState[1][2]), true);
+    assert.equal(rowsState[1][5].includes("SENSITIVE RAW NOTE"), false);
+    assert.equal(rowsState[1][5].includes("lpId=5001"), true);
+    assert.equal((await vault.resolveSecret("social-reddit-brand", { source: "waymark" })).password, "BrandRedditPassword!");
+
+    // Dual-save mirrorLastPass writes to both Waymark and LastPass
+    const dual = await vault.setSecretEntry({
+      site: "Blog bluesky Account",
+      serviceId: "blog-bluesky-account",
+      username: "blog@example.com",
+      password: "DualSavedPassword!1",
+      url: "https://bsky.app",
+      category: "Blog",
+      mirrorLastPass: true,
+      lpFolder: "Social",
+    });
+    assert.equal(dual.encrypted, true);
+    assert.equal(dual.lastpass.ok, true);
+    assert.equal(JSON.stringify(dual).includes("DualSavedPassword!1"), false);
+    assert.equal(upserted.length, 1);
+    assert.equal(upserted[0].folder, "Social");
+    assert.equal(upserted[0].password, "DualSavedPassword!1");
+
+    // Blind Waymark -> LastPass export
+    const pushRes = await vault.exportToLastPass(["social-reddit-brand"], { lpFolder: "Social" });
+    assert.equal(pushRes.ok, true);
+    assert.equal(JSON.stringify(pushRes).includes("BrandRedditPassword!"), false);
+    assert.equal(upserted.length, 2);
+    assert.equal(upserted[1].password, "BrandRedditPassword!");
+
+    // When LastPass is logged out, dual-save still succeeds on Waymark and reports skipped
+    lpLoggedIn = false;
+    const skippedDual = await vault.setSecretEntry({
+      site: "Blog devto Account",
+      serviceId: "blog-devto-account",
+      username: "blog@example.com",
+      password: "WaymarkStillSaves!2",
+      url: "https://dev.to",
+      category: "Blog",
+      mirrorLastPass: true,
+      lpFolder: "Social",
+    });
+    assert.equal(skippedDual.encrypted, true);
+    assert.equal(skippedDual.lastpass.ok, false);
+    assert.equal(skippedDual.lastpass.skipped, true);
+  });
 });

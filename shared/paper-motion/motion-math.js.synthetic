@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "paper-motion-math",
+      "user_intent": "Provide pure deterministic spring overshoot, living idle breathe/sway, card flip thickness, 12fps paper cadence boil, and hit-stop math",
+      "trigger": "paper_motion.math",
+      "steps": [
+        "setup:accept_numeric_state_time_seed_and_tuning_options",
+        "transform:compute_spring_idle_flip_cadence_or_hitstop_step",
+        "emit:return_bounded_deterministic_animation_values"
+      ],
+      "outcome": "Tactile zero-dependency paper-cut motion helpers reusable across games and Video Studio"
+    }
+  ]
+}

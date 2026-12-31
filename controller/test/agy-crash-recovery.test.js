@@ -425,6 +425,8 @@ if (mode === "sleep") {
 `
   );
 
+  const crypto = require("crypto");
+  const testKeyPem = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" });
   const pushed = [];
   const core = createAgyCore({
     clusterDir: env.clusterDir,
@@ -432,14 +434,16 @@ if (mode === "sleep") {
     appDataDir: env.appDataDir,
     nodeId: "test-node",
     enableOrphanReap: false,
-    fetchImpl: async (url, opts) => {
-      pushed.push({ url, body: JSON.parse(opts.body) });
-      return { ok: true, status: 200, text: async () => "{}" };
+    apnsRequestImpl: async (opts) => {
+      pushed.push({ path: opts.headers[":path"], body: JSON.parse(opts.body.toString("utf8")) });
+      return { status: 200, headers: { "apns-id": "rec-1" }, body: "" };
     },
   });
 
   try {
-    core.updatePushConfig({ enabled: true, topic: "pc-test-push", mode: "all" });
+    core.updatePushConfig({ enabled: true, mode: "all" });
+    core.configureApns({ keyId: "APNSKEY001", teamId: "U899J24PB5", keyPem: testKeyPem });
+    core.registerApnsDevice({ deviceId: "iphone-1", token: "a".repeat(64), environment: "production" });
     const events = [];
     core.onRunEvent((_run, ev) => events.push(ev));
 
@@ -454,9 +458,9 @@ if (mode === "sleep") {
     const doneEv = await waitForCondition(() => events.find((e) => e.runId === s2.runId && e.type === "done"), 4000);
     assert.equal(doneEv.message.text, "Interactive reply ready");
 
-    // Interactive session recovery must still send ntfy push notification
+    // Interactive session recovery must still send APNs push notification
     await waitForCondition(() => pushed.length === 1, 3000);
-    assert.equal(pushed[0].body.topic, "pc-test-push");
+    assert.equal(pushed[0].body.aps.category, "AGY_SESSION");
 
     // Background session (pocket-call) resuming via auto-recover must still suppress push
     const bgSess = core.createSession({ title: "Background Voice Call", workspace: env.tmpRoot, source: "pocket-call" });

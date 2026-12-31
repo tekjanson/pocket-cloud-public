@@ -44,7 +44,7 @@ describe("blog-waymark-sheets setup checklist & content workbench", () => {
       if (url.includes("/spreadsheets/sheet-checklist-001?fields=")) {
         return { ok: true, status: 200, text: async () => JSON.stringify({ spreadsheetId: "sheet-checklist-001" }) };
       }
-      if (url.includes("/spreadsheets/sheet-checklist-001/values/Sheet1!A1:E50")) {
+      if (url.includes("/spreadsheets/sheet-checklist-001/values/Sheet1!A1:J50")) {
         return { ok: true, status: 200, text: async () => JSON.stringify({ values: sheetStore.get("sheet-checklist-001") }) };
       }
       if (url.includes("/spreadsheets/sheet-checklist-001/values:batchUpdate")) {
@@ -220,6 +220,76 @@ describe("blog-waymark-sheets setup checklist & content workbench", () => {
       assert.equal(sync2.addedCount, 0);
       assert.equal(sync2.updatedCount, 0);
       assert.equal(sync2.skippedCount, 4);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("syncs verified steps into a native Waymark guide sheet using Slide and Status (col G) without corrupting titles", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pc-wm-guide-"));
+    const configPath = path.join(tmpDir, "blog-config.json");
+    const guideRows = [
+      ["Guide", "Slide", "Objective", "Instruction", "Visual", "Duration", "Status", "Parts", "Checklist", "Warning"],
+      ["Stage 1: Brand Prep", "Scope Lock: Skipped & Isolated Accounts", "Exclude personal", "Skip LinkedIn", "", "1 min", "Done", "", "", ""],
+      ["Stage 4: Vault & API Sync", "Connect Bluesky Account & App Password", "Bluesky", "Signup", "", "3 min", "Ready", "", "", ""],
+      ["Stage 4: Vault & API Sync", "Connect Dev.to Account & Forem API Key", "Dev.to", "Signup", "", "3 min", "Ready", "", "", ""],
+      ["Stage 4: Vault & API Sync", "Connect Hashnode Account, Publication & PAT", "Hashnode", "Signup", "", "4 min", "Ready", "", "", ""],
+      ["Stage 4: Vault & API Sync", "Verify IndexNow Key File on example.com", "IndexNow", "Verify", "", "2 min", "Ready", "", "", ""],
+      ["Stage 4: Vault & API Sync", "Run First Cross-Post (blog promote --latest 2)", "Promote", "Run", "", "3 min", "Ready", "", "", ""],
+      ["Stage 4: Vault & API Sync", "Submit Sitemaps to Google Search Console", "GSC", "Submit", "", "2 min", "Ready", "", "", ""],
+    ];
+    const updatedRanges = [];
+
+    const mockFetch = async (url, opts = {}) => {
+      if (url.includes("/spreadsheets/sheet-guide-001/values/Sheet1!A1:J50")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ values: guideRows }) };
+      }
+      if (url.includes("/spreadsheets/sheet-guide-001/values:batchUpdate")) {
+        const body = JSON.parse(opts.body);
+        for (const d of body.data) {
+          updatedRanges.push({ range: d.range, value: d.values[0][0] });
+          const m = d.range.match(/!G(\d+)/);
+          if (m) guideRows[Number(m[1]) - 1][6] = d.values[0][0];
+        }
+        return { ok: true, status: 200, text: async () => "{}" };
+      }
+      return { ok: false, status: 404, text: async () => "{}" };
+    };
+
+    try {
+      const synced = await syncSetupChecklistStatus({
+        token: "tok",
+        checklistSheetId: "sheet-guide-001",
+        tier1Status: {
+          platforms: {
+            bluesky: { connected: true },
+            devto: { connected: true },
+            hashnode: { connected: true },
+          },
+          ledgerEntries: [{ docId: "d1", platform: "bluesky" }],
+        },
+        indexNowOk: true,
+        fetchFn: mockFetch,
+        configPath,
+      });
+
+      assert.equal(synced.ok, true);
+      assert.equal(synced.doneCount, 6);
+      assert.deepEqual(updatedRanges.map((u) => u.range), [
+        "Sheet1!G3",
+        "Sheet1!G4",
+        "Sheet1!G5",
+        "Sheet1!G6",
+        "Sheet1!G7",
+      ]);
+      assert.ok(updatedRanges.every((u) => u.value === "Done"));
+      assert.equal(guideRows[1][6], "Done"); // pre-existing Done preserved
+      assert.equal(guideRows[2][1], "Connect Bluesky Account & App Password");
+      assert.equal(guideRows[3][1], "Connect Dev.to Account & Forem API Key");
+      assert.equal(guideRows[4][1], "Connect Hashnode Account, Publication & PAT");
+      assert.equal(guideRows[5][1], "Verify IndexNow Key File on example.com");
+      assert.equal(guideRows[6][1], "Run First Cross-Post (blog promote --latest 2)");
+      assert.equal(guideRows[7][6], "Ready"); // GSC untouched
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

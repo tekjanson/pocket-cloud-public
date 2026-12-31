@@ -25,11 +25,13 @@ const {
   extractAttentionSnippet,
   resolveDefaultPushClickBaseUrl,
   normalizePushConfig,
-  sanitizeNtfyActions,
-  sendNtfyNotification,
   shouldSendPushForAttention,
   buildPushPayloadForSession,
 } = require("../../agent/agy-core");
+
+function makeTestApnsKeyPem() {
+  return crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" });
+}
 
 test("extractAttentionSnippet prefers trailing question and strips fenced code", () => {
   const md = [
@@ -311,22 +313,14 @@ test("loadSessions repairs stale session.model/updatedAt from latest assistant m
 test("normalizePushConfig, shouldSendPushForAttention, and buildPushPayloadForSession sanitize and format cleanly", () => {
   const cfg = normalizePushConfig({
     enabled: 1,
-    serverUrl: "https://ntfy.example.com///",
-    topic: "my topic!@#_123-abc",
-    token: "  tk_secret  ",
     mode: "attention",
     clickBaseUrl: "http://pocket-cloud.local:8080/",
   });
   assert.deepEqual(cfg, {
     enabled: true,
-    provider: "ntfy",
-    serverUrl: "https://ntfy.example.com",
-    topic: "mytopic_123-abc",
-    token: "tk_secret",
+    provider: "apns",
     mode: "attention",
     clickBaseUrl: "http://pocket-cloud.local:8080",
-    openUrlOnTap: false,
-    openTarget: "ios_app",
   });
 
   assert.equal(shouldSendPushForAttention(cfg, "completed"), false);
@@ -336,7 +330,6 @@ test("normalizePushConfig, shouldSendPushForAttention, and buildPushPayloadForSe
   const allCfg = normalizePushConfig({ ...cfg, mode: "all" });
   assert.equal(shouldSendPushForAttention(allCfg, "completed"), true);
   assert.equal(shouldSendPushForAttention({ ...allCfg, enabled: false }, "error"), false);
-  assert.equal(shouldSendPushForAttention({ ...allCfg, topic: "" }, "error"), false);
 
   const payload = buildPushPayloadForSession(
     { id: "sess-1", title: "Fix cluster sync", workspaceName: "pocket-cloud" },
@@ -344,106 +337,51 @@ test("normalizePushConfig, shouldSendPushForAttention, and buildPushPayloadForSe
     allCfg
   );
   assert.equal(payload.priority, 4);
-  assert.deepEqual(payload.tags, ["question", "robot"]);
   assert.equal(payload.title, "AGY Needs thoughts: Fix cluster sync");
   assert.equal(payload.message, "[pocket-cloud] Proceed with rollout?");
-  assert.equal(payload.clickUrl, "");
-  assert.equal(payload.actions.length, 1);
-  assert.equal(payload.actions[0].label, "Open in Pocket Cloud");
-  assert.match(payload.actions[0].url, /^pocketcloud:\/\/open\?tab=agy&base=http%3A%2F%2Fpocket-cloud\.local%3A8080&session=sess-1$/);
   assert.equal(payload.targetUrl, "/#agy?session=sess-1");
-
-  const browserCfg = normalizePushConfig({ ...allCfg, openTarget: "browser" });
-  const browserPayload = buildPushPayloadForSession(
-    { id: "sess-1", title: "Fix cluster sync", workspaceName: "pocket-cloud" },
-    { attentionKind: "question", attentionLabel: "Needs thoughts", attentionSnippet: "Proceed with rollout?" },
-    browserCfg
-  );
-  assert.deepEqual(browserPayload.actions, [{ action: "view", label: "Open AGY", url: "http://pocket-cloud.local:8080/#agy?session=sess-1", clear: true }]);
-
-  const optInCfg = normalizePushConfig({ ...allCfg, openUrlOnTap: true });
-  const optInPayload = buildPushPayloadForSession(
-    { id: "sess-1", title: "Fix cluster sync", workspaceName: "pocket-cloud" },
-    { attentionKind: "question", attentionLabel: "Needs thoughts", attentionSnippet: "Proceed with rollout?" },
-    optInCfg
-  );
-  assert.match(optInPayload.clickUrl, /^pocketcloud:\/\/open\?tab=agy&base=http%3A%2F%2Fpocket-cloud\.local%3A8080&session=sess-1$/);
-  assert.equal(optInPayload.actions, null);
-
-  const browserOptInCfg = normalizePushConfig({ ...allCfg, openTarget: "browser", openUrlOnTap: true });
-  const browserOptInPayload = buildPushPayloadForSession(
-    { id: "sess-1", title: "Fix cluster sync", workspaceName: "pocket-cloud" },
-    { attentionKind: "question", attentionLabel: "Needs thoughts", attentionSnippet: "Proceed with rollout?" },
-    browserOptInCfg
-  );
-  assert.equal(browserOptInPayload.clickUrl, "http://pocket-cloud.local:8080/#agy?session=sess-1");
-  assert.equal(browserOptInPayload.actions, null);
+  assert.equal(payload.url, "http://pocket-cloud.local:8080/#agy?session=sess-1");
 });
 
-test("createAgyCore persists push config, redacts token, generates topic, and sends test ntfy JSON", async () => {
+test("createAgyCore persists push config, configures APNs, and sends test APNs push", async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-push-test-"));
   const clusterDir = path.join(tmpRoot, ".cluster");
   fs.mkdirSync(clusterDir, { recursive: true });
 
-  const calls = [];
-  const mockFetch = async (url, opts) => {
-    calls.push({ url, opts });
-    return { ok: true, status: 200, text: async () => "{}" };
+  const apnsCalls = [];
+  const mockApns = async (opts) => {
+    apnsCalls.push(opts);
+    return { status: 200, headers: { "apns-id": "apns-test-1" }, body: "" };
   };
 
   try {
-    const core = createAgyCore({ clusterDir, homeDir: tmpRoot, nodeId: "test-node", fetchImpl: mockFetch });
+    const core = createAgyCore({ clusterDir, homeDir: tmpRoot, nodeId: "test-node", apnsRequestImpl: mockApns });
     const initial = core.getPushConfig();
     assert.equal(initial.enabled, false);
-    assert.equal(initial.serverUrl, "https://ntfy.sh");
-    assert.equal(initial.hasToken, false);
+    assert.equal(initial.provider, "apns");
+    assert.equal(initial.apns.configured, false);
 
-    const upd1 = core.updatePushConfig({
-      enabled: true,
-      generateTopic: true,
-      token: "tk_abc123",
-      mode: "all",
-    });
+    const upd1 = core.updatePushConfig({ enabled: true, mode: "all" });
     assert.equal(upd1.ok, true);
     assert.equal(upd1.push.enabled, true);
-    assert.match(upd1.push.topic, /^pocket-cloud-agy-[0-9a-f]{12}$/);
-    assert.equal(upd1.push.hasToken, true);
-    assert.equal("token" in upd1.push, false);
+    assert.equal(upd1.push.provider, "apns");
 
-    // Updating enabled/mode without token preserves existing token
-    const upd2 = core.updatePushConfig({ mode: "attention" });
-    assert.equal(upd2.push.hasToken, true);
-    assert.equal(upd2.push.mode, "attention");
-    assert.equal(upd2.push.topic, upd1.push.topic);
+    core.configureApns({ keyId: "APNSKEY001", teamId: "U899J24PB5", keyPem: makeTestApnsKeyPem() });
+    core.registerApnsDevice({ deviceId: "iphone-1", token: "a".repeat(64), environment: "production" });
 
-    // Reloading from disk keeps config
-    const core2 = createAgyCore({ clusterDir, homeDir: tmpRoot, nodeId: "test-node", fetchImpl: mockFetch });
-    assert.equal(core2.getInfo().push.topic, upd1.push.topic);
-    assert.equal(core2.getInfo().push.hasToken, true);
+    // Reloading from disk keeps config and registered device
+    const core2 = createAgyCore({ clusterDir, homeDir: tmpRoot, nodeId: "test-node", apnsRequestImpl: mockApns });
+    assert.equal(core2.getInfo().push.provider, "apns");
+    assert.equal(core2.getInfo().push.apns.deviceCount, 1);
 
     const testRes = await core2.sendTestPush();
     assert.equal(testRes.ok, true);
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].url, "https://ntfy.sh/");
-    assert.equal(calls[0].opts.method, "POST");
-    assert.equal(calls[0].opts.headers.Authorization, "Bearer tk_abc123");
-    const sent = JSON.parse(calls[0].opts.body);
-    assert.equal(sent.topic, upd1.push.topic);
-    assert.match(sent.title, /Pocket Cloud AGY/);
-    assert.match(sent.message, /iPhone push notifications/);
-    assert.equal(sent.click, undefined);
-    assert.deepEqual(sent.actions, [{ action: "view", label: "Open in Pocket Cloud", url: "pocketcloud://open?tab=agy&base=http%3A%2F%2Fpocket-cloud.local%3A8080", clear: true }]);
-
-    const optInTestRes = await core2.sendTestPush({ openUrlOnTap: true });
-    assert.equal(optInTestRes.ok, true);
-    const sentOptIn = JSON.parse(calls[1].opts.body);
-    assert.equal(sentOptIn.click, "pocketcloud://open?tab=agy&base=http%3A%2F%2Fpocket-cloud.local%3A8080");
-    assert.equal(sentOptIn.actions, undefined);
-
-    const browserTestRes = await core2.sendTestPush({ openUrlOnTap: true, openTarget: "browser" });
-    assert.equal(browserTestRes.ok, true);
-    const sentBrowser = JSON.parse(calls[2].opts.body);
-    assert.equal(sentBrowser.click, "http://pocket-cloud.local:8080/#agy");
+    assert.equal(apnsCalls.length, 1);
+    assert.equal(testRes.apns.sent, 1);
+    const sent = JSON.parse(apnsCalls[0].body.toString("utf8"));
+    assert.equal(sent.aps.category, "AGY_SESSION");
+    assert.match(sent.aps.alert.title, /Pocket Cloud AGY/);
+    assert.equal(sent.pc.url, "http://pocket-cloud.local:8080/#agy");
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -454,10 +392,10 @@ test("resolveDefaultPushClickBaseUrl prefers remote-config.json URL or handle an
   const clusterDir = path.join(tmpRoot, ".cluster");
   fs.mkdirSync(clusterDir, { recursive: true });
 
-  const calls = [];
-  const mockFetch = async (url, opts) => {
-    calls.push({ url, opts });
-    return { ok: true, status: 200, text: async () => "{}" };
+  const apnsCalls = [];
+  const mockApns = async (opts) => {
+    apnsCalls.push(opts);
+    return { status: 200, headers: { "apns-id": "apns-remote-1" }, body: "" };
   };
 
   try {
@@ -480,29 +418,27 @@ test("resolveDefaultPushClickBaseUrl prefers remote-config.json URL or handle an
     );
     assert.equal(resolveDefaultPushClickBaseUrl(clusterDir), "https://demo-cluster.example.com");
 
-    const core = createAgyCore({ clusterDir, homeDir: tmpRoot, nodeId: "test-node", fetchImpl: mockFetch });
+    const core = createAgyCore({ clusterDir, homeDir: tmpRoot, nodeId: "test-node", apnsRequestImpl: mockApns });
     const initial = core.getPushConfig();
     assert.equal(initial.defaultClickBaseUrl, "https://demo-cluster.example.com");
     assert.equal(initial.clickBaseUrl, "https://demo-cluster.example.com");
 
-    core.updatePushConfig({ enabled: true, generateTopic: true });
+    core.updatePushConfig({ enabled: true });
+    core.configureApns({ keyId: "APNSKEY001", teamId: "U899J24PB5", keyPem: makeTestApnsKeyPem() });
+    core.registerApnsDevice({ deviceId: "iphone-1", token: "b".repeat(64), environment: "production" });
+
     const testRes = await core.sendTestPush();
     assert.equal(testRes.ok, true);
-    assert.equal(calls.length, 1);
-    const sent = JSON.parse(calls[0].opts.body);
-    assert.equal(sent.click, undefined);
-    assert.deepEqual(sent.actions, [{ action: "view", label: "Open in Pocket Cloud", url: "pocketcloud://open?tab=agy&base=https%3A%2F%2Fdemo-cluster.example.com", clear: true }]);
-
-    const testOptIn = await core.sendTestPush({ openUrlOnTap: true });
-    assert.equal(testOptIn.ok, true);
-    const sentOptIn = JSON.parse(calls[1].opts.body);
-    assert.equal(sentOptIn.click, "pocketcloud://open?tab=agy&base=https%3A%2F%2Fdemo-cluster.example.com");
+    assert.equal(apnsCalls.length, 1);
+    const sent = JSON.parse(apnsCalls[0].body.toString("utf8"));
+    assert.equal(sent.pc.base, "https://demo-cluster.example.com");
+    assert.equal(sent.pc.url, "https://demo-cluster.example.com/#agy");
 
     const upd = core.updatePushConfig({ clickBaseUrl: "https://custom.example.net/" });
     assert.equal(upd.push.clickBaseUrl, "https://custom.example.net");
     assert.equal(upd.push.defaultClickBaseUrl, "https://demo-cluster.example.com");
 
-    const coreReloaded = createAgyCore({ clusterDir, homeDir: tmpRoot, nodeId: "test-node", fetchImpl: mockFetch });
+    const coreReloaded = createAgyCore({ clusterDir, homeDir: tmpRoot, nodeId: "test-node", apnsRequestImpl: mockApns });
     assert.equal(coreReloaded.getPushConfig().clickBaseUrl, "https://custom.example.net");
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -510,8 +446,8 @@ test("resolveDefaultPushClickBaseUrl prefers remote-config.json URL or handle an
 });
 
 test("global Stop hook exits cleanly with {} and skips Pocket Cloud AGY child runs", () => {
-  const hookScript = path.join(os.homedir(), ".gemini", "config", "scripts", "agy-ntfy-stop.js");
-  if (!fs.existsSync(hookScript)) return;
+  const hookScript = path.resolve(__dirname, "..", "..", "scripts", "agy-push-stop.js");
+  assert.equal(fs.existsSync(hookScript), true);
   const out = execFileSync(process.execPath, [hookScript], {
     input: JSON.stringify({ terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "test" }),
     env: { ...process.env, POCKET_CLOUD_AGY: "1" },
@@ -520,7 +456,7 @@ test("global Stop hook exits cleanly with {} and skips Pocket Cloud AGY child ru
   assert.equal(out.trim(), "{}");
 });
 
-test("sanitizeNtfyActions, sendCustomPush, and generic push suppression for pocket-call-worker", async () => {
+test("sendCustomPush delivers APNs payloads and generic push suppression works for pocket-call-worker", async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-custom-push-test-"));
   const clusterDir = path.join(tmpRoot, ".cluster");
   fs.mkdirSync(clusterDir, { recursive: true });
@@ -539,56 +475,29 @@ process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCES
   const prevAgyBin = process.env.AGY_BIN;
   process.env.AGY_BIN = mockAgyPath;
 
-  const pushCalls = [];
-  const mockFetch = async (url, opts) => {
-    pushCalls.push({ url, opts, body: JSON.parse(opts.body || "{}") });
-    return { ok: true, status: 200, text: async () => "{}" };
+  const apnsCalls = [];
+  const mockApns = async (opts) => {
+    apnsCalls.push({ ...opts, parsed: JSON.parse(opts.body.toString("utf8")) });
+    return { status: 200, headers: { "apns-id": "custom-1" }, body: "" };
   };
 
   try {
-    const cleanActions = sanitizeNtfyActions([
-      { action: "view", label: "Read Summary", url: "https://example.test/pocket-call/?action=summary", clear: true },
-      {
-        action: "http",
-        label: "Ring Phone",
-        url: "https://example.test/pocket-call/api/callbacks/cb_1/trigger",
-        method: "POST",
-        headers: {
-          "X-Callback-Token": "tok_abc",
-          "X-Cluster-Token": "MUST_STRIP",
-          Authorization: "Bearer MUST_STRIP",
-        },
-        clear: true,
-      },
-      { action: "view", label: "Ignored Non-HTTP", url: "javascript:alert(1)" },
-    ]);
-    assert.equal(cleanActions.length, 2);
-    assert.equal(cleanActions[1].headers["X-Callback-Token"], "tok_abc");
-    assert.equal("X-Cluster-Token" in cleanActions[1].headers, false);
-    assert.equal("Authorization" in cleanActions[1].headers, false);
-
-    const ntfyRes = await sendNtfyNotification({
-      topic: "demo-topic",
-      title: "Worker Ready",
-      message: "Finished.",
-      actions: cleanActions,
-      fetchImpl: mockFetch,
-    });
-    assert.equal(ntfyRes.ok, true);
-    assert.equal(pushCalls[0].body.actions.length, 2);
-
-    const core = createAgyCore({ clusterDir, homeDir: tmpRoot, nodeId: "test-node", fetchImpl: mockFetch });
-    core.updatePushConfig({ enabled: true, topic: "demo-topic", clickBaseUrl: "https://example.test" });
+    const core = createAgyCore({ clusterDir, homeDir: tmpRoot, nodeId: "test-node", apnsRequestImpl: mockApns });
+    core.updatePushConfig({ enabled: true, clickBaseUrl: "https://example.test" });
+    core.configureApns({ keyId: "APNSKEY001", teamId: "U899J24PB5", keyPem: makeTestApnsKeyPem() });
+    core.registerApnsDevice({ deviceId: "iphone-1", token: "d".repeat(64), environment: "production" });
 
     const customRes = await core.sendCustomPush({
       title: "Pocket Call Ready",
       message: "Your briefing is ready.",
-      actions: cleanActions,
+      app: "pocket-call",
+      data: { callbackId: "cb_1", workloadId: "wl_1" },
     });
     assert.equal(customRes.ok, true);
     assert.equal(customRes.clickBaseUrl, "https://example.test");
-    assert.equal(pushCalls.length, 2);
-    assert.equal(pushCalls[1].body.actions.length, 2);
+    assert.equal(apnsCalls.length, 1);
+    assert.equal(apnsCalls[0].parsed.aps.category, "POCKET_CALL_CALLBACK");
+    assert.equal(apnsCalls[0].parsed.pc.callbackId, "cb_1");
 
     // Generic completion push is suppressed for pocket-call-worker
     const workerStart = core.startChatTurn({
@@ -598,7 +507,7 @@ process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCES
     });
     assert.ok(workerStart.runId);
     await new Promise((r) => setTimeout(r, 250));
-    assert.equal(pushCalls.length, 2, "Expected zero generic AGY completion pushes for pocket-call-worker");
+    assert.equal(apnsCalls.length, 1, "Expected zero generic AGY completion pushes for pocket-call-worker");
   } finally {
     if (prevAgyBin === undefined) delete process.env.AGY_BIN;
     else process.env.AGY_BIN = prevAgyBin;
@@ -665,22 +574,24 @@ process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCES
   const prevAgyBin = process.env.AGY_BIN;
   process.env.AGY_BIN = mockAgyPath;
 
-  const pushCalls = [];
-  const mockFetch = async (url, opts) => {
-    pushCalls.push({ url, opts, body: JSON.parse(opts.body || "{}") });
-    return { ok: true, status: 200, text: async () => "{}" };
+  const apnsCalls = [];
+  const mockApns = async (opts) => {
+    apnsCalls.push(opts);
+    return { status: 200, headers: { "apns-id": "dedupe-1" }, body: "" };
   };
 
   try {
-    const core = createAgyCore({ clusterDir, homeDir: tmpRoot, nodeId: "test-node", fetchImpl: mockFetch });
+    const core = createAgyCore({ clusterDir, homeDir: tmpRoot, nodeId: "test-node", apnsRequestImpl: mockApns });
 
-    // sendCustomPush skips when push is disabled unless force=true
-    const skipped = await core.sendCustomPush({ title: "Alert", message: "Test", topicOverride: "demo-topic" });
+    // sendCustomPush skips when push is disabled and no device is registered
+    const skipped = await core.sendCustomPush({ title: "Alert", message: "Test" });
     assert.equal(skipped.ok, false);
     assert.equal(skipped.skipped, true);
-    assert.equal(pushCalls.length, 0);
+    assert.equal(apnsCalls.length, 0);
 
-    core.updatePushConfig({ enabled: true, topic: "demo-topic", mode: "all" });
+    core.updatePushConfig({ enabled: true, mode: "all" });
+    core.configureApns({ keyId: "APNSKEY001", teamId: "U899J24PB5", keyPem: makeTestApnsKeyPem() });
+    core.registerApnsDevice({ deviceId: "iphone-1", token: "e".repeat(64), environment: "production" });
 
     // sendCustomPush deduplicates identical bursts within 30s
     const p1 = await core.sendCustomPush({ title: "Worker Ready", message: "Done." });
@@ -688,7 +599,7 @@ process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCES
     assert.equal(p1.ok, true);
     assert.equal(p2.ok, true);
     assert.equal(p2.deduplicated, true);
-    assert.equal(pushCalls.length, 1);
+    assert.equal(apnsCalls.length, 1);
 
     // Generic completion push is suppressed for riddles-diary-workload, even-caster, and eval without explicit suppressPush
     for (const src of ["riddles-diary-workload", "even-caster", "eval"]) {
@@ -696,7 +607,7 @@ process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCES
       await new Promise((r) => setTimeout(r, 150));
       assert.ok(started.runId);
     }
-    assert.equal(pushCalls.length, 1, "Expected zero generic AGY completion pushes for background sources");
+    assert.equal(apnsCalls.length, 1, "Expected zero generic AGY completion pushes for background sources");
 
     // Session retention keeps interactive sessions intact even when >15 background sessions exist
     const interactive = core.createSession({ title: "Interactive Chat", source: "pocket-cloud-ui" });
@@ -892,8 +803,20 @@ process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCES
     uaEcdh.generateKeys();
     const authSecret = crypto.randomBytes(16);
 
-    const core = createAgyCore({ clusterDir, homeDir: tmpRoot, nodeId: "test-node", fetchImpl: mockFetch });
-    core.updatePushConfig({ enabled: true, topic: "demo-topic", mode: "all" });
+    const apnsCalls = [];
+    const core = createAgyCore({
+      clusterDir,
+      homeDir: tmpRoot,
+      nodeId: "test-node",
+      fetchImpl: mockFetch,
+      apnsRequestImpl: async (opts) => {
+        apnsCalls.push(opts);
+        return { status: 200, headers: { "apns-id": "b-1" }, body: "" };
+      },
+    });
+    core.updatePushConfig({ enabled: true, mode: "all" });
+    core.configureApns({ keyId: "APNSKEY001", teamId: "U899J24PB5", keyPem: makeTestApnsKeyPem() });
+    core.registerApnsDevice({ deviceId: "iphone-1", token: "f".repeat(64), environment: "production" });
     core.updateEconomyConfig({ mode: "on" });
     core.subscribeWebPush({
       subscription: {
@@ -920,7 +843,7 @@ process.stdout.write(JSON.stringify({ event: "result", result: { status: "SUCCES
 
     await new Promise((r) => setTimeout(r, 350));
 
-    assert.equal(pushCalls.length, 0, "Expected zero ntfy pushes for video-token-burner");
+    assert.equal(apnsCalls.length, 0, "Expected zero APNs pushes for video-token-burner");
     assert.equal(webPushCalls.length, 0, "Expected zero Web Push deliveries for video-token-burner");
 
     const q = core.listQueue();

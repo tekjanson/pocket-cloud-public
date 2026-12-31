@@ -266,7 +266,7 @@ async function syncSetupChecklistStatus({
   }
 
   const data = await sheetsApiJson(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values/Sheet1!A1:E50`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sheetId)}/values/Sheet1!A1:J50`,
     token,
     { fetchFn }
   );
@@ -276,9 +276,14 @@ async function syncSetupChecklistStatus({
   }
 
   const headers = rows[0].map((h) => String(h || "").trim().toLowerCase());
-  const itemCol = Math.max(0, headers.indexOf("item"));
-  const statusCol = Math.max(1, headers.indexOf("status"));
+  const isGuideSheet = headers.includes("guide") && headers.includes("slide");
+  const itemCol = isGuideSheet
+    ? Math.max(0, headers.indexOf("slide"))
+    : Math.max(0, headers.indexOf("item"));
+  const statusIdx = headers.indexOf("status");
+  const statusCol = statusIdx >= 0 ? statusIdx : 1;
   const statusColLetter = String.fromCharCode(65 + statusCol);
+  const doneValue = isGuideSheet ? "Done" : "done";
 
   const ledgerCount = Array.isArray(tier1Status?.ledgerEntries) ? tier1Status.ledgerEntries.length : 0;
   const conditionByKey = {
@@ -301,16 +306,24 @@ async function syncSetupChecklistStatus({
     const itemText = String(row[itemCol] || "").trim();
     const curStatus = String(row[statusCol] || "").trim();
     const alreadyDone = isDoneStatus(curStatus);
-    const matchedStep = SETUP_CHECKLIST_STEPS.find(
-      (s) => s.item.toLowerCase() === itemText.toLowerCase() || itemText.toLowerCase().includes(s.key)
-    );
+    const itemLower = itemText.toLowerCase();
+    const itemNorm = itemLower.replace(/[^a-z0-9]/g, "");
+    const matchedStep = SETUP_CHECKLIST_STEPS.find((s) => {
+      if (s.item.toLowerCase() === itemLower || itemLower.includes(s.key) || itemNorm.includes(s.key.replace(/[^a-z0-9]/g, ""))) {
+        return true;
+      }
+      if (s.key === "first_promote" && (itemLower.includes("promote") || itemLower.includes("cross-post"))) {
+        return true;
+      }
+      return false;
+    });
     const shouldBeDone = matchedStep ? Boolean(conditionByKey[matchedStep.key]) : false;
 
     if (alreadyDone) {
       doneCount += 1;
     } else if (shouldBeDone) {
       const sheetRow = i + 1;
-      batchData.push({ range: `Sheet1!${statusColLetter}${sheetRow}`, values: [["done"]] });
+      batchData.push({ range: `Sheet1!${statusColLetter}${sheetRow}`, values: [[doneValue]] });
       updatedRows.push({ sheetRow, item: itemText, key: matchedStep.key });
       doneCount += 1;
     }

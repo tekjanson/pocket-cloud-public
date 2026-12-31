@@ -7,6 +7,7 @@ const crypto = require("crypto");
 const { spawn, execFileSync } = require("child_process");
 const { loadShared } = require("./shared-loader");
 const { createWebPushManager } = require("./web-push");
+const { createApnsPushManager } = require("./apns-push");
 
 const agentHarness = loadShared("agent-harness");
 const {
@@ -38,7 +39,6 @@ const DEFAULT_STALL_CHECK_INTERVAL_MS = 15000;
 const DEFAULT_RESULT_EXIT_GRACE_MS = 8000;
 const DEFAULT_AUTO_RECOVER_DELAY_MS = 3000;
 const DEFAULT_MODEL = process.env.AGY_MODEL || getModelTiers().chat;
-const DEFAULT_NTFY_SERVER_URL = "https://ntfy.sh";
 const DEFAULT_PUSH_CLICK_BASE_URL = "http://pocket-cloud.local:8080";
 
 function readJsonSafe(filePath, fallback) {
@@ -535,6 +535,7 @@ function buildEffectivePrompt({
         blocks.push(
           "[Background context — Pocket Cloud cluster reference. You are Polly (Polly Pocket Cloud), a general-purpose AGY coding assistant and copilot; use this cluster context ONLY because the user mentioned the cluster/infrastructure in this message. Keep your focus strictly on what the user asked.]",
           ctx,
+          "Rich UI: AGY chat natively renders CAD Studio 3D models, Video Studio animations/renders/assets, Cel Sheets, images/audio/video, and live Pocket Cloud apps automatically from app URLs, ![alt](file://...), or fenced ```pocket-embed JSON blocks (e.g. {\"app\":\"cad-studio\",\"projectId\":\"...\"}, {\"app\":\"video-studio\",\"projectId\":\"...\",\"sceneId\":\"...\"}, {\"app\":\"<app>\",\"url\":\"/<app>/...\"}).",
           "[End background context]"
         );
         injected = true;
@@ -607,75 +608,8 @@ function resolveDefaultPushClickBaseUrl(clusterDir) {
   return DEFAULT_PUSH_CLICK_BASE_URL;
 }
 
-function isValidNtfyViewUrl(url) {
-  return /^(?:https?|pocketcloud):\/\//i.test(String(url || "").trim());
-}
-
-function buildPocketCloudAppDeepLink({ clickBaseUrl = "", tab = "agy", url = "", sessionId = "", path = "" } = {}) {
-  const params = new URLSearchParams();
-  const cleanTab = String(tab || "agy").trim().toLowerCase();
-  if (cleanTab) params.set("tab", cleanTab);
-  const cleanBase = String(clickBaseUrl || "").trim().replace(/\/+$/, "");
-  if (cleanBase && /^https?:\/\//i.test(cleanBase)) {
-    params.set("base", cleanBase);
-  }
-  const cleanSession = String(sessionId || "").trim();
-  if (cleanSession) params.set("session", cleanSession);
-  const cleanPath = String(path || "").trim();
-  if (cleanPath) params.set("path", cleanPath);
-  const cleanUrl = String(url || "").trim();
-  if (cleanUrl && /^https?:\/\//i.test(cleanUrl)) {
-    params.set("url", cleanUrl);
-  }
-  return `pocketcloud://open?${params.toString()}`;
-}
-
-function wrapUrlForPocketCloudApp(rawUrl, { clickBaseUrl = "", tab = "", sessionId = "" } = {}) {
-  const trimmed = String(rawUrl || "").trim();
-  if (!trimmed) return "";
-  if (/^pocketcloud:\/\//i.test(trimmed)) return trimmed;
-  if (!/^https?:\/\//i.test(trimmed)) return "";
-  let parsed;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return trimmed;
-  }
-  const origin = parsed.origin || String(clickBaseUrl || "").trim().replace(/\/+$/, "");
-  const pathname = parsed.pathname || "/";
-  const hash = parsed.hash || "";
-  let inferredTab = String(tab || "").trim().toLowerCase();
-  if (!inferredTab) {
-    if (pathname.startsWith("/pocket-call")) inferredTab = "call";
-    else if (hash.startsWith("#agy")) inferredTab = "agy";
-    else inferredTab = "apps";
-  }
-  let resolvedSession = String(sessionId || "").trim();
-  if (!resolvedSession && hash.includes("?")) {
-    try {
-      const hashParams = new URLSearchParams(hash.slice(hash.indexOf("?") + 1));
-      resolvedSession = String(hashParams.get("session") || "").trim();
-    } catch {}
-  }
-  return buildPocketCloudAppDeepLink({
-    clickBaseUrl: origin || clickBaseUrl,
-    tab: inferredTab,
-    url: trimmed,
-    sessionId: resolvedSession,
-  });
-}
-
 function normalizePushConfig(raw = {}, fallbackClickBaseUrl = DEFAULT_PUSH_CLICK_BASE_URL) {
   const src = raw && typeof raw === "object" ? raw : {};
-  let serverUrl = String(src.serverUrl || DEFAULT_NTFY_SERVER_URL).trim().replace(/\/+$/, "");
-  if (!/^https?:\/\//i.test(serverUrl)) {
-    serverUrl = DEFAULT_NTFY_SERVER_URL;
-  }
-  const topic = String(src.topic || "")
-    .trim()
-    .replace(/[^A-Za-z0-9._-]/g, "")
-    .slice(0, 64);
-  const token = typeof src.token === "string" ? src.token.trim() : "";
   const mode = src.mode === "attention" ? "attention" : "all";
   const cleanFallback = String(fallbackClickBaseUrl || DEFAULT_PUSH_CLICK_BASE_URL).trim().replace(/\/+$/, "");
   const fallbackClick = /^https?:\/\//i.test(cleanFallback) ? cleanFallback : DEFAULT_PUSH_CLICK_BASE_URL;
@@ -686,135 +620,12 @@ function normalizePushConfig(raw = {}, fallbackClickBaseUrl = DEFAULT_PUSH_CLICK
   if (clickBaseUrl && !/^https?:\/\//i.test(clickBaseUrl)) {
     clickBaseUrl = fallbackClick;
   }
-  const openUrlOnTap = src.openUrlOnTap === true;
-  const openTarget = src.openTarget === "browser" ? "browser" : "ios_app";
   return {
     enabled: Boolean(src.enabled),
-    provider: "ntfy",
-    serverUrl,
-    topic,
-    token,
+    provider: "apns",
     mode,
     clickBaseUrl,
-    openUrlOnTap,
-    openTarget,
   };
-}
-
-function sanitizeNtfyActions(actions) {
-  if (!Array.isArray(actions)) return [];
-  const FORBIDDEN_HEADERS = new Set(["authorization", "x-cluster-token", "cookie"]);
-  const out = [];
-  for (const item of actions) {
-    if (out.length >= 3) break;
-    if (!item || typeof item !== "object") continue;
-    const actionType = String(item.action || "").trim().toLowerCase();
-    const label = truncateSnippet(item.label || "", 48);
-    const url = String(item.url || "").trim();
-    if (!label) continue;
-    if (actionType === "view") {
-      if (!isValidNtfyViewUrl(url)) continue;
-      const entry = { action: "view", label, url };
-      if (item.clear === true) entry.clear = true;
-      out.push(entry);
-      continue;
-    }
-    if (actionType === "http") {
-      if (!/^https?:\/\//i.test(url)) continue;
-      const rawMethod = String(item.method || "POST").trim().toUpperCase();
-      const method = ["GET", "POST", "PUT"].includes(rawMethod) ? rawMethod : "POST";
-      const entry = { action: "http", label, url, method };
-      if (item.headers && typeof item.headers === "object" && !Array.isArray(item.headers)) {
-        const cleanHeaders = {};
-        for (const [k, v] of Object.entries(item.headers)) {
-          const cleanKey = String(k || "").trim();
-          if (!cleanKey || FORBIDDEN_HEADERS.has(cleanKey.toLowerCase())) continue;
-          if (v === undefined || v === null) continue;
-          cleanHeaders[cleanKey] = String(v).slice(0, 512);
-        }
-        if (Object.keys(cleanHeaders).length) entry.headers = cleanHeaders;
-      }
-      if (typeof item.body === "string" && item.body.length) {
-        entry.body = item.body.slice(0, 1024);
-      }
-      if (item.clear === true) entry.clear = true;
-      out.push(entry);
-    }
-  }
-  return out;
-}
-
-async function sendNtfyNotification({
-  serverUrl = DEFAULT_NTFY_SERVER_URL,
-  topic,
-  token = "",
-  title = "Pocket Cloud AGY",
-  message = "",
-  priority = 3,
-  tags = ["robot"],
-  clickUrl = "",
-  actions = null,
-  fetchImpl = global.fetch,
-  timeoutMs = 5000,
-} = {}) {
-  const cleanTopic = String(topic || "")
-    .trim()
-    .replace(/[^A-Za-z0-9._-]/g, "")
-    .slice(0, 64);
-  const cleanServer = String(serverUrl || DEFAULT_NTFY_SERVER_URL).trim().replace(/\/+$/, "");
-  if (!cleanTopic) {
-    return { ok: false, error: "No ntfy topic configured" };
-  }
-  if (!/^https?:\/\//i.test(cleanServer)) {
-    return { ok: false, error: "Invalid ntfy server URL" };
-  }
-  if (typeof fetchImpl !== "function") {
-    return { ok: false, error: "Fetch API unavailable" };
-  }
-
-  const body = {
-    topic: cleanTopic,
-    title: truncateSnippet(title || "Pocket Cloud AGY", 120),
-    message: String(message || "Turn finished.").slice(0, 1000),
-    priority: Number(priority) || 3,
-    tags: Array.isArray(tags) ? tags.map((t) => String(t)).filter(Boolean) : [],
-  };
-  if (clickUrl && isValidNtfyViewUrl(String(clickUrl))) {
-    body.click = String(clickUrl);
-  }
-  const cleanActions = sanitizeNtfyActions(actions);
-  if (cleanActions.length) {
-    body.actions = cleanActions;
-  }
-
-  const headers = { "Content-Type": "application/json" };
-  if (token && String(token).trim()) {
-    headers.Authorization = `Bearer ${String(token).trim()}`;
-  }
-
-  try {
-    const opts = {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-    };
-    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" && timeoutMs > 0) {
-      opts.signal = AbortSignal.timeout(timeoutMs);
-    }
-    const res = await fetchImpl(`${cleanServer}/`, opts);
-    if (!res || !res.ok) {
-      const status = res ? res.status : 0;
-      let errText = `HTTP ${status}`;
-      if (res && typeof res.text === "function") {
-        const txt = await res.text().catch(() => "");
-        if (txt) errText = `${errText}: ${txt.slice(0, 160)}`;
-      }
-      return { ok: false, status, error: errText };
-    }
-    return { ok: true, status: res.status };
-  } catch (err) {
-    return { ok: false, error: err && err.message ? err.message : String(err) };
-  }
 }
 
 function matchesPushAttentionMode(mode, attentionKind) {
@@ -825,19 +636,13 @@ function matchesPushAttentionMode(mode, attentionKind) {
 }
 
 function shouldSendPushForAttention(pushCfg, attentionKind) {
-  if (!pushCfg || !pushCfg.enabled || !pushCfg.topic) return false;
+  if (!pushCfg || !pushCfg.enabled) return false;
   return matchesPushAttentionMode(pushCfg.mode, attentionKind);
 }
 
 function buildPushPayloadForSession(session, attention, pushCfg) {
   const kind = (attention && attention.attentionKind) || "completed";
   const isUrgent = ["error", "permission", "question", "plan"].includes(kind);
-  const tags =
-    kind === "error" || kind === "permission"
-      ? ["warning", "robot"]
-      : kind === "question" || kind === "plan"
-        ? ["question", "robot"]
-        : ["white_check_mark", "robot"];
   const label = (attention && attention.attentionLabel) || "Reply ready";
   const sessTitle = truncateSnippet((session && session.title) || "Session", 52);
   const wsPrefix = session && session.workspaceName ? `[${session.workspaceName}] ` : "";
@@ -845,22 +650,13 @@ function buildPushPayloadForSession(session, attention, pushCfg) {
   const clickBase = pushCfg && pushCfg.clickBaseUrl ? String(pushCfg.clickBaseUrl).replace(/\/+$/, "") : "";
   const sessionId = (session && session.id) || "";
   const sessionSuffix = sessionId ? `?session=${encodeURIComponent(sessionId)}` : "";
-  const browserUrl = clickBase ? `${clickBase}/#agy${sessionSuffix}` : "";
-  const openTarget = pushCfg && pushCfg.openTarget === "browser" ? "browser" : "ios_app";
-  const ntfyTargetUrl =
-    openTarget === "browser"
-      ? browserUrl
-      : buildPocketCloudAppDeepLink({ clickBaseUrl: clickBase, tab: "agy", sessionId });
-  const actionLabel = openTarget === "browser" ? "Open AGY" : "Open in Pocket Cloud";
-  const openUrlOnTap = Boolean(pushCfg && pushCfg.openUrlOnTap === true);
+  const targetUrl = `/#agy${sessionSuffix}`;
   return {
     priority: isUrgent ? 4 : 3,
-    tags,
     title: `AGY ${label}: ${sessTitle}`,
     message: `${wsPrefix}${snippet}`,
-    clickUrl: openUrlOnTap ? ntfyTargetUrl : "",
-    actions: !openUrlOnTap && ntfyTargetUrl ? [{ action: "view", label: actionLabel, url: ntfyTargetUrl, clear: true }] : null,
-    targetUrl: `/#agy${sessionSuffix}`,
+    targetUrl,
+    url: clickBase ? `${clickBase}${targetUrl}` : "",
     sessionId,
   };
 }
@@ -917,6 +713,7 @@ function createAgyCore({
   enableOrphanReap = true,
   harness = null,
   harnessRegistry = null,
+  apnsRequestImpl = null,
 } = {}) {
   const resolvedHome = homeDir || os.homedir() || "/tmp";
   const resolvedClusterDir = clusterDir || path.join(resolvedHome, ".cluster");
@@ -929,6 +726,11 @@ function createAgyCore({
   const webPush = createWebPushManager({
     clusterDir: resolvedClusterDir,
     fetchImpl: fetchImpl || global.fetch,
+    log,
+  });
+  const apnsPush = createApnsPushManager({
+    clusterDir: resolvedClusterDir,
+    requestImpl: apnsRequestImpl,
     log,
   });
 
@@ -1152,37 +954,25 @@ function createAgyCore({
     const defaultClickBaseUrl = resolveDefaultPushClickBaseUrl(resolvedClusterDir);
     const p = normalizePushConfig(prefs.push, defaultClickBaseUrl);
     const webStatus = webPush.getStatus();
+    const apnsStatus = apnsPush.getStatus();
     return {
       enabled: p.enabled,
-      provider: p.provider,
-      serverUrl: p.serverUrl,
-      topic: p.topic,
-      hasToken: Boolean(p.token),
+      provider: "apns",
       mode: p.mode,
       clickBaseUrl: p.clickBaseUrl,
       defaultClickBaseUrl,
-      openUrlOnTap: Boolean(p.openUrlOnTap),
-      openTarget: p.openTarget,
-      subscribeUrl: p.topic ? `${p.serverUrl}/${p.topic}` : "",
       webPush: {
         publicKey: webStatus.publicKey,
         subscriptionCount: webStatus.subscriptionCount,
       },
+      apns: apnsStatus,
     };
   }
 
   function updatePushConfig(patch = {}) {
     const defaultClickBaseUrl = resolveDefaultPushClickBaseUrl(resolvedClusterDir);
     const prev = normalizePushConfig(prefs.push, defaultClickBaseUrl);
-    const input = patch && typeof patch === "object" ? { ...patch } : {};
-    if (input.clearToken === true) {
-      input.token = "";
-    } else if (typeof input.token !== "string" || input.token === "") {
-      input.token = prev.token;
-    }
-    if (input.generateTopic === true) {
-      input.topic = `pocket-cloud-agy-${crypto.randomBytes(6).toString("hex")}`;
-    }
+    const input = patch && typeof patch === "object" ? patch : {};
     prefs.push = normalizePushConfig({ ...prev, ...input }, defaultClickBaseUrl);
     savePrefs();
     return { ok: true, push: getPushConfig() };
@@ -1194,16 +984,12 @@ function createAgyCore({
     const ov = overrides && typeof overrides === "object" ? overrides : {};
     const merged = normalizePushConfig({
       ...prev,
-      ...(typeof ov.serverUrl === "string" && ov.serverUrl.trim() ? { serverUrl: ov.serverUrl } : {}),
-      ...(typeof ov.topic === "string" && ov.topic.trim() ? { topic: ov.topic } : {}),
-      ...(typeof ov.token === "string" && ov.token.trim() ? { token: ov.token } : {}),
       ...(typeof ov.clickBaseUrl === "string" ? { clickBaseUrl: ov.clickBaseUrl } : {}),
-      ...(ov.openUrlOnTap !== undefined ? { openUrlOnTap: Boolean(ov.openUrlOnTap) } : {}),
-      ...(ov.openTarget === "browser" || ov.openTarget === "ios_app" ? { openTarget: ov.openTarget } : {}),
       enabled: true,
     }, defaultClickBaseUrl);
 
     const hasWebPushSubs = webPush.getStatus().subscriptionCount > 0;
+    const hasApnsReady = apnsPush.isReady();
     const webPushPromise = hasWebPushSubs
       ? webPush.sendToAll({
           title: "Pocket Cloud AGY — Test Alert",
@@ -1213,85 +999,74 @@ function createAgyCore({
           app: "agy",
           data: { url: "/#agy", app: "agy" },
         })
-      : null;
+      : Promise.resolve(null);
 
-    if (!merged.topic) {
-      if (webPushPromise) {
-        const webPushRes = await webPushPromise;
-        return { ok: webPushRes.sent > 0, webPush: webPushRes, ...(webPushRes.sent > 0 ? {} : { error: "Web Push failed and no ntfy topic configured" }) };
-      }
-      return { ok: false, error: "No ntfy topic configured" };
+    const apnsPromise = hasApnsReady
+      ? apnsPush.sendToAll({
+          title: "Pocket Cloud AGY — Test Alert",
+          subtitle: "AGY",
+          body: "Direct iOS push notifications are connected!",
+          priority: 4,
+          category: "AGY_SESSION",
+          threadId: "agy",
+          collapseId: "agy-test",
+          pc: {
+            app: "agy",
+            tab: "agy",
+            base: merged.clickBaseUrl || "",
+            url: merged.clickBaseUrl ? `${merged.clickBaseUrl}/#agy` : "",
+            test: true,
+          },
+        })
+      : Promise.resolve(null);
+
+    const [apnsRes, webPushRes] = await Promise.all([apnsPromise, webPushPromise]);
+    if (!apnsRes && !webPushRes) {
+      return { ok: false, error: "No APNs device or Web Push subscription ready" };
     }
-    const browserUrl = merged.clickBaseUrl ? `${merged.clickBaseUrl}/#agy` : "";
-    const targetUrl =
-      merged.openTarget === "browser"
-        ? browserUrl
-        : buildPocketCloudAppDeepLink({ clickBaseUrl: merged.clickBaseUrl, tab: "agy" });
-    const actionLabel = merged.openTarget === "browser" ? "Open AGY" : "Open in Pocket Cloud";
-    const clickUrl = merged.openUrlOnTap ? targetUrl : "";
-    const actions = !merged.openUrlOnTap && targetUrl ? [{ action: "view", label: actionLabel, url: targetUrl, clear: true }] : null;
-    const [ntfyRes, webPushRes] = await Promise.all([
-      sendNtfyNotification({
-        serverUrl: merged.serverUrl,
-        topic: merged.topic,
-        token: merged.token,
-        title: "Pocket Cloud AGY — Test Alert",
-        message: "iPhone push notifications are connected!",
-        priority: 3,
-        tags: ["white_check_mark", "iphone"],
-        clickUrl,
-        actions,
-        fetchImpl: fetchImpl || global.fetch,
-      }),
-      webPushPromise || Promise.resolve(null),
-    ]);
-    if (webPushRes && !ntfyRes.ok && webPushRes.sent > 0) {
-      return { ok: true, status: ntfyRes.status, webPush: webPushRes, ntfyError: ntfyRes.error };
-    }
-    return webPushRes ? { ...ntfyRes, webPush: webPushRes } : ntfyRes;
+    const ok = Boolean((apnsRes && apnsRes.ok) || (webPushRes && webPushRes.sent > 0));
+    return {
+      ok,
+      ...(apnsRes ? { apns: apnsRes } : {}),
+      ...(webPushRes ? { webPush: webPushRes } : {}),
+      ...(ok ? {} : { error: "Push delivery failed" }),
+    };
   }
 
   async function sendCustomPush({
     title = "Pocket Cloud",
     message = "",
     priority = 3,
-    tags = [],
     clickUrl = "",
     targetUrl = "",
     app = "pocket-call",
+    category = "",
+    collapseId = "",
     data = null,
-    actions = null,
-    topicOverride = "",
-    serverUrlOverride = "",
-    tokenOverride = "",
     force = false,
   } = {}) {
     const defaultClickBaseUrl = resolveDefaultPushClickBaseUrl(resolvedClusterDir);
     const merged = normalizePushConfig(prefs.push, defaultClickBaseUrl);
     const hasWebPushSubs = webPush.getStatus().subscriptionCount > 0;
-    if (!merged.enabled && !force && !hasWebPushSubs) {
+    const hasApnsReady = apnsPush.isReady();
+    if (!merged.enabled && !force && !hasWebPushSubs && !hasApnsReady) {
       return {
         ok: false,
         skipped: true,
         error: "Push notifications are disabled",
         clickBaseUrl: merged.clickBaseUrl,
-        openUrlOnTap: merged.openUrlOnTap,
       };
     }
-    const topic = String(topicOverride || merged.topic || "").trim();
-    const serverUrl = String(serverUrlOverride || merged.serverUrl || "").trim();
-    const token = String(tokenOverride || merged.token || "").trim();
-    if (!topic && !hasWebPushSubs) {
+    if (!hasWebPushSubs && !hasApnsReady) {
       return {
         ok: false,
-        error: "No ntfy topic configured",
+        error: "No APNs device or Web Push subscription ready",
         clickBaseUrl: merged.clickBaseUrl,
-        openUrlOnTap: merged.openUrlOnTap,
       };
     }
     const cleanTitle = title || "Pocket Cloud";
     const cleanMessage = message || "";
-    const dedupeKey = `${topic || "webpush"}|${cleanTitle}|${cleanMessage}`;
+    const dedupeKey = `${hasApnsReady ? "apns" : "webpush"}|${cleanTitle}|${cleanMessage}`;
     const nowMs = Date.now();
     if (!force) {
       const prevMs = recentCustomPushes.get(dedupeKey) || 0;
@@ -1299,9 +1074,7 @@ function createAgyCore({
         return {
           ok: true,
           deduplicated: true,
-          topic,
           clickBaseUrl: merged.clickBaseUrl,
-          openUrlOnTap: merged.openUrlOnTap,
         };
       }
     }
@@ -1313,6 +1086,17 @@ function createAgyCore({
     }
 
     const resolvedWebTarget = String(targetUrl || clickUrl || "/#agy");
+    const extraData = data && typeof data === "object" ? data : {};
+    const inferredTab = String(extraData.tab || (app === "pocket-call" ? "call" : app === "agy" ? "agy" : "apps"));
+    const resolvedCategory = String(
+      category || (app === "pocket-call" ? "POCKET_CALL_CALLBACK" : "AGY_SESSION")
+    );
+    const absoluteTargetUrl = /^https?:\/\//i.test(resolvedWebTarget)
+      ? resolvedWebTarget
+      : merged.clickBaseUrl
+        ? `${merged.clickBaseUrl}${resolvedWebTarget.startsWith("/") ? "" : "/"}${resolvedWebTarget}`
+        : resolvedWebTarget;
+
     const webPushPromise = hasWebPushSubs
       ? webPush.sendToAll({
           title: cleanTitle,
@@ -1321,86 +1105,40 @@ function createAgyCore({
           tag: `${app || "pocket-cloud"}-${cleanTitle.slice(0, 24)}`,
           app: app || "pocket-call",
           urgency: Number(priority) >= 4 ? "high" : "normal",
-          data: { ...(data && typeof data === "object" ? data : {}), url: resolvedWebTarget, app: app || "pocket-call" },
+          data: { ...extraData, url: resolvedWebTarget, app: app || "pocket-call" },
         })
       : Promise.resolve(null);
 
-    if (!merged.enabled && !force) {
-      const webPushRes = await webPushPromise;
-      return {
-        ok: Boolean(webPushRes && webPushRes.sent > 0),
-        topic: "",
-        clickBaseUrl: merged.clickBaseUrl,
-        openUrlOnTap: merged.openUrlOnTap,
-        webPush: webPushRes,
-      };
-    }
+    const apnsPromise = hasApnsReady
+      ? apnsPush.sendToAll({
+          title: cleanTitle,
+          subtitle: app === "pocket-call" ? "Pocket Call" : app === "agy" ? "AGY" : "Pocket Cloud",
+          body: cleanMessage,
+          priority: Number(priority) || 3,
+          category: resolvedCategory,
+          threadId: app || "pocket-cloud",
+          collapseId: collapseId || (extraData.workloadId ? `pc-${extraData.workloadId}` : extraData.sessionId ? `agy-${extraData.sessionId}` : ""),
+          pc: {
+            ...extraData,
+            app: app || "pocket-call",
+            tab: inferredTab,
+            base: String(extraData.base || merged.clickBaseUrl || ""),
+            url: String(extraData.url || absoluteTargetUrl || ""),
+          },
+        })
+      : Promise.resolve(null);
 
-    let effectiveClickUrl = clickUrl;
-    let effectiveActions = actions;
-    if (merged.openTarget === "ios_app") {
-      let baseOrigin = "";
-      try {
-        if (merged.clickBaseUrl) baseOrigin = new URL(merged.clickBaseUrl).origin;
-      } catch {}
-      const matchesClusterBase = (raw) => {
-        if (!raw || !/^https?:\/\//i.test(String(raw))) return false;
-        if (!baseOrigin) return false;
-        try {
-          return new URL(String(raw)).origin === baseOrigin;
-        } catch {
-          return false;
-        }
-      };
-      const defaultTab = app === "pocket-call" ? "call" : "";
-      if (matchesClusterBase(effectiveClickUrl)) {
-        effectiveClickUrl = wrapUrlForPocketCloudApp(effectiveClickUrl, {
-          clickBaseUrl: merged.clickBaseUrl,
-          tab: defaultTab,
-        });
-      }
-      if (Array.isArray(effectiveActions)) {
-        effectiveActions = effectiveActions.map((act) => {
-          if (act && act.action === "view" && matchesClusterBase(act.url)) {
-            return {
-              ...act,
-              url: wrapUrlForPocketCloudApp(act.url, {
-                clickBaseUrl: merged.clickBaseUrl,
-                tab: defaultTab,
-              }),
-            };
-          }
-          return act;
-        });
-      }
-    }
-
-    const [res, webPushRes] = await Promise.all([
-      topic
-        ? sendNtfyNotification({
-            serverUrl,
-            topic,
-            token,
-            title: cleanTitle,
-            message: cleanMessage,
-            priority,
-            tags,
-            clickUrl: effectiveClickUrl,
-            actions: effectiveActions,
-            fetchImpl: fetchImpl || global.fetch,
-          })
-        : Promise.resolve({ ok: false, error: "No ntfy topic configured" }),
-      webPushPromise,
-    ]);
-    const combinedOk = Boolean((res && res.ok) || (webPushRes && webPushRes.sent > 0));
+    const [apnsRes, webPushRes] = await Promise.all([apnsPromise, webPushPromise]);
+    const combinedOk = Boolean(
+      (apnsRes && apnsRes.ok) ||
+      (webPushRes && webPushRes.sent > 0)
+    );
     return {
-      ...res,
       ok: combinedOk,
-      topic,
       clickBaseUrl: merged.clickBaseUrl,
-      openUrlOnTap: merged.openUrlOnTap,
-      openTarget: merged.openTarget,
+      ...(apnsRes ? { apns: apnsRes } : {}),
       ...(webPushRes ? { webPush: webPushRes } : {}),
+      ...(combinedOk ? {} : { error: "Push delivery failed" }),
     };
   }
 
@@ -3227,21 +2965,34 @@ function createAgyCore({
           matchesPushAttentionMode(prefs.push && prefs.push.mode, attKind)
         ) {
           const pushPayload = buildPushPayloadForSession(session, payload.session, prefs.push);
-          if (shouldSendPushForAttention(prefs.push, attKind)) {
-            sendNtfyNotification({
-              serverUrl: prefs.push.serverUrl,
-              topic: prefs.push.topic,
-              token: prefs.push.token,
-              ...pushPayload,
-              fetchImpl: fetchImpl || global.fetch,
-            })
+          if (apnsPush.isReady() && shouldSendPushForAttention(prefs.push, attKind)) {
+            const baseUrl = (prefs.push && prefs.push.clickBaseUrl) ? String(prefs.push.clickBaseUrl).replace(/\/+$/, "") : "";
+            const sessionUrl = baseUrl ? `${baseUrl}${pushPayload.targetUrl || "/#agy"}` : "";
+            apnsPush
+              .sendToAll({
+                title: pushPayload.title,
+                subtitle: "AGY",
+                body: pushPayload.message,
+                priority: pushPayload.priority,
+                category: "AGY_SESSION",
+                threadId: "agy",
+                collapseId: `agy-${session.id}`,
+                pc: {
+                  app: "agy",
+                  tab: "agy",
+                  base: baseUrl,
+                  url: sessionUrl,
+                  sessionId: session.id,
+                  attentionKind: attKind || "completed",
+                },
+              })
               .then((res) => {
-                if (res && !res.ok) {
-                  log(`[agy-core] ntfy push failed: ${res.error || res.status}`);
+                if (res && !res.ok && !res.skipped) {
+                  log(`[agy-core] apns push failed: ${res.error || JSON.stringify(res.results || [])}`);
                 }
               })
               .catch((err) => {
-                log(`[agy-core] ntfy push error: ${err && err.message ? err.message : String(err)}`);
+                log(`[agy-core] apns push error: ${err && err.message ? err.message : String(err)}`);
               });
           }
           if (webPush.getStatus().subscriptionCount > 0) {
@@ -3951,6 +3702,18 @@ function createAgyCore({
     subscribeWebPush: (body) => webPush.subscribe(body),
     unsubscribeWebPush: (endpoint) => webPush.unsubscribe(endpoint),
     deliverWebPush: (payload) => webPush.sendToAll(payload),
+    getApnsStatus: () => apnsPush.getStatus(),
+    configureApns: (patch) => apnsPush.configure(patch),
+    registerApnsDevice: (body) => apnsPush.registerDevice(body),
+    unregisterApnsDevice: (body) => apnsPush.unregisterDevice(body),
+    sendApnsTestPush: (body) => {
+      const defaultClickBaseUrl = resolveDefaultPushClickBaseUrl(resolvedClusterDir);
+      const p = normalizePushConfig(prefs.push, defaultClickBaseUrl);
+      return apnsPush.sendTest({
+        ...(body && typeof body === "object" ? body : {}),
+        base: (body && body.base) || p.clickBaseUrl || defaultClickBaseUrl,
+      });
+    },
     ackSession,
     ackAllSessions,
     createSession,
@@ -3966,6 +3729,13 @@ function createAgyCore({
     cancelJob,
     getUploadFilePath,
     saveUploadedImages,
+    resolveSafeArtifactPath: (rawPath) =>
+      resolveSafeArtifactPath(rawPath, {
+        homeDir: resolvedHome,
+        clusterDir: resolvedClusterDir,
+        workspaceRoots: listWorkspaces().map((w) => w && w.path).filter(Boolean),
+      }),
+    listLocalCelSheets: () => listLocalCelSheets(resolvedClusterDir),
     resumeInterruptedSessions,
     scheduleAutoResume,
     reapOrphanRuns,
@@ -4040,8 +3810,198 @@ function cleanWhisperTranscript(rawText, { rms } = {}) {
   return cleaned;
 }
 
+const MAX_ARTIFACT_BYTES = 250 * 1024 * 1024;
+const ARTIFACT_MIME_MAP = {
+  ".png": { mimeType: "image/png", category: "image" },
+  ".jpg": { mimeType: "image/jpeg", category: "image" },
+  ".jpeg": { mimeType: "image/jpeg", category: "image" },
+  ".webp": { mimeType: "image/webp", category: "image" },
+  ".gif": { mimeType: "image/gif", category: "image" },
+  ".svg": { mimeType: "image/svg+xml", category: "image" },
+  ".mp4": { mimeType: "video/mp4", category: "video" },
+  ".webm": { mimeType: "video/webm", category: "video" },
+  ".mov": { mimeType: "video/quicktime", category: "video" },
+  ".m4v": { mimeType: "video/x-m4v", category: "video" },
+  ".mp3": { mimeType: "audio/mpeg", category: "audio" },
+  ".wav": { mimeType: "audio/wav", category: "audio" },
+  ".ogg": { mimeType: "audio/ogg", category: "audio" },
+  ".m4a": { mimeType: "audio/mp4", category: "audio" },
+  ".flac": { mimeType: "audio/flac", category: "audio" },
+  ".aac": { mimeType: "audio/aac", category: "audio" },
+  ".glb": { mimeType: "model/gltf-binary", category: "model-3d" },
+  ".gltf": { mimeType: "model/gltf+json", category: "model-3d" },
+  ".stl": { mimeType: "model/stl", category: "model-3d" },
+  ".json": { mimeType: "application/json; charset=utf-8", category: "json" },
+};
+
+const SENSITIVE_SEGMENT_RE = /^(?:\.git|\.env(?:\..+)?|\.ssh|node_modules|vault|secrets)$/i;
+const SENSITIVE_FILENAME_RE = /(?:^\.env(?:\..+)?$|\.(?:pem|key|jks|keystore)$|^credentials|\.(?:secret)(?:\.|$))/i;
+
+function isWithinRealRoot(targetReal, rootReal) {
+  if (!targetReal || !rootReal) return false;
+  return targetReal === rootReal || targetReal.startsWith(rootReal + path.sep);
+}
+
+function resolveExistingRealPath(dirPath) {
+  if (!dirPath) return null;
+  try {
+    return fs.realpathSync(dirPath);
+  } catch {
+    return null;
+  }
+}
+
+function resolveSafeArtifactPath(rawPath, { homeDir = "", clusterDir = "", workspaceRoots = [] } = {}) {
+  let candidate = String(rawPath || "").trim();
+  if (!candidate) return { ok: false, status: 400, error: "Missing artifact path" };
+  if (/^file:\/\//i.test(candidate)) {
+    candidate = candidate.replace(/^file:\/\//i, "");
+  }
+  const hashIdx = candidate.indexOf("#");
+  if (hashIdx >= 0) candidate = candidate.slice(0, hashIdx);
+  const queryIdx = candidate.indexOf("?");
+  if (queryIdx >= 0) candidate = candidate.slice(0, queryIdx);
+  try {
+    candidate = decodeURIComponent(candidate);
+  } catch {
+    return { ok: false, status: 400, error: "Invalid artifact path encoding" };
+  }
+  if (candidate.includes("\0")) {
+    return { ok: false, status: 403, error: "Forbidden artifact path" };
+  }
+  if (candidate.startsWith("~/") && homeDir) {
+    candidate = path.join(homeDir, candidate.slice(2));
+  }
+  if (!path.isAbsolute(candidate)) {
+    return { ok: false, status: 403, error: "Artifact path must be absolute" };
+  }
+
+  let realTarget;
+  let stat;
+  try {
+    realTarget = fs.realpathSync(candidate);
+    stat = fs.statSync(realTarget);
+  } catch {
+    return { ok: false, status: 404, error: "Artifact not found" };
+  }
+  if (!stat.isFile()) {
+    return { ok: false, status: 404, error: "Artifact not found" };
+  }
+
+  const baseName = path.basename(realTarget);
+  const segments = realTarget.split(path.sep).filter(Boolean);
+  if (segments.some((seg) => SENSITIVE_SEGMENT_RE.test(seg)) || SENSITIVE_FILENAME_RE.test(baseName)) {
+    return { ok: false, status: 403, error: "Access to sensitive path is forbidden" };
+  }
+
+  const allowedRoots = [];
+  if (clusterDir) {
+    allowedRoots.push(path.join(clusterDir, "data"));
+    allowedRoots.push(path.join(clusterDir, "cad-studio"));
+    allowedRoots.push(path.join(clusterDir, "agy-uploads"));
+  }
+  if (Array.isArray(workspaceRoots)) {
+    for (const ws of workspaceRoots) {
+      if (ws && typeof ws === "string") allowedRoots.push(ws);
+    }
+  }
+  const realAllowedRoots = allowedRoots.map(resolveExistingRealPath).filter(Boolean);
+  const allowed = realAllowedRoots.some((rootReal) => isWithinRealRoot(realTarget, rootReal));
+  if (!allowed) {
+    return { ok: false, status: 403, error: "Artifact path is outside allowlisted roots" };
+  }
+
+  const ext = path.extname(realTarget).toLowerCase();
+  const meta = ARTIFACT_MIME_MAP[ext];
+  if (!meta) {
+    return { ok: false, status: 403, error: "Artifact file type is not allowed" };
+  }
+
+  if (ext === ".json") {
+    const jsonRoots = clusterDir
+      ? [
+          path.join(clusterDir, "data", "cel-sheets"),
+          path.join(clusterDir, "cad-studio"),
+          path.join(clusterDir, "data", "video-studio"),
+        ]
+          .map(resolveExistingRealPath)
+          .filter(Boolean)
+      : [];
+    if (!jsonRoots.some((jr) => isWithinRealRoot(realTarget, jr))) {
+      return { ok: false, status: 403, error: "JSON artifacts are restricted to studio data directories" };
+    }
+  }
+
+  if (stat.size > MAX_ARTIFACT_BYTES) {
+    return { ok: false, status: 403, error: "Artifact exceeds size limit (250 MB)" };
+  }
+
+  return {
+    ok: true,
+    filePath: realTarget,
+    mimeType: meta.mimeType,
+    ext,
+    size: stat.size,
+    mtimeMs: Math.floor(stat.mtimeMs || 0),
+    category: meta.category,
+  };
+}
+
+function listLocalCelSheets(clusterDir, limit = 40) {
+  const root = clusterDir ? path.join(clusterDir, "data", "cel-sheets") : "";
+  if (!root || !fs.existsSync(root)) return [];
+  let entries;
+  try {
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const items = [];
+  for (const ent of entries) {
+    if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
+    const dir = path.join(root, ent.name);
+    let files;
+    try {
+      files = fs.readdirSync(dir);
+    } catch {
+      continue;
+    }
+    const specFile = files.includes("spec.json") ? path.join(dir, "spec.json") : null;
+    const celJsonFile = files.find((f) => /-cel12\.json$/i.test(f));
+    const celPngFile = files.find((f) => /-cel12\.png$/i.test(f));
+    const qaPngFile = files.find((f) => /-cel12-qa\.png$/i.test(f));
+    const previewWebpFile = files.find((f) => /-preview\.webp$/i.test(f));
+    const seedPngFile = files.includes("seed.png") ? "seed.png" : null;
+    if (!specFile && !celJsonFile && !celPngFile && !previewWebpFile && !seedPngFile) continue;
+    const spec = specFile ? readJsonSafe(specFile, null) : null;
+    const celMeta = celJsonFile ? readJsonSafe(path.join(dir, celJsonFile), null) : null;
+    let updatedAtMs = 0;
+    try {
+      updatedAtMs = fs.statSync(dir).mtimeMs || 0;
+    } catch {}
+    items.push({
+      id: ent.name,
+      title: (spec && (spec.title || spec.name)) || (celMeta && celMeta.name) || ent.name,
+      fps: (celMeta && Number(celMeta.fps)) || (spec && Number(spec.fps)) || 12,
+      frameCount: (celMeta && Array.isArray(celMeta.frames) && celMeta.frames.length) || 12,
+      dir,
+      previewPath: previewWebpFile ? path.join(dir, previewWebpFile) : null,
+      sheetPath: celPngFile ? path.join(dir, celPngFile) : null,
+      metaPath: celJsonFile ? path.join(dir, celJsonFile) : null,
+      qaPath: qaPngFile ? path.join(dir, qaPngFile) : null,
+      seedPath: seedPngFile ? path.join(dir, seedPngFile) : null,
+      updatedAt: updatedAtMs ? new Date(updatedAtMs).toISOString() : null,
+      _mtime: updatedAtMs,
+    });
+  }
+  items.sort((a, b) => b._mtime - a._mtime);
+  return items.slice(0, limit).map(({ _mtime, ...rest }) => rest);
+}
+
 module.exports = {
   createAgyCore,
+  resolveSafeArtifactPath,
+  listLocalCelSheets,
   isBackgroundSessionSource,
   isBackgroundSession,
   deriveCleanSessionTitle,
@@ -4053,12 +4013,7 @@ module.exports = {
   classifySessionAttention,
   extractAttentionSnippet,
   resolveDefaultPushClickBaseUrl,
-  isValidNtfyViewUrl,
-  buildPocketCloudAppDeepLink,
-  wrapUrlForPocketCloudApp,
   normalizePushConfig,
-  sanitizeNtfyActions,
-  sendNtfyNotification,
   shouldSendPushForAttention,
   buildPushPayloadForSession,
   isRecoverableRunError,

@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "cel-sheet-redesign-clip-nano",
+      "user_intent": "Replace a single weak or broken clip inside a cel-sheet pack using biomechanical pose guides (slither, swim) or deterministic rescale/ground/padding fixes while preserving all other clips",
+      "trigger": "cel_sheet.redesign_clip_nano",
+      "steps": [
+        "setup:load_existing_pack_seed_and_build_biomechanical_pose_guide",
+        "transform:repaint_replacement_clip_via_gemini_nano_or_apply_deterministic_fix",
+        "verify:patch_atlas_rebuild_qa_and_regrade_with_quality_grader"
+      ],
+      "outcome": "Upgraded single animation clip passing locomotion, framing, and style integrity checks without disturbing the rest of the sprite sheet"
+    }
+  ]
+}

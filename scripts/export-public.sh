@@ -66,7 +66,7 @@ fi
 
 cd "$REPO_ROOT"
 
-if [ ! -d ".git" ]; then
+if [ ! -e ".git" ]; then
   echo "[export-public] Must run inside a git repository: $REPO_ROOT" >&2
   exit 1
 fi

@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "cel-sheet-player",
+      "user_intent": "Zero-dependency Canvas 2D player for 12-frame cel sprite sheets and painted VFX bursts",
+      "trigger": "cel_sheet.player",
+      "steps": [
+        "setup:load_manifest_and_sprite_strip",
+        "transform:sample_named_clip_at_deterministic_time",
+        "render:draw_anchored_frame_with_optional_rim_or_flash"
+      ],
+      "outcome": "Scrub-safe deterministic cel playback across browser games and Video Studio"
+    }
+  ]
+}

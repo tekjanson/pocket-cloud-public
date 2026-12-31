@@ -45,6 +45,32 @@ function normalizeHostname(val, name) {
   return raw.includes(".") ? raw : `${raw}.local`;
 }
 
+function escapeHtml(val) {
+  return String(val ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function normalizeLocalUpstreamHost(val) {
+  const raw = String(val || "").trim().toLowerCase();
+  if (!raw) return "";
+  if (raw === "localhost") return "localhost";
+  if (net.isIPv4(raw) === false) return "";
+  const parts = raw.split(".").map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return "";
+  const [a, b] = parts;
+  if (a === 127) return raw; // loopback
+  if (a === 10) return raw; // RFC1918
+  if (a === 172 && b >= 16 && b <= 31) return raw; // RFC1918
+  if (a === 192 && b === 168) return raw; // RFC1918
+  if (a === 169 && b === 254) return raw; // link-local
+  if (a === 100 && b >= 64 && b <= 127) return raw; // CGNAT / Tailscale
+  return "";
+}
+
 function normalizeAppMeta(meta) {
   const name = String(meta.name || "").trim();
   const routePrefix = normalizePrefix(meta.routePrefix, `/apps/${name}`);
@@ -55,12 +81,19 @@ function normalizeAppMeta(meta) {
       : !(basePath && basePath === routePrefix);
   const portNum = meta.port !== undefined && meta.port !== null && meta.port !== "" ? parseInt(meta.port, 10) : null;
   const port = portNum && portNum > 0 && portNum < 65536 ? portNum : null;
+  const isPrivate = Boolean(meta.private || meta.authRequired);
 
   return {
     name,
     displayName: String(meta.displayName || name).trim(),
     description: String(meta.description || "").trim(),
     port,
+    upstreamHost: normalizeLocalUpstreamHost(meta.upstreamHost),
+    proxyViaAgent: Boolean(meta.proxyViaAgent),
+    authRequired: isPrivate,
+    private: isPrivate,
+    group: String(meta.group || "").trim(),
+    iconKind: String(meta.iconKind || "").trim(),
     hostname: normalizeHostname(meta.hostname, name),
     routePrefix,
     basePath,
@@ -235,12 +268,19 @@ function aggregateClusterApps({ nodeEntries = [], haHostname = "pocket-cloud.loc
       hostedNames.add(app.name);
       let entry = agg.get(app.name);
       if (!entry) {
+        const isPrivate = Boolean(app.private || app.authRequired);
         entry = {
           name: app.name,
           displayName: app.displayName || app.name,
           description: app.description || "",
           runtime: app.runtime || "hosted",
           port: app.port || null,
+          upstreamHost: normalizeLocalUpstreamHost(app.upstreamHost),
+          proxyViaAgent: Boolean(app.proxyViaAgent),
+          authRequired: isPrivate,
+          private: isPrivate,
+          group: String(app.group || "").trim(),
+          iconKind: String(app.iconKind || "").trim(),
           hostname: app.hostname || `${app.name}.local`,
           routePrefix: app.routePrefix || `/apps/${app.name}`,
           basePath: app.basePath || "",
@@ -263,11 +303,11 @@ function aggregateClusterApps({ nodeEntries = [], haHostname = "pocket-cloud.loc
 
       const host = node.lanIp && node.lanIp !== "unknown" ? node.lanIp : node.tailscaleIp || node.hostname;
       const directUrl =
-        entry.port && host
+        !entry.proxyViaAgent && entry.port && host
           ? `http://${host}:${entry.port}${entry.basePath || ""}/`
           : null;
       const tailscaleDirectUrl =
-        entry.port && node.tailscaleIp
+        !entry.proxyViaAgent && entry.port && node.tailscaleIp
           ? `http://${node.tailscaleIp}:${entry.port}${entry.basePath || ""}/`
           : null;
 
@@ -291,6 +331,7 @@ function aggregateClusterApps({ nodeEntries = [], haHostname = "pocket-cloud.loc
         via: node.via || null,
         lanIp: node.lanIp && node.lanIp !== "unknown" ? node.lanIp : null,
         tailscaleIp: node.tailscaleIp || null,
+        agentPort: node.port || agentPort,
         state: node.online ? app.state || "unknown" : "offline",
         pid: app.pid || null,
         enabled: Boolean(app.enabled),
@@ -480,6 +521,12 @@ function aggregateClusterApps({ nodeEntries = [], haHostname = "pocket-cloud.loc
         basePath: a.basePath,
         stripPrefix: a.stripPrefix,
         port: a.port,
+        upstreamHost: a.upstreamHost || "",
+        proxyViaAgent: Boolean(a.proxyViaAgent),
+        authRequired: Boolean(a.authRequired || a.private),
+        private: Boolean(a.private || a.authRequired),
+        group: a.group || "",
+        iconKind: a.iconKind || "",
       }));
       const sig = JSON.stringify({ haHostname, agentPort, apps: persistedApps });
       if (clusterAppsWriteCache.get(clusterAppsPath) !== sig || !fs.existsSync(clusterAppsPath)) {
@@ -623,7 +670,12 @@ function selectUpstream(app, selfNodeId, selfServices = [], selfLanIp = null, se
 
     for (const { inst } of ranked) {
       if (inst.nodeId === selfNodeId) {
-        return { nodeId: selfNodeId, host: "127.0.0.1", port: app.port };
+        return {
+          nodeId: selfNodeId,
+          host: normalizeLocalUpstreamHost(app.upstreamHost) || "127.0.0.1",
+          port: app.port,
+          viaAgent: false,
+        };
       }
       const sameNet = Boolean(selfLanIp && inst.lanIp && sameIpv4Subnet(selfLanIp, inst.lanIp));
       const nonTsVia =
@@ -633,20 +685,72 @@ function selectUpstream(app, selfNodeId, selfServices = [], selfLanIp = null, se
         !/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(inst.via)
           ? inst.via
           : null;
+      if (app.proxyViaAgent) {
+        const host =
+          selfHasTailscale && inst.tailscaleIp
+            ? inst.tailscaleIp
+            : inst.lanIp || nonTsVia || inst.tailscaleIp;
+        if (host) {
+          return { nodeId: inst.nodeId, host, port: inst.agentPort || 8080, viaAgent: true };
+        }
+        continue;
+      }
       const host =
         sameNet || !selfHasTailscale
           ? inst.lanIp || nonTsVia || inst.tailscaleIp
           : inst.tailscaleIp || (inst.via && inst.via !== "local" && inst.via !== "bluetooth" ? inst.via : null) || inst.lanIp;
       if (host) {
-        return { nodeId: inst.nodeId, host, port: app.port };
+        return { nodeId: inst.nodeId, host, port: app.port, viaAgent: false };
       }
     }
   }
 
   if (selfSvc && selfSvc.state === "run") {
-    return { nodeId: selfNodeId, host: "127.0.0.1", port: app.port };
+    return {
+      nodeId: selfNodeId,
+      host: normalizeLocalUpstreamHost(app.upstreamHost) || "127.0.0.1",
+      port: app.port,
+      viaAgent: false,
+    };
   }
   return null;
+}
+
+function sendAppAuthRequired(res, req, app, nextPath = "/") {
+  const safeNext =
+    typeof nextPath === "string" && nextPath.startsWith("/") && !nextPath.startsWith("//")
+      ? nextPath
+      : "/";
+  const accept = String((req && req.headers && req.headers.accept) || "").toLowerCase();
+  const wantsHtml = accept.includes("text/html") && !accept.includes("application/json");
+  if (!wantsHtml) {
+    const body = JSON.stringify({ ok: false, error: "Authentication required for private app" });
+    res.writeHead(401, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Length": String(Buffer.byteLength(body)),
+    });
+    return res.end(req && req.method === "HEAD" ? undefined : body);
+  }
+  const title = escapeHtml(app ? app.displayName || app.name : "Private App");
+  const unlockHref = `/#unlock-next=${encodeURIComponent(safeNext)}`;
+  const body = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
+    `<title>Unlock Required · ${title}</title>` +
+    `<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#050811;color:#eef3ff;font-family:Inter,system-ui,-apple-system,sans-serif;padding:24px}` +
+    `.card{max-width:420px;width:100%;background:rgba(14,21,38,.94);border:1px solid rgba(148,163,184,.22);border-radius:18px;padding:26px;box-shadow:0 24px 60px rgba(0,0,0,.45)}` +
+    `h1{margin:0 0 8px;font-size:1.25rem}p{margin:0 0 18px;color:#93a7cb;font-size:.94rem;line-height:1.5}` +
+    `.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:11px 16px;border-radius:10px;background:#38bdf8;color:#04131d;font-weight:700;text-decoration:none;font-size:.92rem}` +
+    `.btn-sec{margin-left:8px;background:rgba(148,163,184,.14);color:#e2e8f0}</style></head>` +
+    `<body><main class="card"><h1>Private App &mdash; Unlock Required</h1>` +
+    `<p><strong>${title}</strong> is private and auth-gated. Unlock Pocket Cloud to continue.</p>` +
+    `<div><a class="btn" href="${escapeHtml(unlockHref)}">Unlock Pocket Cloud</a>` +
+    `<a class="btn btn-sec" href="/#apps">Back to Apps</a></div></main></body></html>`;
+  res.writeHead(401, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Content-Length": String(Buffer.byteLength(body)),
+  });
+  return res.end(req && req.method === "HEAD" ? undefined : body);
 }
 
 function sendAppUnavailable(res, app, haHostname, agentPort, detail) {
@@ -659,7 +763,7 @@ function sendAppUnavailable(res, app, haHostname, agentPort, detail) {
   res.end(body);
 }
 
-function buildForwardHeaders(req, app, upstream) {
+function buildForwardHeaders(req, app, upstream, opts = {}) {
   const hopByHop = new Set([
     "connection",
     "keep-alive",
@@ -669,22 +773,34 @@ function buildForwardHeaders(req, app, upstream) {
     "trailers",
     "transfer-encoding",
   ]);
+  const isPrivateApp = Boolean(app && (app.authRequired || app.private));
   const headers = {};
   for (const [k, v] of Object.entries(req.headers || {})) {
     const lk = k.toLowerCase();
     if (hopByHop.has(lk)) continue;
+    if (upstream.viaAgent && lk === "cookie") continue;
+    if (!upstream.viaAgent && isPrivateApp && (lk === "x-cluster-token" || lk === "authorization" || lk === "cookie" || lk === "x-pocket-cloud-relay-hop")) {
+      continue;
+    }
     headers[k] = v;
   }
   if (req.headers && req.headers.host) headers["x-forwarded-host"] = req.headers.host;
   headers["x-forwarded-proto"] = req.socket && req.socket.encrypted ? "https" : "http";
   headers["x-pocket-cloud-app"] = app.name;
+  if (upstream.viaAgent) {
+    if (opts.clusterToken) headers["x-cluster-token"] = opts.clusterToken;
+    headers["x-pocket-cloud-relay-hop"] = "1";
+  } else if (app && app.stripPrefix && app.routePrefix) {
+    headers["x-forwarded-prefix"] = app.routePrefix;
+  }
   headers.host = `${upstream.host}:${upstream.port}`;
   return headers;
 }
 
-function proxyHttpRequest(req, res, upstream, targetPath, app, haHostname, agentPort) {
-  const headers = buildForwardHeaders(req, app, upstream);
+function proxyHttpRequest(req, res, upstream, targetPath, app, haHostname, agentPort, opts = {}) {
+  const headers = buildForwardHeaders(req, app, upstream, opts);
   delete headers.upgrade;
+  const forwardPath = upstream.viaAgent ? (opts.originalPath || targetPath) : targetPath;
   const isSseRequest = String((req.headers && req.headers.accept) || "").toLowerCase().includes("text/event-stream");
   let upstreamRes = null;
   let cleanedUp = false;
@@ -709,11 +825,11 @@ function proxyHttpRequest(req, res, upstream, targetPath, app, haHostname, agent
     {
       hostname: upstream.host,
       port: upstream.port,
-      path: targetPath,
+      path: forwardPath,
       method: req.method,
       headers,
       agent: isSseRequest ? false : proxyHttpAgent,
-      timeout: /\/api\/(?:voice|scribe|v1(?:\/|$)|chat\/completions|colab\/|veo\/|projects\/[^/]+\/(?:build|colab|veo|assets))/.test(targetPath) ? 180000 : 30000,
+      timeout: /\/api\/(?:voice|scribe|v1(?:\/|$)|chat\/completions|colab\/|veo\/|projects\/[^/]+\/(?:build|colab|veo|assets))/.test(forwardPath) ? 180000 : 30000,
     },
     (proxyRes) => {
       upstreamRes = proxyRes;
@@ -793,17 +909,27 @@ function proxyHttpRequest(req, res, upstream, targetPath, app, haHostname, agent
   req.pipe(proxyReq);
 }
 
-function proxyUpgradeRequest(req, socket, head, upstream, targetPath) {
+function proxyUpgradeRequest(req, socket, head, upstream, targetPath, opts = {}) {
+  const forwardPath = upstream.viaAgent ? (opts.originalPath || targetPath) : targetPath;
   const sock = net.connect(upstream.port, upstream.host, () => {
-    const headerLines = [`${req.method} ${targetPath} HTTP/${req.httpVersion}`];
+    const headerLines = [`${req.method} ${forwardPath} HTTP/${req.httpVersion}`];
     for (let i = 0; i < req.rawHeaders.length; i += 2) {
       const k = req.rawHeaders[i];
       const v = req.rawHeaders[i + 1];
-      if (k.toLowerCase() === "host") {
+      const lk = k.toLowerCase();
+      if (lk === "host") {
         headerLines.push(`Host: ${upstream.host}:${upstream.port}`);
+      } else if (upstream.viaAgent && (lk === "cookie" || lk === "x-cluster-token" || lk === "x-pocket-cloud-relay-hop")) {
+        continue;
+      } else if (!upstream.viaAgent && opts.stripAuth && (lk === "x-cluster-token" || lk === "authorization" || lk === "cookie" || lk === "x-pocket-cloud-relay-hop")) {
+        continue;
       } else {
         headerLines.push(`${k}: ${v}`);
       }
+    }
+    if (upstream.viaAgent) {
+      if (opts.clusterToken) headerLines.push(`X-Cluster-Token: ${opts.clusterToken}`);
+      headerLines.push("X-Pocket-Cloud-Relay-Hop: 1");
     }
     sock.write(headerLines.join("\r\n") + "\r\n\r\n");
     if (head && head.length) sock.write(head);
@@ -825,6 +951,7 @@ function proxyUpgradeRequest(req, socket, head, upstream, targetPath) {
 module.exports = {
   subnet24,
   sameIpv4Subnet,
+  normalizeLocalUpstreamHost,
   loadLocalApps,
   saveLocalApps,
   upsertLocalApp,
@@ -833,6 +960,7 @@ module.exports = {
   aggregateClusterApps,
   matchAppRequest,
   selectUpstream,
+  sendAppAuthRequired,
   sendAppUnavailable,
   proxyHttpRequest,
   proxyUpgradeRequest,

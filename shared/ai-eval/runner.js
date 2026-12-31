@@ -371,7 +371,9 @@ async function createSafeClusterProxy({ mode = "live-proxy", upstreamUrl = "http
     }
 
     if (
-      (u.pathname === "/api/agy/notify/send" || u.pathname === "/api/agy/notify/test") &&
+      (u.pathname === "/api/agy/notify/send" ||
+        u.pathname === "/api/agy/notify/test" ||
+        u.pathname === "/api/agy/push/apns/test") &&
       req.method === "POST"
     ) {
       res.writeHead(200, { "Content-Type": "application/json" });

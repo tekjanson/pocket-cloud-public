@@ -30,20 +30,31 @@ UPSCALERS_DIR.mkdir(parents=True, exist_ok=True)
 
 IDLE_UNLOAD_SEC = max(30, int(os.environ.get("IDLE_UNLOAD_SEC", "90")))
 MAX_CPU_THREADS = max(1, min(8, int(os.environ.get("MAX_CPU_THREADS", "2"))))
-MAX_GPU_TEMP_C = int(os.environ.get("MAX_GPU_TEMP_C", "72"))
-RESUME_GPU_TEMP_C = int(os.environ.get("RESUME_GPU_TEMP_C", "62"))
+MAX_CONCURRENCY = 1
+MAX_INFLIGHT_JOBS = max(1, int(os.environ.get("MAX_INFLIGHT_JOBS", "1")))
+MAX_GPU_TEMP_C = int(os.environ.get("MAX_GPU_TEMP_C", "75"))
+RESUME_GPU_TEMP_C = int(os.environ.get("RESUME_GPU_TEMP_C", "68"))
 ABORT_GPU_TEMP_C = int(os.environ.get("ABORT_GPU_TEMP_C", "84"))
-MAX_CPU_TEMP_C = int(os.environ.get("MAX_CPU_TEMP_C", "75"))
-RESUME_CPU_TEMP_C = int(os.environ.get("RESUME_CPU_TEMP_C", "65"))
+MAX_CPU_TEMP_C = int(os.environ.get("MAX_CPU_TEMP_C", "79"))
+RESUME_CPU_TEMP_C = int(os.environ.get("RESUME_CPU_TEMP_C", "72"))
 ABORT_CPU_TEMP_C = int(os.environ.get("ABORT_CPU_TEMP_C", "88"))
-STEP_COOLDOWN_EVERY = max(1, int(os.environ.get("STEP_COOLDOWN_EVERY", "2")))
-STEP_COOLDOWN_SEC = max(0.0, float(os.environ.get("STEP_COOLDOWN_SEC", "2.0")))
-CHUNK_COOLDOWN_SEC = max(0.0, float(os.environ.get("CHUNK_COOLDOWN_SEC", "12")))
+STEP_COOLDOWN_EVERY = max(1, int(os.environ.get("STEP_COOLDOWN_EVERY", "1")))
+STEP_COOLDOWN_SEC = max(0.0, float(os.environ.get("STEP_COOLDOWN_SEC", "2.5")))
+CHUNK_COOLDOWN_SEC = max(0.0, float(os.environ.get("CHUNK_COOLDOWN_SEC", "15")))
 JOB_COOLDOWN_SEC = max(0.0, float(os.environ.get("JOB_COOLDOWN_SEC", "20")))
+GPU_DUTY_CYCLE = max(0.1, min(1.0, float(os.environ.get("GPU_DUTY_CYCLE", "0.75"))))
+MAX_JOB_COOLDOWN_SEC = max(JOB_COOLDOWN_SEC, float(os.environ.get("MAX_JOB_COOLDOWN_SEC", "120")))
 UPSCALE_FRAME_COOLDOWN_SEC = max(0.0, float(os.environ.get("UPSCALE_FRAME_COOLDOWN_SEC", "0.5")))
 UPSCALE_TILE_COOLDOWN_SEC = max(0.0, float(os.environ.get("UPSCALE_TILE_COOLDOWN_SEC", "0.05")))
 UPSCALE_THERMAL_CHECK_EVERY = max(1, int(os.environ.get("UPSCALE_THERMAL_CHECK_EVERY", "2")))
 MAX_THERMAL_WAIT_SEC = max(30, int(os.environ.get("MAX_THERMAL_WAIT_SEC", "180")))
+MAX_STEPS = max(8, min(50, int(os.environ.get("MAX_STEPS", "24"))))
+MAX_DURATION_SEC = max(1.0, min(20.0, float(os.environ.get("MAX_DURATION_SEC", "8.0"))))
+MAX_CHUNK_SEC = max(1.0, min(3.5, float(os.environ.get("MAX_CHUNK_SEC", "2.5"))))
+MAX_CHUNKS = max(1, min(8, int(os.environ.get("MAX_CHUNKS", "2"))))
+MAX_LONG_SIDE = max(256, min(1024, (max(256, min(1024, int(os.environ.get("MAX_LONG_SIDE", "896")))) // 32) * 32))
+MAX_SHORT_SIDE = max(256, min(1024, (max(256, min(1024, int(os.environ.get("MAX_SHORT_SIDE", "576")))) // 32) * 32))
+MAX_FPS = max(12, min(30, int(os.environ.get("MAX_FPS", "24"))))
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://pocketcloud-ollama:11434").strip().rstrip("/")
 
 try:
@@ -69,19 +80,22 @@ DEFAULT_NEGATIVE_PROMPT = (
     "static freeze frame, watermark, text overlay, black frame, artifacts"
 )
 
-app = FastAPI(title="Pocket Cloud Local Video Gen", version="1.2.0")
+app = FastAPI(title="Pocket Cloud Local Video Gen", version="1.3.0")
 
 _state_lock = threading.Lock()
 _gpu_lock = threading.Lock()
 _job_queue: "queue.Queue[str]" = queue.Queue()
 _jobs: Dict[str, Dict[str, Any]] = {}
 _job_order: List[str] = []
+_inflight_job_ids: set = set()
 
 _loaded_engine: Optional[str] = None
 _loaded_model_id: Optional[str] = None
 _loaded_pipe: Any = None
 _last_used_ts: float = 0.0
 _active_job_id: Optional[str] = None
+_last_job_finished_ts: float = 0.0
+_last_job_gpu_sec: float = 0.0
 
 
 class JobRequest(BaseModel):
@@ -161,8 +175,19 @@ def _read_thermals() -> Dict[str, Any]:
     return out
 
 
+def _compute_inter_job_cooldown_sec(last_gpu_sec: float) -> float:
+    base = max(0.0, float(JOB_COOLDOWN_SEC))
+    cap = max(base, float(MAX_JOB_COOLDOWN_SEC))
+    if GPU_DUTY_CYCLE < 1.0 and last_gpu_sec > 0.0:
+        duty_rest = float(last_gpu_sec) * ((1.0 - GPU_DUTY_CYCLE) / GPU_DUTY_CYCLE)
+        return min(cap, max(base, duty_rest))
+    return base
+
+
 def _thermal_guard_config() -> Dict[str, Any]:
     return {
+        "maxConcurrency": MAX_CONCURRENCY,
+        "maxInflightJobs": MAX_INFLIGHT_JOBS,
         "maxGpuTempC": MAX_GPU_TEMP_C,
         "resumeGpuTempC": RESUME_GPU_TEMP_C,
         "abortGpuTempC": ABORT_GPU_TEMP_C,
@@ -173,10 +198,19 @@ def _thermal_guard_config() -> Dict[str, Any]:
         "stepCooldownSec": STEP_COOLDOWN_SEC,
         "chunkCooldownSec": CHUNK_COOLDOWN_SEC,
         "jobCooldownSec": JOB_COOLDOWN_SEC,
+        "gpuDutyCycle": GPU_DUTY_CYCLE,
+        "maxJobCooldownSec": MAX_JOB_COOLDOWN_SEC,
         "upscaleFrameCooldownSec": UPSCALE_FRAME_COOLDOWN_SEC,
         "upscaleTileCooldownSec": UPSCALE_TILE_COOLDOWN_SEC,
         "upscaleThermalCheckEvery": UPSCALE_THERMAL_CHECK_EVERY,
         "maxCpuThreads": MAX_CPU_THREADS,
+        "maxSteps": MAX_STEPS,
+        "maxDurationSec": MAX_DURATION_SEC,
+        "maxChunkSec": MAX_CHUNK_SEC,
+        "maxChunks": MAX_CHUNKS,
+        "maxLongSide": MAX_LONG_SIDE,
+        "maxShortSide": MAX_SHORT_SIDE,
+        "maxFps": MAX_FPS,
     }
 
 
@@ -271,9 +305,19 @@ def _wait_for_safe_thermals(
             )
 
         elapsed = time.time() - wait_start
-        if (abort_since is not None and (time.time() - abort_since) >= 30.0) or elapsed >= MAX_THERMAL_WAIT_SEC:
+        if abort_since is not None and (time.time() - abort_since) >= 30.0:
             _unload_pipeline_locked()
             raise RuntimeError(f"Thermal safety abort during {phase}: GPU={gpu}C CPU={cpu}C")
+        if elapsed >= MAX_THERMAL_WAIT_SEC:
+            still_hot = (gpu is not None and gpu >= MAX_GPU_TEMP_C) or (cpu is not None and cpu >= MAX_CPU_TEMP_C)
+            if still_hot:
+                _unload_pipeline_locked()
+                raise RuntimeError(f"Thermal safety abort during {phase}: GPU={gpu}C CPU={cpu}C")
+            print(
+                f"[video-gen] Thermal wait budget ({MAX_THERMAL_WAIT_SEC}s) reached during {phase} "
+                f"with safe temps GPU={gpu}C CPU={cpu}C (< {MAX_GPU_TEMP_C}C/{MAX_CPU_TEMP_C}C); resuming."
+            )
+            break
 
         time.sleep(3.0)
         th = _read_thermals()
@@ -656,15 +700,17 @@ def _update_job(job_id: str, **patch: Any) -> None:
 
 
 def _run_job(job_id: str) -> None:
-    global _active_job_id, _last_used_ts
+    global _active_job_id, _last_used_ts, _last_job_finished_ts, _last_job_gpu_sec
     with _state_lock:
         job = _jobs.get(job_id)
         if not job:
+            _inflight_job_ids.discard(job_id)
             return
         req_dict = dict(job["_req"])
 
     _active_job_id = job_id
     t0 = time.time()
+    gpu_t0: Optional[float] = None
     peak_vram_mb = 0
     super_res_elapsed = 0.0
     thermal_stats: Dict[str, Any] = {
@@ -680,16 +726,16 @@ def _run_job(job_id: str) -> None:
 
         aspect = str(req_dict.get("aspect_ratio") or "9:16").strip()
         def_w, def_h = (384, 672) if aspect == "9:16" else (672, 384)
-        max_w = 576 if aspect == "9:16" else 1024
-        max_h = 1024 if aspect == "9:16" else 576
+        max_w = MAX_SHORT_SIDE if aspect == "9:16" else MAX_LONG_SIDE
+        max_h = MAX_LONG_SIDE if aspect == "9:16" else MAX_SHORT_SIDE
         width = _snap32(req_dict.get("width") or def_w, 256, max_w)
         height = _snap32(req_dict.get("height") or def_h, 256, max_h)
-        gen_fps = max(12, min(30, int(req_dict.get("fps") or 24)))
+        gen_fps = max(12, min(MAX_FPS, int(req_dict.get("fps") or 24)))
         target_fps_raw = req_dict.get("target_fps")
         target_fps = max(12, min(60, int(target_fps_raw))) if target_fps_raw else gen_fps
-        duration_sec = max(1.0, min(20.0, float(req_dict.get("duration_sec") or 4.0)))
-        chunk_sec = max(1.0, min(3.5, float(req_dict.get("chunk_sec") or 2.0)))
-        steps = max(8, min(50, int(req_dict.get("steps") or 20)))
+        duration_sec = max(1.0, min(MAX_DURATION_SEC, float(req_dict.get("duration_sec") or 4.0)))
+        chunk_sec = max(1.0, min(MAX_CHUNK_SEC, float(req_dict.get("chunk_sec") or 2.0)))
+        steps = max(8, min(MAX_STEPS, int(req_dict.get("steps") or 20)))
         guidance = max(1.0, min(10.0, float(req_dict.get("guidance_scale") or 3.5)))
         prompt = str(req_dict["prompt"]).strip()
         neg_prompt = str(req_dict.get("negative_prompt") or DEFAULT_NEGATIVE_PROMPT).strip()
@@ -703,7 +749,7 @@ def _run_job(job_id: str) -> None:
 
         num_frames = max(17, round((chunk_sec * gen_fps - 1) / 8.0) * 8 + 1)
         chunk_dur = num_frames / float(gen_fps)
-        max_c = max(1, min(8, int(req_dict.get("max_chunks") or 8)))
+        max_c = max(1, min(MAX_CHUNKS, int(req_dict.get("max_chunks") or MAX_CHUNKS)))
         total_chunks = max(1, min(max_c, math.ceil((duration_sec - 0.15) / chunk_dur)))
 
         _update_job(
@@ -726,7 +772,25 @@ def _run_job(job_id: str) -> None:
 
         with _gpu_lock:
             _evict_ollama_models()
+            if _last_job_finished_ts > 0.0:
+                req_cd = _compute_inter_job_cooldown_sec(_last_job_gpu_sec)
+                remaining_cd = req_cd - (time.time() - _last_job_finished_ts)
+                if remaining_cd > 0.0:
+                    _update_job(
+                        job_id,
+                        status="cooling",
+                        message=(
+                            f"Inter-job cooldown: resting {remaining_cd:.1f}s "
+                            f"(dutyCycle={GPU_DUTY_CYCLE}) before starting..."
+                        ),
+                    )
+                    print(
+                        f"[video-gen] Inter-job cooldown: sleeping {remaining_cd:.1f}s "
+                        f"(req={req_cd:.1f}s, dutyCycle={GPU_DUTY_CYCLE})..."
+                    )
+                    time.sleep(remaining_cd)
             _wait_for_safe_thermals(job_id, "pre-job", thermal_stats)
+            gpu_t0 = time.time()
             pipe = _load_pipeline(engine)
             _last_used_ts = time.time()
             if torch.cuda.is_available():
@@ -915,8 +979,14 @@ def _run_job(job_id: str) -> None:
             completedAt=time.time(),
         )
     finally:
+        finished_now = time.time()
+        _last_job_finished_ts = finished_now
+        if gpu_t0 is not None:
+            _last_job_gpu_sec = max(0.0, finished_now - gpu_t0)
         _active_job_id = None
-        _last_used_ts = time.time()
+        _last_used_ts = finished_now
+        with _state_lock:
+            _inflight_job_ids.discard(job_id)
 
 
 def _worker_loop() -> None:
@@ -926,9 +996,6 @@ def _worker_loop() -> None:
             _run_job(job_id)
         finally:
             _job_queue.task_done()
-        if JOB_COOLDOWN_SEC > 0 and not _job_queue.empty():
-            print(f"[video-gen] Inter-job cooldown: sleeping {JOB_COOLDOWN_SEC:.0f}s before next queued job...")
-            time.sleep(JOB_COOLDOWN_SEC)
 
 
 def _idle_watcher_loop() -> None:
@@ -957,15 +1024,19 @@ def _public_job(job: Dict[str, Any]) -> Dict[str, Any]:
 @app.get("/health")
 def health() -> Dict[str, Any]:
     g = _gpu_info()
+    with _state_lock:
+        inflight_count = len(_inflight_job_ids)
     return {
         "ok": True,
         "service": "pocketcloud-video-gen",
-        "version": "1.2.0",
+        "version": "1.3.0",
         **g,
         "thermalGuard": _thermal_guard_config(),
         "loadedEngine": _loaded_engine,
         "loadedModelId": _loaded_model_id,
         "activeJobId": _active_job_id,
+        "inflightCount": inflight_count,
+        "lastJobFinishedAt": _last_job_finished_ts or None,
         "queueDepth": _job_queue.qsize(),
         "idleUnloadSec": IDLE_UNLOAD_SEC,
         "engines": ["ltx-i2v", "wan-t2v"],
@@ -1003,6 +1074,15 @@ def create_job(req: JobRequest) -> Dict[str, Any]:
         "_req": req.model_dump() if hasattr(req, "model_dump") else req.dict(),
     }
     with _state_lock:
+        if len(_inflight_job_ids) >= MAX_INFLIGHT_JOBS:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"Worker busy (strict concurrency=1, active={_active_job_id}, "
+                    f"inflight={len(_inflight_job_ids)}/{MAX_INFLIGHT_JOBS})"
+                ),
+            )
+        _inflight_job_ids.add(job_id)
         _jobs[job_id] = job
         _job_order.insert(0, job_id)
         del _job_order[50:]

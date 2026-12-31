@@ -1277,7 +1277,7 @@ function indexCodebase({ rootDir, discourseStore = null, gitHead = null, extraRe
 
   if (discourseStore && typeof discourseStore.listDocs === "function") {
     try {
-      const docs = discourseStore.listDocs({ limit: 80 }) || [];
+      const docs = discourseStore.listDocs({ limit: 500, excludeVault: true }) || [];
       for (const d of docs) {
         const full = typeof discourseStore.getDoc === "function" ? discourseStore.getDoc(d.docId) : null;
         const text = String((full && (full.rawText || full.decontextualizedText)) || d.title || "");

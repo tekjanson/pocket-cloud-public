@@ -157,7 +157,12 @@ async function pushWorkstationOverlayToPeers(store, fleetOverview) {
   try {
     const { standards } = require("../../shared/knowledge-graph");
     const dStore = standards.createDiscourseStore();
-    const docList = dStore.isAvailable() && fs.existsSync(dStore.dbPath) ? dStore.listDocs({ limit: 80 }) : [];
+    const docList =
+      dStore.isAvailable() && fs.existsSync(dStore.dbPath)
+        ? typeof dStore.listDocsBalanced === "function"
+          ? dStore.listDocsBalanced({ perSourceLimit: 40, totalLimit: 250, excludeVault: true })
+          : dStore.listDocs({ limit: 250, excludeVault: true })
+        : [];
     const fullDocs = docList.map((d) => dStore.getDoc(d.docId)).filter(Boolean);
     const os = require("os");
     const benchPath =

@@ -144,6 +144,34 @@ function ensureSchema(db) {
       fingerprint TEXT NOT NULL,
       metrics_json TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS capability_summaries (
+      owner_id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      schema_version INTEGER NOT NULL DEFAULT 1,
+      evidence_hash TEXT NOT NULL,
+      fact_card_json TEXT NOT NULL,
+      capability_card_json TEXT NOT NULL,
+      summarizer TEXT NOT NULL DEFAULT 'deterministic',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS bridge_proposals (
+      id TEXT PRIMARY KEY,
+      pair_key TEXT NOT NULL,
+      from_owner TEXT NOT NULL,
+      to_owner TEXT NOT NULL,
+      gumbridge_subtype TEXT NOT NULL,
+      code_bridge_kind TEXT NOT NULL,
+      title TEXT NOT NULL,
+      proposal_json TEXT NOT NULL,
+      score REAL NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'proposed',
+      feedback_note TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_bridge_proposals_pair ON bridge_proposals(pair_key);
+    CREATE INDEX IF NOT EXISTS idx_bridge_proposals_status ON bridge_proposals(status, score DESC);
   `);
 }
 
@@ -921,6 +949,237 @@ function createSqliteGraphStore(dbPath) {
     }
   }
 
+  function upsertCapabilitySummary(rec) {
+    if (!isAvailable() || !rec || !rec.ownerId) return false;
+    const db = openDb();
+    try {
+      db.prepare(`
+        INSERT INTO capability_summaries (
+          owner_id, kind, schema_version, evidence_hash,
+          fact_card_json, capability_card_json, summarizer, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(owner_id) DO UPDATE SET
+          kind = excluded.kind,
+          schema_version = excluded.schema_version,
+          evidence_hash = excluded.evidence_hash,
+          fact_card_json = excluded.fact_card_json,
+          capability_card_json = excluded.capability_card_json,
+          summarizer = excluded.summarizer,
+          updated_at = excluded.updated_at
+      `).run(
+        rec.ownerId,
+        rec.kind || "app",
+        Number(rec.schemaVersion) || 1,
+        String(rec.evidenceHash || ""),
+        JSON.stringify(rec.factCard || {}),
+        JSON.stringify(rec.capabilityCard || {}),
+        String(rec.summarizer || "deterministic"),
+        rec.updatedAt || new Date().toISOString()
+      );
+      return true;
+    } finally {
+      db.close();
+    }
+  }
+
+  function getCapabilitySummary(ownerId) {
+    if (!isAvailable() || !ownerId || !fs.existsSync(dbPath)) return null;
+    const db = openDb({ readOnly: true });
+    if (!db) return null;
+    try {
+      const r = db
+        .prepare("SELECT * FROM capability_summaries WHERE owner_id = ?")
+        .get(ownerId);
+      if (!r) return null;
+      return {
+        ownerId: r.owner_id,
+        kind: r.kind,
+        schemaVersion: r.schema_version,
+        evidenceHash: r.evidence_hash,
+        factCard: safeJsonParse(r.fact_card_json, {}),
+        capabilityCard: safeJsonParse(r.capability_card_json, {}),
+        summarizer: r.summarizer,
+        updatedAt: r.updated_at,
+      };
+    } catch {
+      return null;
+    } finally {
+      db.close();
+    }
+  }
+
+  function listCapabilitySummaries({ kind = null } = {}) {
+    if (!isAvailable() || !fs.existsSync(dbPath)) return [];
+    const db = openDb({ readOnly: true });
+    if (!db) return [];
+    try {
+      const rows = kind
+        ? db.prepare("SELECT * FROM capability_summaries WHERE kind = ? ORDER BY owner_id ASC").all(kind)
+        : db.prepare("SELECT * FROM capability_summaries ORDER BY owner_id ASC").all();
+      return rows.map((r) => ({
+        ownerId: r.owner_id,
+        kind: r.kind,
+        schemaVersion: r.schema_version,
+        evidenceHash: r.evidence_hash,
+        factCard: safeJsonParse(r.fact_card_json, {}),
+        capabilityCard: safeJsonParse(r.capability_card_json, {}),
+        summarizer: r.summarizer,
+        updatedAt: r.updated_at,
+      }));
+    } catch {
+      return [];
+    } finally {
+      db.close();
+    }
+  }
+
+  function upsertBridgeProposal(rec) {
+    if (!isAvailable() || !rec || !rec.id) return false;
+    const db = openDb();
+    try {
+      const existing = db.prepare("SELECT status, feedback_note FROM bridge_proposals WHERE id = ?").get(rec.id);
+      // Preserve explicit user feedback status (accept/shortlist/dismiss/built) on re-exploration
+      const preservedStatus =
+        existing && existing.status && existing.status !== "proposed" ? existing.status : rec.status || "proposed";
+      const preservedNote =
+        existing && existing.feedback_note ? existing.feedback_note : rec.feedbackNote || "";
+      db.prepare(`
+        INSERT INTO bridge_proposals (
+          id, pair_key, from_owner, to_owner, gumbridge_subtype, code_bridge_kind,
+          title, proposal_json, score, status, feedback_note, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          pair_key = excluded.pair_key,
+          from_owner = excluded.from_owner,
+          to_owner = excluded.to_owner,
+          gumbridge_subtype = excluded.gumbridge_subtype,
+          code_bridge_kind = excluded.code_bridge_kind,
+          title = excluded.title,
+          proposal_json = excluded.proposal_json,
+          score = excluded.score,
+          status = excluded.status,
+          feedback_note = excluded.feedback_note,
+          updated_at = excluded.updated_at
+      `).run(
+        rec.id,
+        rec.pairKey || [rec.fromOwner, rec.toOwner].sort().join("<->"),
+        rec.fromOwner || "",
+        rec.toOwner || "",
+        rec.gumbridgeSubtype || "entity-associative",
+        rec.suggestedCodeBridgeKind || rec.codeBridgeKind || "route-bridge",
+        rec.title || rec.id,
+        JSON.stringify({ ...rec, status: preservedStatus, feedbackNote: preservedNote }),
+        Number(rec.score != null ? rec.score : rec.scores && rec.scores.composite) || 0,
+        preservedStatus,
+        preservedNote,
+        rec.updatedAt || rec.createdAt || new Date().toISOString()
+      );
+      return true;
+    } finally {
+      db.close();
+    }
+  }
+
+  function getBridgeProposal(id) {
+    if (!isAvailable() || !id || !fs.existsSync(dbPath)) return null;
+    const db = openDb({ readOnly: true });
+    if (!db) return null;
+    try {
+      const r = db.prepare("SELECT * FROM bridge_proposals WHERE id = ?").get(id);
+      if (!r) return null;
+      return {
+        ...safeJsonParse(r.proposal_json, {}),
+        id: r.id,
+        pairKey: r.pair_key,
+        fromOwner: r.from_owner,
+        toOwner: r.to_owner,
+        gumbridgeSubtype: r.gumbridge_subtype,
+        suggestedCodeBridgeKind: r.code_bridge_kind,
+        title: r.title,
+        score: r.score,
+        status: r.status,
+        feedbackNote: r.feedback_note,
+        updatedAt: r.updated_at,
+      };
+    } catch {
+      return null;
+    } finally {
+      db.close();
+    }
+  }
+
+  function listBridgeProposals({ status = null, ownerId = null, limit = 100 } = {}) {
+    if (!isAvailable() || !fs.existsSync(dbPath)) return [];
+    const db = openDb({ readOnly: true });
+    if (!db) return [];
+    try {
+      const where = [];
+      const params = [];
+      if (status) {
+        where.push("status = ?");
+        params.push(status);
+      }
+      if (ownerId) {
+        where.push("(from_owner = ? OR to_owner = ?)");
+        params.push(ownerId, ownerId);
+      }
+      params.push(Math.max(1, Number(limit) || 100));
+      const rows = db
+        .prepare(
+          `SELECT * FROM bridge_proposals
+           ${where.length ? "WHERE " + where.join(" AND ") : ""}
+           ORDER BY score DESC, updated_at DESC
+           LIMIT ?`
+        )
+        .all(...params);
+      return rows.map((r) => ({
+        ...safeJsonParse(r.proposal_json, {}),
+        id: r.id,
+        pairKey: r.pair_key,
+        fromOwner: r.from_owner,
+        toOwner: r.to_owner,
+        gumbridgeSubtype: r.gumbridge_subtype,
+        suggestedCodeBridgeKind: r.code_bridge_kind,
+        title: r.title,
+        score: r.score,
+        status: r.status,
+        feedbackNote: r.feedback_note,
+        updatedAt: r.updated_at,
+      }));
+    } catch {
+      return [];
+    } finally {
+      db.close();
+    }
+  }
+
+  function updateBridgeProposalFeedback(id, { status = "proposed", feedbackNote = "" } = {}) {
+    if (!isAvailable() || !id) return null;
+    const allowed = new Set(["proposed", "accept", "accepted", "shortlist", "shortlisted", "dismiss", "dismissed", "built"]);
+    const normMap = { accept: "accepted", shortlist: "shortlisted", dismiss: "dismissed" };
+    const raw = String(status || "proposed").toLowerCase();
+    const normStatus = normMap[raw] || (allowed.has(raw) ? raw : "proposed");
+    const db = openDb();
+    try {
+      const existing = db.prepare("SELECT * FROM bridge_proposals WHERE id = ?").get(id);
+      if (!existing) return null;
+      const now = new Date().toISOString();
+      const note = String(feedbackNote || existing.feedback_note || "");
+      const updatedObj = {
+        ...safeJsonParse(existing.proposal_json, {}),
+        status: normStatus,
+        feedbackNote: note,
+        updatedAt: now,
+      };
+      db.prepare(
+        "UPDATE bridge_proposals SET status = ?, feedback_note = ?, proposal_json = ?, updated_at = ? WHERE id = ?"
+      ).run(normStatus, note, JSON.stringify(updatedObj), now, id);
+      return updatedObj;
+    } finally {
+      db.close();
+    }
+  }
+
   return {
     dbPath,
     isAvailable,
@@ -940,6 +1199,13 @@ function createSqliteGraphStore(dbPath) {
     importLegacyVectorsJson,
     queryWithAttachedDb,
     getStorageStats,
+    upsertCapabilitySummary,
+    getCapabilitySummary,
+    listCapabilitySummaries,
+    upsertBridgeProposal,
+    getBridgeProposal,
+    listBridgeProposals,
+    updateBridgeProposalFeedback,
   };
 }
 

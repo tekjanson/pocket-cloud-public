@@ -1,0 +1,357 @@
+diff --git a/src/app_button.c b/src/app_button.c
+index e5e5df6..3058ac3 100644
+--- a/src/app_button.c
++++ b/src/app_button.c
+@@ -29,16 +29,25 @@ enum {
+ static ev_timer_event_t *timerClearSleepEvt = NULL;
+ static ev_timer_event_t *timerFactoryResetEvt = NULL;
+ static ev_timer_event_t *timerButtonFindBindEvt = NULL;
++static ev_timer_event_t *timerToggleFullEvt[DEVICE_BUTTON_MAX] = {NULL};
++static uint8_t toggleFullBtnIdx[DEVICE_BUTTON_MAX] = {0};
+ static app_button_t app_button[DEVICE_BUTTON_MAX];
+ static bool buttonFindBindFlag = false;
+ static bool factory_reset = false;
+ 
++static bool has_pending_toggle_full(void) {
++    for (uint8_t k = 0; k < DEVICE_BUTTON_MAX; k++) {
++        if (timerToggleFullEvt[k]) return true;
++    }
++    return false;
++}
++
+ static int32_t clearSleepCb(void *args) {
+ 
+     APP_DEBUG(DEBUG_PM_EN, "clearSleepCb\r\n");
+ 
+     if ((!g_appCtx.timerSetPollRateEvt || !g_appCtx.timerSetPollRateEvt->used || g_appCtx.timerSetPollRateEvt->isBusy) &&
+-            !g_appCtx.ota && !buttonFindBindFlag) {
++            !g_appCtx.ota && !buttonFindBindFlag && !has_pending_toggle_full()) {
+         g_appCtx.not_sleep = false;
+     }
+ 
+@@ -53,6 +62,20 @@ static void clearSleepTimer() {
+     timerClearSleepEvt = TL_ZB_TIMER_SCHEDULE(clearSleepCb, NULL, TIMEOUT_100MS);
+ }
+ 
++static int32_t toggleFullLevelCb(void *args) {
++    uint8_t idx = *(uint8_t *)args;
++    if (idx < DEVICE_BUTTON_MAX) {
++        timerToggleFullEvt[idx] = NULL;
++        if (zb_isDeviceJoinedNwk()) {
++            app_move_to_level_value(idx + 1, 254, 5, false);
++        }
++    }
++    if (!repeat_cmd_num && !has_pending_toggle_full()) {
++        clearSleepTimer();
++    }
++    return -1;
++}
++
+ static void button_factory_reset_start() {
+ 
+     APP_DEBUG(DEBUG_BUTTON_EN, "button_factory_reset_start\r\n");
+@@ -198,7 +221,7 @@ static void read_button_color_temp(uint8_t i) {
+                         light_blink_start(1, 2000, 1);
+                         batteryCb(NULL);
+                         if (!g_appCtx.timerSetPollRateEvt || !g_appCtx.timerSetPollRateEvt->used) {
+-                            app_setPollRate(TIMEOUT_20SEC, 5);
++                            app_setPollRate(TIMEOUT_5MIN, 5);
+                         }
+                         if (timerButtonFindBindEvt) TL_ZB_TIMER_CANCEL(&timerButtonFindBindEvt);
+                         timerButtonFindBindEvt = TL_ZB_TIMER_SCHEDULE(clearButtonFindBindFlagCb, NULL, TIMEOUT_3SEC);
+@@ -208,7 +231,7 @@ static void read_button_color_temp(uint8_t i) {
+                 }
+ 
+             }
+-            if (!repeat_cmd_num) clearSleepTimer();
++            if (!repeat_cmd_num && !has_pending_toggle_full()) clearSleepTimer();
+         }
+ 
+         button->counter = 0;
+@@ -219,7 +242,7 @@ static void read_button_color_temp(uint8_t i) {
+         button->hold = HOLD_FIX;
+         button->counter = 0;
+         button->pressed = false;
+-        if (!repeat_cmd_num) clearSleepTimer();
++        if (!repeat_cmd_num && !has_pending_toggle_full()) clearSleepTimer();
+     }
+ }
+ 
+@@ -343,7 +366,7 @@ static void read_button_level(uint8_t i) {
+                         light_blink_start(1, 2000, 1);
+                         batteryCb(NULL);
+                         if (!g_appCtx.timerSetPollRateEvt || !g_appCtx.timerSetPollRateEvt->used) {
+-                            app_setPollRate(TIMEOUT_20SEC, 5);
++                            app_setPollRate(TIMEOUT_5MIN, 5);
+                         }
+                         if (timerButtonFindBindEvt) TL_ZB_TIMER_CANCEL(&timerButtonFindBindEvt);
+                         timerButtonFindBindEvt = TL_ZB_TIMER_SCHEDULE(clearButtonFindBindFlagCb, NULL, TIMEOUT_3SEC);
+@@ -353,7 +376,7 @@ static void read_button_level(uint8_t i) {
+                 }
+ 
+             }
+-            if (!repeat_cmd_num) clearSleepTimer();
++            if (!repeat_cmd_num && !has_pending_toggle_full()) clearSleepTimer();
+         }
+ 
+         button->counter = 0;
+@@ -364,7 +387,7 @@ static void read_button_level(uint8_t i) {
+         button->hold = HOLD_FIX;
+         button->counter = 0;
+         button->pressed = false;
+-        if (!repeat_cmd_num) clearSleepTimer();
++        if (!repeat_cmd_num && !has_pending_toggle_full()) clearSleepTimer();
+     }
+ }
+ 
+@@ -462,7 +485,7 @@ static void read_button_multifunction(uint8_t i) {
+                         light_blink_start(1, 2000, 1);
+                         batteryCb(NULL);
+                         if (!g_appCtx.timerSetPollRateEvt || !g_appCtx.timerSetPollRateEvt->used) {
+-                            app_setPollRate(TIMEOUT_20SEC, 5);
++                            app_setPollRate(TIMEOUT_5MIN, 5);
+                         }
+                         if (timerButtonFindBindEvt) TL_ZB_TIMER_CANCEL(&timerButtonFindBindEvt);
+                         timerButtonFindBindEvt = TL_ZB_TIMER_SCHEDULE(clearButtonFindBindFlagCb, NULL, TIMEOUT_3SEC);
+@@ -555,7 +578,7 @@ static void read_button_scene(uint8_t i) {
+             light_blink_start(1, 2000, 1);
+             batteryCb(NULL);
+             if (!g_appCtx.timerSetPollRateEvt || !g_appCtx.timerSetPollRateEvt->used) {
+-                app_setPollRate(TIMEOUT_20SEC, 5);
++                app_setPollRate(TIMEOUT_5MIN, 5);
+             }
+             if (timerButtonFindBindEvt) TL_ZB_TIMER_CANCEL(&timerButtonFindBindEvt);
+             timerButtonFindBindEvt = TL_ZB_TIMER_SCHEDULE(clearButtonFindBindFlagCb, NULL, TIMEOUT_3SEC);
+@@ -572,7 +595,7 @@ static void read_button_scene(uint8_t i) {
+             }
+             timerFactoryResetEvt = TL_ZB_TIMER_SCHEDULE(factoryResetCb, NULL, TIMEOUT_3SEC);
+         }
+-        if (!repeat_cmd_num) clearSleepTimer();
++        if (!repeat_cmd_num && !has_pending_toggle_full()) clearSleepTimer();
+         button->counter = 0;
+         button->pressed = false;
+         button->released = false;
+@@ -603,6 +626,12 @@ static void read_button_toggle(uint8_t i) {
+                             TL_ZB_TIMER_CANCEL(&timerFactoryResetEvt);
+                         }
+                         button_factory_reset_start();
++                    } else if (device_settings.switchType[i] == ZCL_SWITCH_TYPE_TOGGLE && zb_isDeviceJoinedNwk()) {
++                        if (timerToggleFullEvt[i]) {
++                            TL_ZB_TIMER_CANCEL(&timerToggleFullEvt[i]);
++                        }
++                        app_cmdOnOff(i+1, ZCL_CMD_ONOFF_OFF);
++                        light_blink_start(1, 150, 1);
+                     }
+                 }
+             }
+@@ -614,29 +643,33 @@ static void read_button_toggle(uint8_t i) {
+                 light_blink_start(1, 30, 1);
+                 if (button->counter == 0) {
+                     button->pressed = true;
++                    button->released = false;
+                     button->counter++;
+                     g_appCtx.not_sleep = true;
+-                    if(zb_isDeviceJoinedNwk()) {
+-                        cmd_onoff = ZCL_CMD_ONOFF_ON;
+-                        switch(device_settings.switchActions[i]) {
+-                            case ZCL_SWITCH_ACTION_OFF_ON:
+-                                cmd_onoff = ZCL_CMD_ONOFF_ON;
+-                                break;
+-                            case ZCL_SWITCH_ACTION_ON_OFF:
+-                                cmd_onoff = ZCL_CMD_ONOFF_OFF;
+-                                break;
+-                            case ZCL_SWITCH_ACTION_TOGGLE:
+-                                cmd_onoff = ZCL_CMD_ONOFF_TOGGLE;
+-                                break;
+-                            default:
+-                                break;
++                    if (zb_isDeviceJoinedNwk()) {
++                        if (device_settings.switchType[i] == ZCL_SWITCH_TYPE_MOMENTARY) {
++                            cmd_onoff = ZCL_CMD_ONOFF_ON;
++                            switch(device_settings.switchActions[i]) {
++                                case ZCL_SWITCH_ACTION_OFF_ON:
++                                    cmd_onoff = ZCL_CMD_ONOFF_ON;
++                                    break;
++                                case ZCL_SWITCH_ACTION_ON_OFF:
++                                    cmd_onoff = ZCL_CMD_ONOFF_OFF;
++                                    break;
++                                case ZCL_SWITCH_ACTION_TOGGLE:
++                                    cmd_onoff = ZCL_CMD_ONOFF_TOGGLE;
++                                    break;
++                                default:
++                                    break;
++                            }
++                            app_cmdOnOff(i+1, cmd_onoff);
+                         }
+-                        app_cmdOnOff(i+1, cmd_onoff);
+                     } else if (!zb_isDeviceFactoryNew()) {
+                         zb_rejoinReq(zb_apsChannelMaskGet(), g_bdbAttrs.scanDuration);
+                         app_setPollRate(TIMEOUT_20SEC, 5);
+                     }
+                 } else if (button->pressed && !clock_time_exceed(button->pressed_time, TIMEOUT_TICK_500MS)) {
++                    button->released = false;
+                     button->counter++;
+                 }
+                 button->hold_time = button->pressed_time = clock_time();
+@@ -674,13 +707,41 @@ static void read_button_toggle(uint8_t i) {
+ 
+     if (button->released && clock_time_exceed(button->pressed_time, TIMEOUT_TICK_500MS)) {
+         APP_DEBUG(DEBUG_BUTTON_EN, "Toggle. Button %d pressed %d times\r\n", i+1, button->counter);
+-        if (button->counter == BATTERY_COUNTER) {
++        if (button->counter == 1 && button->hold == HOLD_NOT_PRESENT &&
++                device_settings.switchType[i] == ZCL_SWITCH_TYPE_TOGGLE && zb_isDeviceJoinedNwk()) {
++            if (device_settings.switchActions[i] == ZCL_SWITCH_ACTION_ON_OFF) {
++                if (timerToggleFullEvt[i]) {
++                    TL_ZB_TIMER_CANCEL(&timerToggleFullEvt[i]);
++                }
++                app_cmdOnOff(i+1, ZCL_CMD_ONOFF_OFF);
++            } else if (device_settings.switchActions[i] == ZCL_SWITCH_ACTION_OFF_ON) {
++                if (timerToggleFullEvt[i]) {
++                    TL_ZB_TIMER_CANCEL(&timerToggleFullEvt[i]);
++                }
++                app_cmdOnOff(i+1, ZCL_CMD_ONOFF_ON);
++                app_move_to_level_value(i+1, 254, 5, true);
++            } else {
++                app_cmdOnOff(i+1, ZCL_CMD_ONOFF_TOGGLE);
++                if (timerToggleFullEvt[i]) {
++                    TL_ZB_TIMER_CANCEL(&timerToggleFullEvt[i]);
++                }
++                g_appCtx.not_sleep = true;
++                toggleFullBtnIdx[i] = i;
++                timerToggleFullEvt[i] = TL_ZB_TIMER_SCHEDULE(toggleFullLevelCb, &toggleFullBtnIdx[i], 150);
++            }
++        } else if (button->counter == 2 && button->hold == HOLD_NOT_PRESENT &&
++                device_settings.switchType[i] == ZCL_SWITCH_TYPE_TOGGLE && zb_isDeviceJoinedNwk()) {
++            if (timerToggleFullEvt[i]) {
++                TL_ZB_TIMER_CANCEL(&timerToggleFullEvt[i]);
++            }
++            app_move_to_level_value(i+1, 127, 5, true);
++        } else if (button->counter == BATTERY_COUNTER) {
+             buttonFindBindFlag = true;
+             light_blink_stop();
+             light_blink_start(1, 2000, 1);
+             batteryCb(NULL);
+             if (!g_appCtx.timerSetPollRateEvt || !g_appCtx.timerSetPollRateEvt->used) {
+-                app_setPollRate(TIMEOUT_20SEC, 5);
++                app_setPollRate(TIMEOUT_5MIN, 5);
+             }
+             if (timerButtonFindBindEvt) TL_ZB_TIMER_CANCEL(&timerButtonFindBindEvt);
+             timerButtonFindBindEvt = TL_ZB_TIMER_SCHEDULE(clearButtonFindBindFlagCb, NULL, TIMEOUT_3SEC);
+@@ -723,7 +784,7 @@ static void read_button_toggle(uint8_t i) {
+ #endif
+         }
+ 
+-        if (!repeat_cmd_num) clearSleepTimer();
++        if (!repeat_cmd_num && !has_pending_toggle_full()) clearSleepTimer();
+         button->counter = 0;
+         button->pressed = false;
+         button->released = false;
+@@ -732,7 +793,7 @@ static void read_button_toggle(uint8_t i) {
+         button->hold = HOLD_FIX;
+         button->counter = 0;
+         button->pressed = false;
+-        if (!repeat_cmd_num) clearSleepTimer();
++        if (!repeat_cmd_num && !has_pending_toggle_full()) clearSleepTimer();
+     }
+ }
+ 
+diff --git a/src/app_level.c b/src/app_level.c
+index b78d327..f420644 100644
+--- a/src/app_level.c
++++ b/src/app_level.c
+@@ -88,6 +88,70 @@ void app_move_to_level(uint8_t ep, uint8_t up_down) {
+     }
+ }
+ 
++void app_move_to_level_value(uint8_t ep, uint8_t level, uint16_t transition_time, bool with_on_off) {
++    status_t st;
++    epInfo_t dstEpInfo;
++    moveToLvl_t move2Level;
++    move2Level.level = level;
++    move2Level.transitionTime = transition_time;
++    move2Level.optPresent = 0;
++
++    uint8_t dstEp = 0;
++
++    TL_SETSTRUCTCONTENT(dstEpInfo, 0);
++    dstEpInfo.profileId = HA_PROFILE_ID;
++
++    uint16_t groupList[APS_GROUP_TABLE_NUM];
++    uint8_t groupCnt = 0;
++    aps_group_list_get(&groupCnt, groupList);
++
++    /* command for groups */
++    dstEpInfo.dstAddrMode = APS_SHORT_GROUPADDR_NOEP;
++    for (uint8_t i = 0; i < groupCnt; i++) {
++        aps_group_tbl_ent_t *grEntry = aps_group_search(groupList[i], ep);
++        if (grEntry) {
++            dstEpInfo.dstAddr.shortAddr = grEntry->group_addr;
++            if (with_on_off) {
++                st = zcl_level_move2levelWithOnOffCmd(ep, &dstEpInfo, TRUE, &move2Level);
++            } else {
++                st = zcl_level_move2levelCmd(ep, &dstEpInfo, TRUE, &move2Level);
++            }
++            APP_DEBUG(DEBUG_LEVEL_EN, "Level move value: %d src_ep: %d, addr: 0x%04x, status: %d\r\n",
++                    move2Level.level, ep, grEntry->group_addr, st);
++        }
++    }
++
++    /* command when binding */
++    TL_SETSTRUCTCONTENT(dstEpInfo, 0);
++    dstEpInfo.profileId = HA_PROFILE_ID;
++
++    aps_binding_entry_t *bind_tbl = bindTblEntryGet();
++    for (uint8_t j = 0; j < APS_BINDING_TABLE_NUM; j++) {
++        if (bind_tbl->used && bind_tbl->clusterId == ZCL_CLUSTER_GEN_LEVEL_CONTROL && bind_tbl->srcEp == ep) {
++            dstEpInfo.dstAddrMode = bind_tbl->dstAddrMode;
++            if (dstEpInfo.dstAddrMode == APS_SHORT_GROUPADDR_NOEP) {
++                dstEpInfo.txOptions = 0;
++                dstEpInfo.dstAddr.shortAddr = bind_tbl->groupAddr;
++            } else {
++                dstEpInfo.txOptions = APS_TX_OPT_ACK_TX;
++                dstEpInfo.dstAddrMode = APS_LONG_DSTADDR_WITHEP;
++                dstEpInfo.dstEp = bind_tbl->dstExtAddrInfo.dstEp;
++                memcpy(dstEpInfo.dstAddr.extAddr, bind_tbl->dstExtAddrInfo.extAddr, sizeof(extAddr_t));
++                dstEp = bind_tbl->dstExtAddrInfo.dstEp;
++                app_add_repeat_cmd(ZCL_CLUSTER_GEN_LEVEL_CONTROL, ep, dstEp, dstEpInfo.dstAddrMode, dstEpInfo.dstAddr,
++                        with_on_off ? ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF : ZCL_CMD_LEVEL_MOVE_TO_LEVEL, &move2Level);
++            }
++            if (with_on_off) {
++                st = zcl_level_move2levelWithOnOffCmd(ep, &dstEpInfo, TRUE, &move2Level);
++            } else {
++                st = zcl_level_move2levelCmd(ep, &dstEpInfo, TRUE, &move2Level);
++            }
++            (void)st;
++        }
++        bind_tbl++;
++    }
++}
++
+ void app_move_level(uint8_t ep, uint8_t up_down) {
+ 
+     status_t st;
+diff --git a/src/include/app_level.h b/src/include/app_level.h
+index 425dc84..a4f19f3 100644
+--- a/src/include/app_level.h
++++ b/src/include/app_level.h
+@@ -6,6 +6,7 @@
+ #define DEFAULT_MOVE_RATE       100
+ 
+ void app_move_to_level(uint8_t ep, uint8_t up_down);
++void app_move_to_level_value(uint8_t ep, uint8_t level, uint16_t transition_time, bool with_on_off);
+ void app_move_level(uint8_t ep, uint8_t up_down);
+ void app_stop_level(uint8_t ep);
+ void app_step_level(uint8_t ep, uint8_t up_down);
+diff --git a/src/include/version_cfg.h b/src/include/version_cfg.h
+index f0c06bc..0bc1ad2 100644
+--- a/src/include/version_cfg.h
++++ b/src/include/version_cfg.h
+@@ -28,7 +28,7 @@
+ #include "../common/comm_cfg.h"
+ 
+ #define APP_RELEASE                         0x10        //app release 1.0
+-#define APP_BUILD                           0x07        //app build 07, full version - v1.0.07
++#define APP_BUILD                           0x09        //app build 09, full version - v1.0.09
+ 
+ #define STACK_RELEASE                       0x30        //stack release 3.0
+ #define STACK_BUILD                         0x01        //stack build 01

@@ -240,9 +240,9 @@ async function deployDirectoryToNodes({
       const rawAppTar = execFileSync(
         "tar",
         [...excludeArgs, "-cf", "-", "-C", absDir, ...existingPaths],
-        { maxBuffer: 50 * 1024 * 1024 }
+        { maxBuffer: 64 * 1024 * 1024 }
       );
-      execFileSync("tar", ["-xf", "-", "-C", stageDir], { input: rawAppTar, maxBuffer: 50 * 1024 * 1024 });
+      execFileSync("tar", ["-xf", "-", "-C", stageDir], { input: rawAppTar, maxBuffer: 64 * 1024 * 1024 });
 
       const sharedOutRoot = path.join(stageDir, "lib", "_shared");
       fs.mkdirSync(sharedOutRoot, { recursive: true });
@@ -261,7 +261,7 @@ async function deployDirectoryToNodes({
         );
         execFileSync("tar", ["-xf", "-", "-C", dstLib], { input: libTar, maxBuffer: 20 * 1024 * 1024 });
       }
-      tarBuf = execFileSync("tar", ["-czf", "-", "-C", stageDir, "."], { maxBuffer: 50 * 1024 * 1024 });
+      tarBuf = execFileSync("tar", ["-czf", "-", "-C", stageDir, "."], { maxBuffer: 64 * 1024 * 1024 });
     } finally {
       fs.rmSync(stageDir, { recursive: true, force: true });
     }
@@ -269,7 +269,7 @@ async function deployDirectoryToNodes({
     tarBuf = execFileSync(
       "tar",
       [...excludeArgs, "-czf", "-", "-C", absDir, ...existingPaths],
-      { maxBuffer: 50 * 1024 * 1024 }
+      { maxBuffer: 64 * 1024 * 1024 }
     );
   }
   const archiveBase64 = tarBuf.toString("base64");
@@ -305,7 +305,7 @@ async function deployDirectoryToNodes({
         "POST",
         "/api/deploy",
         payload,
-        { timeoutMs: 240000 }
+        { timeoutMs: 240000, btFallback: archiveBase64.length <= 512 * 1024 }
       );
       results.push({ nodeId: node.id, ok: r.ok, via: r.via, data: r.data });
     } catch (err) {

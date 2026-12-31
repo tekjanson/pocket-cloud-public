@@ -5,6 +5,7 @@ process.stdout.on("error", (err) => {
   if (err && err.code === "EPIPE") process.exit(0);
 });
 
+const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { execFileSync, spawnSync } = require("child_process");
@@ -34,6 +35,7 @@ const { handleDriveCommand } = require("./lib/drive");
 const { handleBlogCommand } = require("./lib/blog");
 const { handleVideoCommand } = require("./lib/video");
 const { handleLlmCommand } = require("./lib/llm-pool");
+const { handleBrowserCommand } = require("./lib/desktop-browser");
 const { provisionAndroidE2eNodes, getE2ePoolStatus, runDistributedE2e } = require("./lib/e2e-runner");
 const { startDashboard } = require("./dashboard");
 
@@ -55,9 +57,10 @@ Usage:
   clusterctl auth [status | pin [status|set|clear] | pair | link | token]
   clusterctl remote [status [--json] | token [--scope even-caster] [--days 90] [--json] | set-passphrase [--totp|--disable-totp] | totp [setup|disable] | revoke-sessions | connect --handle NAME --invite CODE | disconnect | invite [create|list|revoke] | google-home [status|setup|rotate|test-sync|test-query|test-exec]]
   clusterctl tls [setup [--node <id>] [--force-ca] | renew [--node <id>] | status [--json]]
-  clusterctl secrets [status [--json] | list [--source auto|waymark|lastpass] | lastpass [status|enable|disable] | init --sheet-id <id> [--sheet-url <url>] | set-key | set --site <name> [...] | request --site <name> [...] | encrypt-sheet | sync [node|all] | add-placeholder --site <name> [...] | sudo <node> --site <site> [--source auto|waymark|lastpass] [--timeout <ms>] -- <cmd...> | run --site <site> [--source auto|waymark|lastpass] -- <cmd...>]
+  clusterctl secrets [status [--json] | list [--source auto|waymark|lastpass] | lastpass [status|enable|disable|search [q]] | pull-lastpass <id-or-name...> [--site <s>] [--service <id>] [--category <c>] [--folder <f>] [--dry-run] [--json] | push-lastpass <site...> [--lp-folder <f>] [--dry-run] [--json] | init --sheet-id <id> [--sheet-url <url>] | set-key | set --site <name> [--also-lastpass] [--lp-folder <f>] [...] | request --site <name> [--also-lastpass] [--lp-folder <f>] [...] | encrypt-sheet | sync [node|all] | add-placeholder --site <name> [...] | sudo <node> --site <site> [--source auto|waymark|lastpass] [--timeout <ms>] -- <cmd...> | run --site <site> [--source auto|waymark|lastpass] -- <cmd...>]
   clusterctl guardian [status [--json] | run [--dry-run] [--model M] [--json] | history [--limit N] [--json] | runs [--limit N] [--json] | config [--mode auto|dry-run|off] [--grace-min N] [--model M] [--periodic-min N] [--json] | accept <nodeId> [--reason "..."] | reset <nodeId>]
   clusterctl agy [info | harness [list | use <id>] | models | usage [--refresh] [--json] | economy [status|auto|on|off] | audit [--days N] [--json] | rolling [status|sync] [--update-cli] [--json] | workspaces | sessions | ask [--workspace W] [--model M] [--mode auto|plan|safe] [--session ID] <prompt...> | queue [list | add [--workspace W] [--model M] [--mode plan|auto|safe] <prompt...> | cancel <jobId>]]
+  clusterctl push [status|devices|setup --key-path <p8> --key-id <id> [--team-id T] [--bundle-id B] [--env production|sandbox]|test [--device ID] [--category AGY_SESSION|POCKET_CALL_CALLBACK]] [--json]
   clusterctl apps list [--json]
   clusterctl apps deploy <catalog-name> [--node <id>|all] [--role <role>] [--bump patch|minor|major|none] [--no-bump] [--version X.Y.Z] [--summary "..."] [--env KEY=VAL]
   clusterctl apps bump <catalog-name|all> [--bump patch|minor|major] [--version X.Y.Z] [--summary "..."]
@@ -68,11 +71,12 @@ Usage:
   clusterctl apps tunnel <app-name> [--local-port N] [--node <id>]
   clusterctl energy [--json] | refresh | config [--host IP] [--port 1883] [--topic T] [--rate 0.16]
   clusterctl mqtt-profile [status|summary|context|events|topics|anomalies|zigbee|synthesize|sync] [--days N] [--budget compact|standard|deep] [--json]
-  clusterctl graph [summary|sync [--offline]|schema|embed [--limit N] [--force]|search <query...> [--privacy P] [--budget N] [--namespace N]|export [--format json|jsonld|graphml|nquads|cypher] [--privacy P] [--namespace N] [--out FILE]|context <query...> [--privacy lan] [--budget 1200] [--namespace N]|context-sync [status|preview|run] [--dry-run] [--force] [--no-docs] [--no-sheets] [--out-dir DIR] [--json]|query [--type T] [--room R] [--host H] [--lifecycle L] [--active-only] [q]|neighbors <nodeId> [--depth N]|impact <nodeId>|actions|resolve <intent...>|run <intent...> [--dry-run] [--confirm-critical]]
+  clusterctl graph [summary|sync [--offline]|schema|embed [--limit N] [--force]|discourse [stats|subgraphs|extract ...]|capabilities [build|list|show <ownerId>|atlas] [--mode deterministic|agy|auto] [--force] [--embed]|combos [explore|list|show <id>|benchmark|accept <id>|dismiss <id>] [--top 20] [--owner <id>] [--mode deterministic|agy]|search <query...> [--privacy P] [--budget N] [--namespace N]|export [--format json|jsonld|graphml|nquads|cypher] [--privacy P] [--namespace N] [--out FILE]|context <query...> [--privacy lan] [--budget 1200] [--namespace N]|context-sync [status|preview|run] [--dry-run] [--force] [--no-docs] [--no-sheets] [--out-dir DIR] [--json]|query [--type T] [--room R] [--host H] [--lifecycle L] [--active-only] [q]|neighbors <nodeId> [--depth N]|impact <nodeId>|actions|resolve <intent...>|run <intent...> [--dry-run] [--confirm-critical]]
   clusterctl drive [auth [--account <email>] [--port N] [--redirect-uri U] [--with-contacts] [--with-gmail] [--url-only] [--code <code_or_url>] | scan [--account <email>] [--full] [--include-waymark-fallback] [--json] | sync-phones [--no-sheet] [--json] | sync-contacts [--account <email>] [--no-sheet] [--json] | status [--json] | search <query...> [--account <email>] [--mime M] [--limit N] [--json] | report [--account <email>] [--json]]
   clusterctl blog [list [--status draft|published|all] [--json] | status [--sync] [--json] | connect <bluesky|devto|hashnode> [--handle H] [--pub-id ID] [--token T] | onboard [bluesky|devto|hashnode|all] [--email E] [--port N] [--no-browser] | publish [<targets...>] [--all-drafts] [--date YYYY-MM-DD] [--promote] [--no-crosspost] [--no-social] [--no-ping] [--no-waymark-notify] [--no-graph] [--allow-no-photo] [--kit-out DIR] [--json] | promote [<targets...>] [--latest N] [--platform P] [--force] [--no-crosspost] [--no-social] [--no-ping] [--no-waymark-notify] [--no-workbench] [--kit-out DIR] [--json] | backfill [--limit N] [--platform P] [--dry-run] [--json]]
   clusterctl video [status|list|create <topic> [--ramble "..."] [--format 16:9|9:16] [--voice ID]|voices [list|enroll <wav> --name N|test <id> <text>]|colab [status|connect|exchange-code <CODE>|render <projectId> [--gpu L4|A100|H100|T4] [--engine ltx-i2v|wan-i2v]|stop]|render <projectId> [--quality draft|final]|render-thumbnail <projectId> [--revision vN]|packaging <projectId> [--strict]|truth <projectId> [--strict]|audit <projectId> [--strict]|sniff <projectId> [--strict]|qa <projectId> [--strict]|feedback <projectId> --at <sec> --note "..."|revise <projectId>|youtube-status|youtube-default <accountId>|youtube-connect [--account ID --email E]|analytics|engage [status|config|preview|run|reply-own|history]|publish <projectId> [--account ID --privacy unlisted|private]|update-youtube <projectId> [--title T --rerender-thumbnail]|daily [status|config|research|run]|benchmark [status|config|run|report|runs|rules|refresh-rules|graph]|burner [status|start|stop|spin|config|queue|reset-project]|workbench-sync]
   clusterctl llm [status|budget [--profile hybrid|android-only|linux-only]|models|pull <preset-or-url>|start <preset-or-file> [--profile P] [--ctx N] [--force]|stop|bench]
+  clusterctl browser [status|tabs|open <url> [--focus]|inspect [--tab <q>]|fill-vault --site <q> [--source auto|waymark|lastpass] [--tab <q>] [--url <u|match>] [--username-selector <css>] [--password-selector <css>] [--submit]|pause-for-human --reason "..." [--workload-id <id>] [--gate captcha|2fa|login|approval] [--tab <q>] [--wait] [--timeout-sec N]|resume <workloadId> [--note "..."]] [--json]
   clusterctl media [status|sessions|progress|targets|play [--target T] [--title N] [--file rel] [--resume auto|restart|<sec>]|control <cmd> [val]|switch-target <targetId>|eject]
   clusterctl cmd [catalog [--domain D] [--q Q] | resolve <actionId|--intent "..."> [--params '{...}'] | run <actionId|--intent "..."> [--params '{...}'] [--dry-run] [--confirm-critical] | history [--limit N] [--domain D]] [--json]
   clusterctl sound [status|speakers|discover|play [--target T] [--track ID|--preset ID|--url URL|--tone NAME]|pause|resume|stop|volume <0-100> [--target T]|mute [true|false] [--target T]|announce "<text>" [--target T] [--chime pa]|intercom [list|create <A> <B> [--name "..."]|delete <id>]|library]
@@ -1278,6 +1282,82 @@ async function main() {
     throw new Error(`Unknown travel subcommand '${sub}'. Try: status | prepare <node> [--failover] | usb`);
   }
 
+  if (cmd === "push") {
+    const sub = rest[0] && !rest[0].startsWith("-") ? rest[0] : "status";
+    const subArgs = rest[0] && !rest[0].startsWith("-") ? rest.slice(1) : rest.slice();
+    const asJson = subArgs.includes("--json");
+    const getFlag = (flag) => {
+      const idx = subArgs.indexOf(flag);
+      return idx >= 0 && subArgs[idx + 1] ? String(subArgs[idx + 1]).trim() : "";
+    };
+    const invNodes = loadInventory().nodes || [];
+    const localHost = os.hostname();
+    const hasAgyCap = (n) => Array.isArray(n.capabilities) && n.capabilities.includes("agy");
+    const agyNode =
+      invNodes.find((n) => n.id === localHost && hasAgyCap(n) && !isUserEndpoint(n) && n.platform !== "android") ||
+      invNodes.find((n) => n.platform !== "android" && !isUserEndpoint(n) && hasAgyCap(n)) ||
+      invNodes.find((n) => n.platform !== "android" && hasAgyCap(n)) ||
+      invNodes[0];
+    if (!agyNode) throw new Error("No nodes found in inventory/nodes.json");
+
+    if (sub === "status" || sub === "devices") {
+      const r = await nodeRequest(agyNode, "GET", "/api/agy/push/apns/status");
+      if (asJson) return console.log(JSON.stringify(r.data, null, 2));
+      const d = r.data || {};
+      console.log(
+        `APNs: ${d.ready ? "READY" : d.configured ? "CONFIGURED (no devices)" : "NEEDS SETUP"} | enabled=${Boolean(d.enabled)} | key=${d.hasKey ? "present" : "missing"} | keyId=${d.keyId || "-"} | teamId=${d.teamId || "-"} | bundleId=${d.bundleId || "-"} | devices=${d.deviceCount || 0}`
+      );
+      for (const dev of d.devices || []) {
+        console.log(
+          `  - ${dev.label || "iPhone"} [${dev.environment}] …${dev.tokenSuffix || ""} v${dev.appVersion || "?"} id=${dev.deviceId || "-"} lastOk=${dev.lastDeliveredAt || "-"}` +
+            (dev.lastError ? ` err="${dev.lastError}"` : "")
+        );
+      }
+      return;
+    }
+
+    if (sub === "setup") {
+      const keyPath = getFlag("--key-path");
+      const keyId = getFlag("--key-id");
+      const teamId = getFlag("--team-id") || "U899J24PB5";
+      const bundleId = getFlag("--bundle-id") || "com.swiftirons.pocketcloud";
+      const defaultEnvironment = getFlag("--env") || "production";
+      if (!keyId) throw new Error("Usage: clusterctl push setup --key-path <AuthKey.p8> --key-id <10-char> [--team-id U899J24PB5]");
+      const body = { enabled: true, keyId, teamId, bundleId, defaultEnvironment };
+      if (keyPath) {
+        const resolved = path.resolve(keyPath.replace(/^~\//, `${os.homedir()}/`));
+        if (!fs.existsSync(resolved)) throw new Error(`APNs key file not found: ${resolved}`);
+        const pem = fs.readFileSync(resolved, "utf8");
+        if (!pem.includes("PRIVATE KEY")) throw new Error(`Invalid APNs .p8 file: ${resolved}`);
+        body.keyPem = pem;
+      }
+      const r = await nodeRequest(agyNode, "POST", "/api/agy/push/apns/config", body);
+      if (asJson) return console.log(JSON.stringify(r.data, null, 2));
+      const a = (r.data && r.data.apns) || {};
+      console.log(`APNs configured: keyId=${a.keyId} teamId=${a.teamId} bundleId=${a.bundleId} hasKey=${Boolean(a.hasKey)} devices=${a.deviceCount || 0}`);
+      return;
+    }
+
+    if (sub === "test") {
+      const deviceId = getFlag("--device");
+      const category = getFlag("--category") || "AGY_SESSION";
+      const r = await nodeRequest(agyNode, "POST", "/api/agy/push/apns/test", { deviceId, category });
+      if (asJson) return console.log(JSON.stringify(r.data, null, 2));
+      const d = r.data || {};
+      console.log(`APNs test: ok=${Boolean(d.ok)} sent=${d.sent || 0} failed=${d.failed || 0} pruned=${d.pruned || 0}`);
+      for (const resItem of d.results || []) {
+        console.log(
+          `  - …${resItem.tokenSuffix || ""} [${resItem.environment}] HTTP ${resItem.status} ${resItem.ok ? "OK" : resItem.reason || "ERR"}` +
+            (resItem.environmentMismatchHint ? ` (${resItem.environmentMismatchHint})` : "")
+        );
+      }
+      if (!d.ok) process.exit(1);
+      return;
+    }
+
+    throw new Error(`Unknown push subcommand '${sub}' (expected status|devices|setup|test)`);
+  }
+
   if (cmd === "agy") {
     const sub = rest[0] && !rest[0].startsWith("-") ? rest[0] : "info";
     const subArgs = rest[0] && !rest[0].startsWith("-") ? rest.slice(1) : rest.slice();
@@ -2102,6 +2182,215 @@ async function main() {
       console.log(JSON.stringify(store.summary(), null, 2));
       return;
     }
+    if (sub === "discourse") {
+      const { standards } = require("../shared/knowledge-graph");
+      const mode = (subArgs[0] && !subArgs[0].startsWith("--") ? subArgs[0] : "stats").toLowerCase();
+      const dStore = standards.createDiscourseStore();
+      if (mode === "subgraphs") {
+        console.log(JSON.stringify({ ok: true, subgraphs: dStore.listSubgraphs() }, null, 2));
+        return;
+      }
+      if (mode === "extract") {
+        const { spawnSync } = require("child_process");
+        const scriptPath = path.resolve(__dirname, "..", "scripts", "extract-discourse.js");
+        const r = spawnSync(process.execPath, [scriptPath, ...subArgs.slice(1)], { stdio: "inherit" });
+        if (r.status !== 0) process.exit(r.status || 1);
+        return;
+      }
+      console.log(JSON.stringify({ ok: true, stats: dStore.getStats(), subgraphs: dStore.listSubgraphs() }, null, 2));
+      return;
+    }
+    if (sub === "capabilities") {
+      const { standards } = require("../shared/knowledge-graph");
+      const cap = standards.capabilitySummarizer;
+      const mode = (subArgs[0] && !subArgs[0].startsWith("--") ? subArgs[0] : "list").toLowerCase();
+      const flagArgs = subArgs[0] && !subArgs[0].startsWith("--") ? subArgs.slice(1) : subArgs;
+      const cStore = standards.createCodeStore();
+      const dStore = standards.createDiscourseStore();
+      const repoRoot = path.resolve(__dirname, "..");
+      const sq = store._sqliteStore;
+      if (mode === "show") {
+        const ownerId = flagArgs[0];
+        if (!ownerId) throw new Error("Usage: clusterctl graph capabilities show <ownerId>");
+        const rec = sq && typeof sq.getCapabilitySummary === "function" ? sq.getCapabilitySummary(ownerId) : null;
+        if (!rec) throw new Error(`No capability card found for '${ownerId}' (run 'clusterctl graph capabilities build')`);
+        console.log(JSON.stringify({ ok: true, ...rec }, null, 2));
+        return;
+      }
+      if (mode === "atlas") {
+        const recs = sq && typeof sq.listCapabilitySummaries === "function" ? sq.listCapabilitySummaries() : [];
+        const cards = recs.map((r) => r.capabilityCard).filter(Boolean);
+        console.log(JSON.stringify({ ok: true, atlas: cap.buildCapabilityAtlas(cards) }, null, 2));
+        return;
+      }
+      if (mode === "build") {
+        const force = flagArgs.includes("--force");
+        const doEmbed = flagArgs.includes("--embed");
+        const includeIntegrations = !flagArgs.includes("--no-integrations");
+        let llmMode = "deterministic";
+        const mIdx = flagArgs.indexOf("--mode");
+        if (mIdx >= 0 && flagArgs[mIdx + 1]) llmMode = flagArgs[mIdx + 1];
+        const agyExtractor = llmMode === "agy" || llmMode === "auto" ? standards.gumbridge.createAgyJsonExtractor() : null;
+        const out = await cap.buildAllCapabilityCards({
+          store,
+          codeStore: cStore.isAvailable() ? cStore : null,
+          discourseStore: dStore.isAvailable() ? dStore : null,
+          repoRoot,
+          agyExtractor,
+          mode: llmMode,
+          force,
+          includeIntegrations,
+          persist: true,
+        });
+        let embedResult = null;
+        if (doEmbed) {
+          const { createLocalAiClient } = require("../shared/app-kit/local-ai");
+          const localAi = createLocalAiClient();
+          embedResult = await standards.semantic.embedCapabilityVectors(store, localAi, {
+            cards: out.cards,
+            force,
+          });
+        }
+        console.log(
+          JSON.stringify(
+            {
+              ok: out.ok,
+              built: out.built,
+              cached: out.cached,
+              total: out.total,
+              families: Object.fromEntries(Object.entries(out.atlas.families).map(([k, v]) => [k, v.length])),
+              embed: embedResult,
+            },
+            null,
+            2
+          )
+        );
+        return;
+      }
+      const recs = sq && typeof sq.listCapabilitySummaries === "function" ? sq.listCapabilitySummaries() : [];
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            count: recs.length,
+            cards: recs.map((r) => ({
+              ownerId: r.ownerId,
+              kind: r.kind,
+              summarizer: r.summarizer,
+              oneLiner: r.capabilityCard && r.capabilityCard.oneLiner,
+              providesCount: (r.capabilityCard && r.capabilityCard.providesPrimitives && r.capabilityCard.providesPrimitives.length) || 0,
+              needsCount: (r.capabilityCard && r.capabilityCard.consumesNeeds && r.capabilityCard.consumesNeeds.length) || 0,
+              transports: (r.capabilityCard && r.capabilityCard.transports) || [],
+            })),
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+    if (sub === "combos") {
+      const { standards } = require("../shared/knowledge-graph");
+      const cap = standards.capabilitySummarizer;
+      const be = standards.bridgeExplorer;
+      const mode = (subArgs[0] && !subArgs[0].startsWith("--") ? subArgs[0] : "list").toLowerCase();
+      const flagArgs = subArgs[0] && !subArgs[0].startsWith("--") ? subArgs.slice(1) : subArgs;
+      const sq = store._sqliteStore;
+      const cStore = standards.createCodeStore();
+      const dStore = standards.createDiscourseStore();
+      const repoRoot = path.resolve(__dirname, "..");
+
+      const loadCards = async (includeIntegrations = false) => {
+        const stored = sq && typeof sq.listCapabilitySummaries === "function" ? sq.listCapabilitySummaries() : [];
+        if (stored.length > 0) {
+          return stored
+            .filter((r) => includeIntegrations || r.kind === "app" || r.kind === "shared_lib")
+            .map((r) => r.capabilityCard)
+            .filter(Boolean);
+        }
+        const built = await cap.buildAllCapabilityCards({
+          store,
+          codeStore: cStore.isAvailable() ? cStore : null,
+          discourseStore: dStore.isAvailable() ? dStore : null,
+          repoRoot,
+          mode: "deterministic",
+          includeIntegrations,
+          persist: true,
+        });
+        return built.cards;
+      };
+
+      if (mode === "show") {
+        const id = flagArgs[0];
+        if (!id) throw new Error("Usage: clusterctl graph combos show <id>");
+        const p = sq && typeof sq.getBridgeProposal === "function" ? sq.getBridgeProposal(id) : null;
+        if (!p) throw new Error(`Unknown combo proposal '${id}'`);
+        console.log(JSON.stringify({ ok: true, proposal: p }, null, 2));
+        return;
+      }
+      if (mode === "accept" || mode === "dismiss" || mode === "shortlist") {
+        const id = flagArgs[0];
+        if (!id) throw new Error(`Usage: clusterctl graph combos ${mode} <id> [note]`);
+        const note = flagArgs.slice(1).join(" ").trim();
+        console.log(JSON.stringify(be.recordComboFeedback(store, id, { status: mode, feedbackNote: note }), null, 2));
+        return;
+      }
+      if (mode === "benchmark") {
+        const includeIntegrations = flagArgs.includes("--include-integrations");
+        const cards = await loadCards(includeIntegrations);
+        const vs = standards.semantic.createVectorStore(
+          store.filePath ? store.filePath.replace(/\.json$/i, "") + ".vectors.json" : null,
+          { sqliteStore: sq || null }
+        );
+        const out = be.runRetrodictionBenchmark({
+          store,
+          codeStore: cStore.isAvailable() ? cStore : null,
+          discourseStore: dStore.isAvailable() ? dStore : null,
+          cards,
+          vectorStore: vs,
+        });
+        console.log(JSON.stringify(out, null, 2));
+        return;
+      }
+      if (mode === "explore") {
+        const includeIntegrations = flagArgs.includes("--include-integrations");
+        const includeExisting = flagArgs.includes("--include-existing");
+        let top = 20;
+        let ownerFilter = null;
+        let synthMode = "deterministic";
+        const tIdx = flagArgs.indexOf("--top");
+        if (tIdx >= 0 && flagArgs[tIdx + 1]) top = Math.max(1, parseInt(flagArgs[tIdx + 1], 10) || 20);
+        const oIdx = flagArgs.indexOf("--owner");
+        if (oIdx >= 0 && flagArgs[oIdx + 1]) ownerFilter = flagArgs[oIdx + 1];
+        const mIdx = flagArgs.indexOf("--mode");
+        if (mIdx >= 0 && flagArgs[mIdx + 1]) synthMode = flagArgs[mIdx + 1];
+
+        const cards = await loadCards(includeIntegrations);
+        const vs = standards.semantic.createVectorStore(
+          store.filePath ? store.filePath.replace(/\.json$/i, "") + ".vectors.json" : null,
+          { sqliteStore: sq || null }
+        );
+        const agyExtractor = synthMode === "agy" || synthMode === "auto" ? standards.gumbridge.createAgyJsonExtractor() : null;
+        const out = await be.exploreBridgeCombos({
+          store,
+          codeStore: cStore.isAvailable() ? cStore : null,
+          discourseStore: dStore.isAvailable() ? dStore : null,
+          cards,
+          vectorStore: vs,
+          agyExtractor,
+          mode: synthMode,
+          top,
+          ownerFilter,
+          includeExisting,
+          persist: true,
+        });
+        console.log(JSON.stringify(out, null, 2));
+        return;
+      }
+      const list = sq && typeof sq.listBridgeProposals === "function" ? sq.listBridgeProposals({ limit: 50 }) : [];
+      console.log(JSON.stringify({ ok: true, count: list.length, proposals: list }, null, 2));
+      return;
+    }
     if (sub === "versions") {
       console.log(JSON.stringify(store.getVersionReport(), null, 2));
       return;
@@ -2866,7 +3155,12 @@ async function main() {
     return;
   }
 
-  if (cmd === "test" || cmd === "audit" || cmd === "smoke" || cmd === "scaffold" || cmd === "eval" || cmd === "twin" || cmd === "voice-pack" || cmd === "voice" || cmd === "civic" || cmd === "civic-voice") {
+  if (cmd === "browser") {
+    await handleBrowserCommand(rest);
+    return;
+  }
+
+  if (cmd === "test" || cmd === "audit" || cmd === "smoke" || cmd === "scaffold" || cmd === "eval" || cmd === "twin" || cmd === "voice-pack" || cmd === "voice" || cmd === "civic" || cmd === "civic-voice" || cmd === "cel") {
     const scriptMap = {
       test: "run-tests.js",
       audit: "audit-repo.js",
@@ -2878,6 +3172,7 @@ async function main() {
       voice: "voice-pack.js",
       civic: "civic-voice.js",
       "civic-voice": "civic-voice.js",
+      cel: "cel-factory.mjs",
     };
     const scriptName = scriptMap[cmd];
     const scriptPath = path.join(REPO_ROOT, "scripts", scriptName);

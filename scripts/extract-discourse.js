@@ -1,186 +1,10 @@
 #!/usr/bin/env node
 "use strict";
 
-const crypto = require("crypto");
-const fs = require("fs");
-const os = require("os");
 const path = require("path");
 const { createLocalAiClient } = require("../shared/app-kit/local-ai");
 const kg = require("../shared/knowledge-graph");
-
-let sqliteMod = null;
-try {
-  sqliteMod = require("node:" + "sqlite");
-} catch {
-  sqliteMod = null;
-}
-
-function sha16(text) {
-  return crypto.createHash("sha256").update(String(text || ""), "utf8").digest("hex").slice(0, 16);
-}
-
-function collectPocketCallDocs(limit = 10) {
-  const dbPath = path.join(os.homedir(), ".cluster", "data", "pocket-call", "calls.db");
-  if (!sqliteMod || !fs.existsSync(dbPath)) return [];
-  const db = new sqliteMod.DatabaseSync(dbPath, { readOnly: true });
-  try {
-    const sessions = db
-      .prepare(
-        `SELECT s.id, s.title, s.summary, s.started_at, s.updated_at, COUNT(t.id) AS turns_n
-         FROM call_sessions s
-         JOIN turns t ON t.call_id = s.id
-         GROUP BY s.id
-         HAVING turns_n >= 4
-         ORDER BY turns_n DESC, s.updated_at DESC
-         LIMIT ?`
-      )
-      .all(limit);
-
-    const docs = [];
-    const turnStmt = db.prepare(
-      "SELECT role, speaker_name, text, raw_transcript, created_at FROM turns WHERE call_id = ? ORDER BY created_at ASC LIMIT 40"
-    );
-    for (const s of sessions) {
-      const turns = turnStmt.all(s.id);
-      const lines = [];
-      for (const t of turns) {
-        const txt = String(t.text || t.raw_transcript || "").trim();
-        if (!txt) continue;
-        const who = t.speaker_name || (t.role === "user" ? "User" : "Polly");
-        lines.push(`${who}: ${txt}`);
-      }
-      const joined = lines.join("\n").trim();
-      if (joined.length < 120) continue;
-      docs.push({
-        docId: `call_${s.id}`,
-        parentNodeId: `call_session:${kg.slugify(s.id) || s.id}`,
-        title: s.title || `Pocket Call ${s.id}`,
-        genre: "conversation",
-        sourceKind: "pocket-call",
-        anchorDate: (s.started_at || s.updated_at || "").slice(0, 10) || null,
-        text: joined.slice(0, 4800),
-      });
-    }
-    return docs;
-  } finally {
-    db.close();
-  }
-}
-
-function collectDiaryDocs() {
-  const dbPath = path.join(os.homedir(), ".cluster", "data", "riddles-diary", "diary.db");
-  if (!sqliteMod || !fs.existsSync(dbPath)) return [];
-  const db = new sqliteMod.DatabaseSync(dbPath, { readOnly: true });
-  try {
-    const notebooks = db.prepare("SELECT id, title, kind, updated_at, created_at FROM notebooks ORDER BY updated_at DESC").all();
-    const turnStmt = db.prepare(
-      "SELECT role, transcription, voice_transcript, reply_text, created_at FROM turns WHERE notebook_id = ? ORDER BY created_at ASC LIMIT 30"
-    );
-    const docs = [];
-    for (const nb of notebooks) {
-      const turns = turnStmt.all(nb.id);
-      const lines = [];
-      for (const t of turns) {
-        const userTxt = String(t.transcription || t.voice_transcript || "").trim();
-        const replyTxt = String(t.reply_text || "").trim();
-        if (userTxt) lines.push(`User: ${userTxt}`);
-        if (replyTxt) lines.push(`Diary: ${replyTxt}`);
-      }
-      const joined = lines.join("\n").trim();
-      if (joined.length < 80) continue;
-      docs.push({
-        docId: `notebook_${nb.id}`,
-        parentNodeId: `notebook:${kg.slugify(nb.id) || nb.id}`,
-        title: nb.title || nb.id,
-        genre: "diary",
-        sourceKind: "riddles-diary",
-        anchorDate: (nb.updated_at || nb.created_at || "").slice(0, 10) || null,
-        text: joined.slice(0, 4800),
-      });
-    }
-    return docs;
-  } finally {
-    db.close();
-  }
-}
-
-function collectDriveTextDocs(limit = 10) {
-  const dbPath = path.join(os.homedir(), ".cluster", "data", "drive-indexer", "drive-index.db");
-  if (!sqliteMod || !fs.existsSync(dbPath)) return [];
-  const db = new sqliteMod.DatabaseSync(dbPath, { readOnly: true });
-  try {
-    const rows = db
-      .prepare(
-        `SELECT f.file_id, f.name, f.modified_time, t.extracted_text
-         FROM files f
-         JOIN file_text t ON t.account = f.account AND t.file_id = f.file_id
-         WHERE f.trashed = 0 AND length(t.extracted_text) > 120
-         ORDER BY f.modified_time DESC
-         LIMIT ?`
-      )
-      .all(limit);
-    return rows.map((r) => ({
-      docId: `drive_${r.file_id}`,
-      parentNodeId: `drive_document:${kg.slugify(`${r.name}_${String(r.file_id).slice(-8)}`)}`,
-      title: r.name,
-      genre: "document",
-      sourceKind: "google-drive",
-      anchorDate: (r.modified_time || "").slice(0, 10) || null,
-      text: String(r.extracted_text).slice(0, 5000),
-    }));
-  } catch {
-    return [];
-  } finally {
-    db.close();
-  }
-}
-
-function collectRepoDocs(repoRoot, limit = 12) {
-  const docs = [];
-  const seen = new Set();
-  const addDoc = (rel, title, genre = "technical") => {
-    if (docs.length >= limit || seen.has(rel)) return;
-    const p = path.join(repoRoot, rel);
-    if (!fs.existsSync(p)) return;
-    try {
-      const stat = fs.statSync(p);
-      if (!stat.isFile()) return;
-      const raw = fs.readFileSync(p, "utf8").trim();
-      if (raw.length < 120) return;
-      seen.add(rel);
-      const heading = raw.match(/^#\s+(.+)$/m);
-      docs.push({
-        docId: `repo_${kg.slugify(rel)}`,
-        parentNodeId: rel.includes("knowledge-graph") ? "app:knowledge-graph" : "repo:docs",
-        title: title || (heading && heading[1].trim()) || rel,
-        genre,
-        sourceKind: "repo-doc",
-        anchorDate: stat.mtime.toISOString().slice(0, 10),
-        text: raw.slice(0, 4200),
-      });
-    } catch {}
-  };
-
-  addDoc("AGENTS.md", "Pocket Cloud Operations & Runbook (AGENTS.md)", "technical");
-  addDoc("docs/11-media-bus-and-knowledge-graph.md", "Media Bus & Knowledge Graph Architecture", "technical");
-  addDoc("docs/13-knowledge-graph-storage-audit.md", "Knowledge Graph Storage Audit & SQLite Architecture", "technical");
-
-  const docsDir = path.join(repoRoot, "docs");
-  if (fs.existsSync(docsDir)) {
-    try {
-      const entries = fs
-        .readdirSync(docsDir)
-        .filter((f) => f.endsWith(".md"))
-        .sort()
-        .reverse();
-      for (const name of entries) {
-        if (docs.length >= limit) break;
-        addDoc(`docs/${name}`, null, "technical");
-      }
-    } catch {}
-  }
-  return docs;
-}
+const discourseSources = require("../shared/knowledge-graph/discourse-sources");
 
 function getArgValue(flag, fallback) {
   const idx = process.argv.indexOf(flag);
@@ -188,70 +12,206 @@ function getArgValue(flag, fallback) {
   return fallback;
 }
 
+function selectAgyCandidates(pendingDocs, budget) {
+  if (budget <= 0 || pendingDocs.length === 0) return new Set();
+  // Round-robin across sourceKinds so the cheap-AGY budget upgrades diverse sources
+  // including Blink the End book chapters, Waymark sheets, Pocket Calls, repo docs, agent outputs, and videos.
+  const buckets = new Map();
+  const priorityOrder = [
+    "blink-book",
+    "waymark-sheet",
+    "pocket-call",
+    "agent-output",
+    "repo-doc",
+    "google-drive",
+    "riddles-diary",
+    "video-studio",
+  ];
+  for (const doc of pendingDocs) {
+    const sk = doc.sourceKind || "document";
+    if (!buckets.has(sk)) buckets.set(sk, []);
+    buckets.get(sk).push(doc);
+  }
+  const orderedKinds = [
+    ...priorityOrder.filter((k) => buckets.has(k)),
+    ...Array.from(buckets.keys()).filter((k) => !priorityOrder.includes(k)),
+  ];
+  const selected = new Set();
+  let round = 0;
+  while (selected.size < budget) {
+    let addedInRound = 0;
+    for (const sk of orderedKinds) {
+      if (selected.size >= budget) break;
+      const list = buckets.get(sk);
+      if (round < list.length) {
+        selected.add(list[round].docId);
+        addedInRound += 1;
+      }
+    }
+    if (addedInRound === 0) break;
+    round += 1;
+  }
+  return selected;
+}
+
 async function main() {
   const repoRoot = path.resolve(__dirname, "..");
-  const model = getArgValue("--model", "qwen2.5:3b");
+  const sources = getArgValue("--sources", "all");
   const mode = getArgValue("--mode", "auto");
-  const callsLimit = Math.max(0, parseInt(getArgValue("--calls", "30"), 10) || 30);
-  const driveLimit = Math.max(0, parseInt(getArgValue("--drive", "12"), 10) || 12);
-  const docsLimit = Math.max(0, parseInt(getArgValue("--docs", "12"), 10) || 12);
+  const model = getArgValue("--model", "qwen2.5:3b");
+  const agyModel = getArgValue("--agy-model", null);
+  const agyBudget = Math.max(0, parseInt(getArgValue("--agy-budget", "16"), 10) || 16);
+  const concurrency = Math.max(1, Math.min(6, parseInt(getArgValue("--concurrency", "3"), 10) || 3));
+  const callsLimit = Math.max(0, parseInt(getArgValue("--calls", "35"), 10) || 35);
+  const diaryLimit = Math.max(0, parseInt(getArgValue("--diary", "20"), 10) || 20);
+  const driveLimit = Math.max(0, parseInt(getArgValue("--drive", "30"), 10) || 30);
+  const docsLimit = Math.max(0, parseInt(getArgValue("--docs", "24"), 10) || 24);
+  const waymarkLimit = Math.max(0, parseInt(getArgValue("--waymark", "35"), 10) || 35);
+  const videoLimit = Math.max(0, parseInt(getArgValue("--video", "30"), 10) || 30);
+  const agentLimit = Math.max(0, parseInt(getArgValue("--agent", "30"), 10) || 30);
+  const blinkBookLimit = Math.max(0, parseInt(getArgValue("--blink-book", "40"), 10) || 40);
+  const hydrateDrive = process.argv.includes("--hydrate-drive");
+  const liveSheets = process.argv.includes("--live-sheets");
+  const agyUpgrade = process.argv.includes("--agy-upgrade");
   const force = process.argv.includes("--force");
+
   const dStore = kg.standards.createDiscourseStore();
   const localAi = createLocalAiClient();
-  const { extractDocumentDiscourse } = kg.standards.gumbridge;
+  const { extractDocumentDiscourse, createAgyJsonExtractor, resolveCheapAgyModel } = kg.standards.gumbridge;
+  const store = new kg.KnowledgeGraphStore({
+    filePath: process.env.POCKET_CLOUD_GRAPH_PATH || path.join(repoRoot, ".cluster", "knowledge-graph.json"),
+  });
+  store.load();
 
-  const candidates = [
-    ...collectPocketCallDocs(callsLimit),
-    ...collectDiaryDocs(),
-    ...collectDriveTextDocs(driveLimit),
-    ...collectRepoDocs(repoRoot, docsLimit),
-  ];
+  const wantsAgy = mode === "auto" || mode === "agy" || mode === "hybrid-agy";
+  const agyExtractor = wantsAgy ? createAgyJsonExtractor({ model: agyModel, timeoutMs: 45000 }) : null;
+  const agyReady = Boolean(agyExtractor && agyExtractor.available());
+  const effAgyModel = agyExtractor ? agyExtractor.model : resolveCheapAgyModel(agyModel);
+
+  const { docs: candidates, counts: sourceCounts } = await discourseSources.collectAllDiscourseSources({
+    sources,
+    repoRoot,
+    store,
+    hydrateDrive,
+    liveSheets,
+    limits: {
+      calls: callsLimit,
+      diary: diaryLimit,
+      drive: driveLimit,
+      docs: docsLimit,
+      waymark: waymarkLimit,
+      video: videoLimit,
+      agent: agentLimit,
+      blinkBook: blinkBookLimit,
+    },
+  });
 
   console.log(
-    `[extract-discourse] Discovered ${candidates.length} candidate docs (calls=${callsLimit}, drive=${driveLimit}, docs=${docsLimit}, mode=${mode}) -> ${dStore.dbPath}`
+    `[extract-discourse] Discovered ${candidates.length} candidate docs (mode=${mode}, agy=${agyReady ? effAgyModel : "unavailable"}, agyBudget=${agyBudget}) -> ${dStore.dbPath}`
   );
-  let extracted = 0;
+  console.log(`[extract-discourse] Source counts:`, JSON.stringify(sourceCounts));
+
+  const pending = [];
   let skipped = 0;
   let totalBridges = 0;
   let totalEntities = 0;
 
   for (const doc of candidates) {
-    const contentHash = sha16(doc.text);
+    if (String(doc.privacyScope || "private").toLowerCase() === "vault") {
+      skipped += 1;
+      continue;
+    }
+    const contentHash = discourseSources.sha16(doc.text);
     const existing = dStore.getDoc(doc.docId);
-    if (!force && existing && existing.contentHash === contentHash) {
+    const needsUpgrade = agyUpgrade && agyReady && existing && existing.extractor === "heuristic";
+    if (!force && !needsUpgrade && existing && existing.contentHash === contentHash) {
       skipped += 1;
       totalBridges += existing.bridgeCount || 0;
       totalEntities += existing.entityCount || 0;
       continue;
     }
+    pending.push({ doc, contentHash });
+  }
+
+  const agySelectedIds = agyReady && wantsAgy ? selectAgyCandidates(pending.map((p) => p.doc), agyBudget) : new Set();
+  if (agySelectedIds.size > 0) {
+    console.log(`[extract-discourse] Upgrading ${agySelectedIds.size} diverse docs via cheap AGY hybrid (${effAgyModel}) + ${pending.length - agySelectedIds.size} via expanded heuristic`);
+  }
+
+  let extracted = 0;
+  let agyUpgradedCount = 0;
+  let agyFailedCount = 0;
+
+  const processItem = async ({ doc, contentHash }) => {
+    const useAgyForDoc = agySelectedIds.has(doc.docId);
+    const docMode = useAgyForDoc
+      ? mode === "agy"
+        ? "agy"
+        : "hybrid-agy"
+      : mode === "llm"
+      ? "llm"
+      : "heuristic";
+
     const res = await extractDocumentDiscourse(doc, {
-      localAi,
+      agyExtractor: useAgyForDoc ? agyExtractor : null,
+      useAgy: useAgyForDoc,
+      agyModel: effAgyModel,
+      localAi: docMode === "llm" ? localAi : null,
       model,
-      mode,
-      maxChunks: mode === "heuristic" ? 4 : 2,
-      windowChars: 1350,
-      timeoutMs: 35000,
+      mode: docMode,
+      maxChunks: useAgyForDoc ? 1 : 4,
+      windowChars: useAgyForDoc ? 3400 : 1450,
+      timeoutMs: 30000,
+      agyTimeoutMs: 45000,
     });
+    if (!res || res.rejected === "vault") return;
     res.contentHash = contentHash;
     dStore.upsertDocumentDiscourse(res);
     extracted += 1;
+    if (useAgyForDoc) {
+      if (String(res.extractor || "").includes("agy:")) agyUpgradedCount += 1;
+      else agyFailedCount += 1;
+    }
     totalBridges += res.bridges.length;
     totalEntities += res.entities.length;
     console.log(
-      `  + ${res.docId} [${res.genre}] entities=${res.entities.length} bridges=${res.bridges.length} (${res.extractor})`
+      `  + ${res.docId} [${res.sourceKind}/${res.domain}${res.subgraphId ? `:${res.subgraphId}` : ""}] entities=${res.entities.length} bridges=${res.bridges.length} (${res.extractor})`
     );
+  };
+
+  // Run AGY-selected docs with bounded concurrency, heuristic docs sequentially (instant)
+  const agyQueue = pending.filter((p) => agySelectedIds.has(p.doc.docId));
+  const heurQueue = pending.filter((p) => !agySelectedIds.has(p.doc.docId));
+
+  for (const item of heurQueue) {
+    await processItem(item);
   }
 
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(concurrency, Math.max(1, agyQueue.length)) }, async () => {
+    while (cursor < agyQueue.length) {
+      const idx = cursor++;
+      await processItem(agyQueue[idx]);
+    }
+  });
+  await Promise.all(workers);
+
+  const stats = dStore.getStats();
   console.log(
     JSON.stringify(
       {
         ok: true,
         extracted,
         skipped,
-        totalDocs: dStore.listDocs({ limit: 500 }).length,
+        agyModel: agyReady ? effAgyModel : null,
+        agyUpgradedCount,
+        agyFailedCount,
+        sourceCounts,
+        totalDocs: stats.docCount,
         totalEntities,
         totalBridges,
-        stats: dStore.getStats(),
+        subgraphs: dStore.listSubgraphs(),
+        stats,
       },
       null,
       2

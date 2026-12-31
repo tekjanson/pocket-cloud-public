@@ -1,8 +1,9 @@
 import Foundation
 import AVFoundation
+import CallKit
 import MediaPlayer
 
-final class CallAudioManager: NSObject, ObservableObject {
+final class CallAudioManager: NSObject, ObservableObject, CXProviderDelegate {
     @Published var isCallActive: Bool = false
     @Published var isMuted: Bool = false
     @Published var callMode: String = "idle"
@@ -10,16 +11,54 @@ final class CallAudioManager: NSObject, ObservableObject {
     @Published var currentRoutePortType: String = "unknown"
     @Published var isBluetoothRoute: Bool = false
     @Published var isInterrupted: Bool = false
+    @Published var isCallKitActive: Bool = false
+    @Published var lastCallKitStatus: String = "Ready"
 
     var onAudioRouteChanged: (([String: Any]) -> Void)?
     var onRemoteCommand: ((String) -> Void)?
+    var onNativeDiag: (([String: Any]) -> Void)?
+    var onCapturedAudioFrame: ((Float, Data) -> Void)?
+    var onPlaybackStateChanged: ((Bool, Int, Int) -> Void)?
+
+    private let audioEngine = NativeCallAudioEngine()
+    private let callProvider: CXProvider
+    private let callController = CXCallController(queue: .main)
+    private var activeCallUUID: UUID?
+    private var callKitAudioActivated: Bool = false
+    private var lastCallKitMuted: Bool = false
+    private var pendingCallKitMuteActionIDs: Set<UUID> = []
+    private var desiredCallKitMuted: Bool?
+    private var lastSystemMuteSyncAt: Date = .distantPast
+    private var lastSystemMuteSyncTarget: Bool?
+    private var lastCallKitMuteActionAt: Date = .distantPast
+    private var lastCallKitMuteActionTarget: Bool?
+    private var endingCallUUIDFromJS: UUID?
+    private var reportedCallConnected: Bool = false
+    private var callActivationGraceUntil: Date = .distantPast
 
     private var remoteTargets: [(command: MPRemoteCommand, target: Any)] = []
     private var lastRouteWasBluetooth: Bool = false
     private var isSyncingSystemMute: Bool = false
 
     override init() {
+        let providerConfig = CXProviderConfiguration()
+        providerConfig.supportsVideo = false
+        providerConfig.maximumCallsPerCallGroup = 1
+        providerConfig.maximumCallGroups = 1
+        providerConfig.supportedHandleTypes = [.generic]
+        providerConfig.includesCallsInRecents = false
+        self.callProvider = CXProvider(configuration: providerConfig)
         super.init()
+        audioEngine.onCapturedFrame = { [weak self] rms, data in
+            self?.onCapturedAudioFrame?(rms, data)
+        }
+        audioEngine.onPlaybackStateChanged = { [weak self] playing, bufferedMs, underruns in
+            self?.onPlaybackStateChanged?(playing, bufferedMs, underruns)
+        }
+        audioEngine.onDiag = { [weak self] event, level, extra in
+            self?.emitDiag(event, level: level, extra: extra)
+        }
+        callProvider.setDelegate(self, queue: nil)
         configureIdleSession()
         refreshCurrentRoute(emitEvent: false, reason: "init")
         observeAudioNotifications()
@@ -28,6 +67,7 @@ final class CallAudioManager: NSObject, ObservableObject {
     deinit {
         NotificationCenter.default.removeObserver(self)
         removeRemoteCommandTargets()
+        callProvider.invalidate()
     }
 
     func configureIdleSession() {
@@ -36,6 +76,20 @@ final class CallAudioManager: NSObject, ObservableObject {
             try session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
         } catch {
             // Keep running cleanly on simulator or restricted audio states
+        }
+    }
+
+    private func configureCallAudioSession(_ session: AVAudioSession = AVAudioSession.sharedInstance()) {
+        do {
+            if session.category != .playAndRecord || session.mode != .voiceChat {
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .voiceChat,
+                    options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
+                )
+            }
+        } catch {
+            // Continue updating state so WebView UI stays consistent
         }
     }
 
@@ -49,8 +103,56 @@ final class CallAudioManager: NSObject, ObservableObject {
         }
     }
 
+    private func emitDiag(_ event: String, level: String = "info", extra: [String: Any] = [:]) {
+        DispatchQueue.main.async {
+            var payload: [String: Any] = [
+                "event": event,
+                "level": level,
+                "callActive": self.isCallActive,
+                "callKitActive": self.isCallKitActive,
+                "muted": self.isMuted,
+            ]
+            for (k, v) in extra {
+                payload[k] = v
+            }
+            self.onNativeDiag?(payload)
+        }
+    }
+
+    private func syncCallKitMuted(_ muted: Bool) {
+        guard let uuid = self.activeCallUUID else { return }
+        let effectiveCallKitMuted = self.desiredCallKitMuted ?? self.lastCallKitMuted
+        if effectiveCallKitMuted == muted { return }
+        self.desiredCallKitMuted = muted
+        let muteAction = CXSetMutedCallAction(call: uuid, muted: muted)
+        let actionID = muteAction.uuid
+        self.pendingCallKitMuteActionIDs.insert(actionID)
+        let transaction = CXTransaction(action: muteAction)
+        self.callController.request(transaction) { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let error = error as NSError? {
+                    self.pendingCallKitMuteActionIDs.remove(actionID)
+                    if self.pendingCallKitMuteActionIDs.isEmpty {
+                        self.desiredCallKitMuted = self.lastCallKitMuted
+                    }
+                    self.emitDiag(
+                        "callkit_set_muted_error",
+                        level: "error",
+                        extra: [
+                            "errorDomain": error.domain,
+                            "errorCode": error.code,
+                            "errorMessage": error.localizedDescription,
+                        ]
+                    )
+                }
+            }
+        }
+    }
+
     func setCallMuted(_ muted: Bool) {
         DispatchQueue.main.async {
+            let changed = (self.isMuted != muted)
             self.isMuted = muted
             if self.isCallActive {
                 if #available(iOS 17.0, *) {
@@ -59,9 +161,24 @@ final class CallAudioManager: NSObject, ObservableObject {
                         self.setSystemInputMuted(false)
                     }
                 }
-                self.updateNowPlayingInfo()
+                self.syncCallKitMuted(muted)
+                if changed {
+                    self.updateNowPlayingInfo()
+                }
             }
         }
+    }
+
+    func enqueuePlaybackPcm(_ data: Data) {
+        audioEngine.enqueuePcm24k(data)
+    }
+
+    func flushPlayback() {
+        audioEngine.flush()
+    }
+
+    func endOfTurnPlayback() {
+        audioEngine.markEndOfTurn()
     }
 
     func statusPayload() -> [String: Any] {
@@ -73,35 +190,89 @@ final class CallAudioManager: NSObject, ObservableObject {
             "portType": currentRoutePortType,
             "isBluetooth": isBluetoothRoute,
             "interrupted": isInterrupted,
+            "callKitActive": isCallKitActive,
+            "callKitAudioActivated": callKitAudioActivated,
+            "callKitStatus": lastCallKitStatus,
+            "nativeAudioEngine": true,
+            "audioEngineRunning": audioEngine.isRunning,
         ]
     }
 
     // MARK: - Private Session Control
 
     private func activateCallSession(mode: String) {
-        let session = AVAudioSession.sharedInstance()
-        do {
-            if !isCallActive || session.category != .playAndRecord || session.mode != .voiceChat {
-                try session.setCategory(
-                    .playAndRecord,
-                    mode: .voiceChat,
-                    options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
-                )
-            }
-            try session.setActive(true)
-        } catch {
-            // Continue updating state so WebView UI stays consistent
+        if isCallActive && activeCallUUID != nil {
+            callMode = mode.isEmpty ? "voice" : mode
+            updateNowPlayingInfo()
+            refreshCurrentRoute(emitEvent: false, reason: "callAlreadyActive")
+            return
         }
 
         isCallActive = true
         isInterrupted = false
         callMode = mode.isEmpty ? "voice" : mode
-        installRemoteCommandTargets()
+        lastCallKitMuted = isMuted
+        pendingCallKitMuteActionIDs.removeAll()
+        desiredCallKitMuted = isMuted
+        lastSystemMuteSyncAt = .distantPast
+        lastSystemMuteSyncTarget = nil
+        lastCallKitMuteActionAt = .distantPast
+        lastCallKitMuteActionTarget = nil
+        endingCallUUIDFromJS = nil
+        reportedCallConnected = false
+        callActivationGraceUntil = Date().addingTimeInterval(3.5)
+
+        // Isolate CallKit from media Now Playing controls so AirPods route stem presses as call controls.
+        removeRemoteCommandTargets()
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         if #available(iOS 17.0, *) {
             if AVAudioApplication.shared.isInputMuted {
                 setSystemInputMuted(false)
             }
         }
+
+        let uuid = UUID()
+        activeCallUUID = uuid
+        isCallKitActive = true
+
+        let handle = CXHandle(type: .generic, value: "Polly · Pocket Call")
+        let startAction = CXStartCallAction(call: uuid, handle: handle)
+        startAction.isVideo = false
+        startAction.contactIdentifier = "Polly · Pocket Call"
+        let transaction = CXTransaction(action: startAction)
+
+        callController.request(transaction) { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let error = error as NSError? {
+                    self.lastCallKitStatus = "Error \(error.code)"
+                    if self.activeCallUUID == uuid {
+                        self.activeCallUUID = nil
+                        self.isCallKitActive = false
+                    }
+                    self.emitDiag(
+                        "callkit_start_error",
+                        level: "error",
+                        extra: [
+                            "errorDomain": error.domain,
+                            "errorCode": error.code,
+                            "errorMessage": error.localizedDescription,
+                        ]
+                    )
+                    self.configureCallAudioSession()
+                    try? AVAudioSession.sharedInstance().setActive(true)
+                    self.installRemoteCommandTargets()
+                    self.audioEngine.start()
+                    self.updateNowPlayingInfo()
+                    self.refreshCurrentRoute(emitEvent: true, reason: "callActivatedFallback")
+                    self.emitRemoteCommand("callKitAudioActivated")
+                } else {
+                    self.lastCallKitStatus = "Active"
+                    self.emitDiag("callkit_start_ok")
+                }
+            }
+        }
+
         updateNowPlayingInfo()
         refreshCurrentRoute(emitEvent: true, reason: "callActivated")
     }
@@ -111,6 +282,16 @@ final class CallAudioManager: NSObject, ObservableObject {
         isMuted = false
         isInterrupted = false
         callMode = "idle"
+        pendingCallKitMuteActionIDs.removeAll()
+        desiredCallKitMuted = nil
+        lastSystemMuteSyncAt = .distantPast
+        lastSystemMuteSyncTarget = nil
+        lastCallKitMuteActionAt = .distantPast
+        lastCallKitMuteActionTarget = nil
+        lastCallKitMuted = false
+        reportedCallConnected = false
+        lastCallKitStatus = "Idle"
+        audioEngine.stop(clearPlaybackBuffer: true)
         removeRemoteCommandTargets()
         if #available(iOS 17.0, *) {
             if AVAudioApplication.shared.isInputMuted {
@@ -118,6 +299,34 @@ final class CallAudioManager: NSObject, ObservableObject {
             }
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+
+        if let uuid = activeCallUUID {
+            endingCallUUIDFromJS = uuid
+            activeCallUUID = nil
+            isCallKitActive = false
+            let endAction = CXEndCallAction(call: uuid)
+            let transaction = CXTransaction(action: endAction)
+            callController.request(transaction) { [weak self] error in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    if let error = error as NSError? {
+                        self.emitDiag(
+                            "callkit_end_error",
+                            level: "error",
+                            extra: [
+                                "errorDomain": error.domain,
+                                "errorCode": error.code,
+                                "errorMessage": error.localizedDescription,
+                            ]
+                        )
+                        self.callProvider.reportCall(with: uuid, endedAt: Date(), reason: .remoteEnded)
+                        if self.endingCallUUIDFromJS == uuid {
+                            self.endingCallUUIDFromJS = nil
+                        }
+                    }
+                }
+            }
+        }
 
         let session = AVAudioSession.sharedInstance()
         do {
@@ -127,6 +336,161 @@ final class CallAudioManager: NSObject, ObservableObject {
         }
         configureIdleSession()
         refreshCurrentRoute(emitEvent: true, reason: "callDeactivated")
+    }
+
+    // MARK: - CXProviderDelegate
+
+    func providerDidReset(_ provider: CXProvider) {
+        DispatchQueue.main.async {
+            let wasCallActive = self.isCallActive
+            self.activeCallUUID = nil
+            self.isCallKitActive = false
+            self.callKitAudioActivated = false
+            self.pendingCallKitMuteActionIDs.removeAll()
+            self.desiredCallKitMuted = nil
+            self.lastSystemMuteSyncAt = .distantPast
+            self.lastSystemMuteSyncTarget = nil
+            self.lastCallKitMuteActionAt = .distantPast
+            self.lastCallKitMuteActionTarget = nil
+            self.endingCallUUIDFromJS = nil
+            self.reportedCallConnected = false
+            self.lastCallKitMuted = false
+            self.lastCallKitStatus = "Reset"
+            self.audioEngine.stop(clearPlaybackBuffer: true)
+            self.emitDiag("callkit_reset", level: "warn")
+            if wasCallActive {
+                self.emitRemoteCommand("hangup")
+            }
+        }
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
+        configureCallAudioSession()
+
+        let update = CXCallUpdate()
+        update.remoteHandle = action.handle
+        update.localizedCallerName = "Polly · Pocket Call"
+        update.hasVideo = false
+        update.supportsHolding = true
+        update.supportsDTMF = false
+        update.supportsGrouping = false
+        update.supportsUngrouping = false
+        provider.reportCall(with: action.callUUID, updated: update)
+
+        action.fulfill()
+        provider.reportOutgoingCall(with: action.callUUID, startedConnectingAt: Date())
+        lastCallKitStatus = "Active"
+        emitDiag("callkit_perform_start")
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
+        DispatchQueue.main.async {
+            let wasSync = (self.pendingCallKitMuteActionIDs.remove(action.uuid) != nil)
+            let previousMuted = self.isMuted
+            self.lastCallKitMuted = action.isMuted
+            if self.pendingCallKitMuteActionIDs.isEmpty {
+                self.desiredCallKitMuted = action.isMuted
+            }
+            self.lastCallKitMuteActionAt = Date()
+            self.lastCallKitMuteActionTarget = action.isMuted
+            self.emitDiag(
+                "callkit_set_muted",
+                extra: [
+                    "muted": action.isMuted,
+                    "source": wasSync ? "js_sync" : "callkit",
+                ]
+            )
+            if wasSync {
+                self.isMuted = action.isMuted
+                self.updateNowPlayingInfo()
+                action.fulfill()
+                return
+            }
+
+            self.isMuted = action.isMuted
+            if #available(iOS 17.0, *) {
+                if !action.isMuted && AVAudioApplication.shared.isInputMuted {
+                    self.setSystemInputMuted(false)
+                }
+            }
+            self.updateNowPlayingInfo()
+            action.fulfill()
+            if self.isCallActive && previousMuted != action.isMuted {
+                self.emitRemoteCommand(action.isMuted ? "pause" : "play")
+            }
+        }
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
+        DispatchQueue.main.async {
+            let fromJS = (self.endingCallUUIDFromJS == action.callUUID)
+            self.endingCallUUIDFromJS = nil
+            self.activeCallUUID = nil
+            self.isCallKitActive = false
+            self.callKitAudioActivated = false
+            self.pendingCallKitMuteActionIDs.removeAll()
+            self.desiredCallKitMuted = nil
+            self.lastSystemMuteSyncAt = .distantPast
+            self.lastSystemMuteSyncTarget = nil
+            self.lastCallKitMuteActionAt = .distantPast
+            self.lastCallKitMuteActionTarget = nil
+            self.lastCallKitMuted = false
+            self.reportedCallConnected = false
+            self.lastCallKitStatus = "Idle"
+            self.audioEngine.stop(clearPlaybackBuffer: true)
+            self.emitDiag("callkit_end_call", extra: ["source": fromJS ? "js_sync" : "callkit"])
+            action.fulfill()
+            if !fromJS && self.isCallActive {
+                self.emitRemoteCommand("hangup")
+            }
+        }
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXSetHeldCallAction) {
+        DispatchQueue.main.async {
+            self.isMuted = action.isOnHold
+            self.updateNowPlayingInfo()
+            self.emitDiag("callkit_set_held", extra: ["onHold": action.isOnHold])
+            action.fulfill()
+            if self.isCallActive {
+                self.emitRemoteCommand(action.isOnHold ? "pause" : "play")
+            }
+        }
+    }
+
+    func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
+        DispatchQueue.main.async {
+            self.callKitAudioActivated = true
+            self.lastCallKitStatus = "Active"
+            self.configureCallAudioSession(audioSession)
+            if #available(iOS 17.0, *) {
+                if !self.isMuted && AVAudioApplication.shared.isInputMuted {
+                    self.setSystemInputMuted(false)
+                }
+            }
+            self.updateNowPlayingInfo()
+            self.refreshCurrentRoute(emitEvent: true, reason: "callKitActivated")
+            self.audioEngine.start()
+            if let uuid = self.activeCallUUID, !self.reportedCallConnected {
+                self.reportedCallConnected = true
+                provider.reportOutgoingCall(with: uuid, connectedAt: Date())
+            }
+            self.emitDiag("callkit_did_activate")
+            self.emitRemoteCommand("callKitAudioActivated")
+        }
+    }
+
+    func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
+        DispatchQueue.main.async {
+            self.callKitAudioActivated = false
+            self.audioEngine.stop(clearPlaybackBuffer: !self.isCallActive)
+            if !self.isCallActive {
+                self.lastCallKitStatus = "Idle"
+                self.configureIdleSession()
+                self.refreshCurrentRoute(emitEvent: true, reason: "callKitDeactivated")
+            }
+            self.emitDiag("callkit_did_deactivate")
+        }
     }
 
     private func installRemoteCommandTargets() {
@@ -177,6 +541,10 @@ final class CallAudioManager: NSObject, ObservableObject {
     }
 
     private func updateNowPlayingInfo() {
+        if isCallKitActive {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: "Polly · Pocket Call",
             MPMediaItemPropertyArtist: isMuted ? "Muted" : "Listening",
@@ -216,6 +584,8 @@ final class CallAudioManager: NSObject, ObservableObject {
 
     @available(iOS 17.0, *)
     private func setSystemInputMuted(_ muted: Bool) {
+        lastSystemMuteSyncAt = Date()
+        lastSystemMuteSyncTarget = muted
         isSyncingSystemMute = true
         defer { isSyncingSystemMute = false }
         try? AVAudioApplication.shared.setInputMuted(muted)
@@ -227,8 +597,18 @@ final class CallAudioManager: NSObject, ObservableObject {
                 ?? AVAudioApplication.shared.isInputMuted
             DispatchQueue.main.async {
                 guard self.isCallActive, !self.isSyncingSystemMute else { return }
-                if self.isMuted != muted {
+                let now = Date()
+                let recentSystemEcho = (self.lastSystemMuteSyncTarget == muted && now.timeIntervalSince(self.lastSystemMuteSyncAt) < 0.4)
+                let recentCallKitEcho = (self.lastCallKitMuteActionTarget == muted && now.timeIntervalSince(self.lastCallKitMuteActionAt) < 0.4)
+                if recentSystemEcho || recentCallKitEcho {
+                    self.emitDiag("ios_input_mute_changed", extra: ["muted": muted, "applied": false, "suppressed": "echo"])
+                    return
+                }
+                let applied = (self.isMuted != muted)
+                self.emitDiag("ios_input_mute_changed", extra: ["muted": muted, "applied": applied])
+                if applied {
                     self.isMuted = muted
+                    self.syncCallKitMuted(muted)
                     self.updateNowPlayingInfo()
                     self.emitRemoteCommand(muted ? "pause" : "play")
                 }
@@ -269,6 +649,9 @@ final class CallAudioManager: NSObject, ObservableObject {
         DispatchQueue.main.async {
             switch type {
             case .began:
+                if self.isCallActive && Date() < self.callActivationGraceUntil {
+                    return
+                }
                 self.isInterrupted = true
                 if self.isCallActive {
                     self.emitRemoteCommand("interruptionBegan")
@@ -279,6 +662,7 @@ final class CallAudioManager: NSObject, ObservableObject {
                 let options = AVAudioSession.InterruptionOptions(rawValue: optValue)
                 if self.isCallActive && options.contains(.shouldResume) {
                     try? AVAudioSession.sharedInstance().setActive(true)
+                    self.audioEngine.start(preservePlaybackBuffer: true)
                     self.updateNowPlayingInfo()
                     self.emitRemoteCommand("interruptionEnded")
                 }

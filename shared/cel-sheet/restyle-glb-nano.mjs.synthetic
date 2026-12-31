@@ -1,0 +1,16 @@
+{
+  "workflows": [
+    {
+      "id": "cel-sheet-restyle-glb-nano",
+      "user_intent": "Convert low-poly GLB cel-sheet packs into the cohesive Blink the End hand-inked Nano Banana art style while locking poses, limbs, and footlines",
+      "trigger": "cel_sheet.restyle_glb_nano",
+      "steps": [
+        "setup:backup_original_glb_atlas_and_build_family_style_direction",
+        "transform:generate_stage1_self_only_nano_seed_with_iou_gate",
+        "transform:repaint_each_clip_pose_grid_with_own_nano_seed_only",
+        "verify:chroma_key_register_to_glb_bbox_keep_best_iou_and_recompile_atlas"
+      ],
+      "outcome": "Cohesive hand-inked Blink-Nano multi-clip sprite pack preserving GLB animation accuracy and bone landmarks"
+    }
+  ]
+}

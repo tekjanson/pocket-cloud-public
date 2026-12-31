@@ -1189,7 +1189,50 @@ async function handleVideoCommand(args = []) {
   }
 
   if (sub === "series") {
-    const act = String(rest[0] || "status").toLowerCase();
+    const first = String(rest[0] || "status").toLowerCase();
+    if (first === "cel" || getFlag(rest, "--series", "") === "cel") {
+      const cRest = first === "cel" ? rest.slice(1) : rest;
+      const act = String(cRest[0] || "status").toLowerCase();
+      const sRest = cRest.slice(1);
+      if (act === "status") {
+        const out = await callVideoStudio("GET", "/api/series/cel");
+        if (asJson) return console.log(JSON.stringify(out, null, 2));
+        console.log(`Series: ${out.series.name} (${out.series.id})`);
+        console.log(`Cast Sheets: ${out.readiness.qaPassingCount}/${out.readiness.totalSheets} QA-passing (${out.readiness.castRegistryCount} registered)`);
+        console.log(`Premises: ${out.readiness.unusedPremiseCount}/${out.readiness.totalPremises} unused · Next Episode: ${out.state.nextEpisodeNumber}`);
+        return;
+      }
+      if (act === "create") {
+        const body = {
+          ...(getFlag(sRest, "--ep", "") ? { episodeNumber: Number(getFlag(sRest, "--ep", "")) } : {}),
+          ...(getFlag(sRest, "--id", "") ? { projectId: getFlag(sRest, "--id", "") } : {}),
+          ...(getFlag(sRest, "--premise", "") ? { premiseId: getFlag(sRest, "--premise", "") } : {}),
+          ...(getFlag(sRest, "--title", "") ? { title: getFlag(sRest, "--title", "") } : {}),
+          format: getFlag(sRest, "--format", "9:16"),
+        };
+        const out = await callVideoStudio("POST", "/api/series/cel/episodes", body, { timeoutMs: 120000 });
+        if (asJson) return console.log(JSON.stringify(out, null, 2));
+        console.log(`Created ${out.episode.projectId} (Ep ${out.episode.episodeNumber}): ${out.episode.title}`);
+        console.log(`Duration: ${out.episode.durationSec}s · Backdrops: ${out.episode.backdropCount} · Snapshots: ${out.snapshots.length}`);
+        return;
+      }
+      if (act === "reroll-beat") {
+        const projectId = String(sRest[0] || getFlag(sRest, "--project", ""));
+        const sceneId = getFlag(sRest, "--scene", "");
+        if (!projectId || !sceneId) throw new Error("Usage: clusterctl video series cel reroll-beat <projectId> --scene <sceneId> [--headline \"...\"] [--narration \"...\"]");
+        const beatPatch = {};
+        if (getFlag(sRest, "--headline", "")) beatPatch.headline = getFlag(sRest, "--headline", "");
+        if (getFlag(sRest, "--narration", "")) beatPatch.narration = getFlag(sRest, "--narration", "");
+        if (getFlag(sRest, "--clip-a", "")) beatPatch.clipA = getFlag(sRest, "--clip-a", "");
+        if (getFlag(sRest, "--clip-b", "")) beatPatch.clipB = getFlag(sRest, "--clip-b", "");
+        const out = await callVideoStudio("POST", `/api/series/cel/episodes/${encodeURIComponent(projectId)}/reroll-beat`, { sceneId, beatPatch });
+        if (asJson) return console.log(JSON.stringify(out, null, 2));
+        console.log(`Rerolled beat ${out.sceneId} in ${out.projectId} -> ${out.htmlSrc}`);
+        return;
+      }
+      throw new Error(`Unknown cel series subcommand '${act}' (expected status|create|reroll-beat)`);
+    }
+    const act = first;
     const sRest = rest.slice(1);
     if (act === "status") {
       const out = await callVideoStudio("GET", "/api/series/aquarium");
@@ -1381,6 +1424,179 @@ async function handleVideoCommand(args = []) {
       return;
     }
     throw new Error(`Unknown burner subcommand '${act}' (expected status|start|stop|spin|config|queue|reset-project)`);
+  }
+
+  if (sub === "motion-ref") {
+    const act = String(rest[0] || "list").toLowerCase();
+    const mRest = rest.slice(1);
+    if (act === "list") {
+      const qs = new URLSearchParams();
+      if (hasFlag(mRest, "--q")) qs.set("q", getFlag(mRest, "--q"));
+      if (hasFlag(mRest, "--family")) qs.set("family", getFlag(mRest, "--family"));
+      const suf = qs.toString() ? `?${qs.toString()}` : "";
+      const out = await callVideoStudio("GET", `/api/motion-refs${suf}`);
+      if (asJson) return console.log(JSON.stringify(out, null, 2));
+      const items = Array.isArray(out.items) ? out.items : [];
+      if (!items.length) return console.log("No motion reference clips in library.");
+      for (const it of items) {
+        console.log(`  - [${it.id}] ${it.label || it.id} (${it.durationSec || "?"}s, ${it.dominantHz || 0}Hz, ${it.extractorTier || "local-tier1"})`);
+      }
+      return;
+    }
+    if (act === "search") {
+      const query = positionalArgs(mRest, ["--creature", "--action", "--family", "--limit"]).join(" ").trim();
+      const body = {
+        query,
+        creature: getFlag(mRest, "--creature", "") || undefined,
+        action: getFlag(mRest, "--action", "") || undefined,
+        family: getFlag(mRest, "--family", "") || undefined,
+        limit: hasFlag(mRest, "--limit") ? Number(getFlag(mRest, "--limit", "8")) : 8,
+      };
+      const out = await callVideoStudio("POST", "/api/motion-refs/search", body);
+      if (asJson) return console.log(JSON.stringify(out, null, 2));
+      console.log(`Motion ref search "${out.query}" (channels: ${(out.channels || []).join(", ") || "none"}):`);
+      for (const it of out.items || []) {
+        console.log(`  - [${it.source}] ${it.title} (${it.durationSec || "?"}s) -> ${it.url}`);
+      }
+      return;
+    }
+    if (act === "import") {
+      const target = positionalArgs(mRest, ["--label", "--creature", "--action", "--family", "--trim-start", "--trim-end", "--tier"])[0];
+      if (!target) {
+        throw new Error(
+          "Usage: clusterctl video motion-ref import <url-or-file> [--label ...] [--creature ...] [--action ...] [--family ...] [--trim-start N] [--trim-end N] [--flip]"
+        );
+      }
+      const isUrl = /^https?:\/\//i.test(target);
+      const body = {
+        sourceType: isUrl ? "url" : "upload",
+        label: getFlag(mRest, "--label", "") || undefined,
+        creature: getFlag(mRest, "--creature", "") || undefined,
+        action: getFlag(mRest, "--action", "") || undefined,
+        family: getFlag(mRest, "--family", "") || undefined,
+        trimStartSec: hasFlag(mRest, "--trim-start") ? Number(getFlag(mRest, "--trim-start", "0")) : 0,
+        trimEndSec: hasFlag(mRest, "--trim-end") ? Number(getFlag(mRest, "--trim-end")) : null,
+        flipRefX: hasFlag(mRest, "--flip"),
+        tier: getFlag(mRest, "--tier", "local"),
+      };
+      if (isUrl) {
+        body.url = target;
+      } else {
+        const abs = path.resolve(target);
+        if (!fs.existsSync(abs)) throw new Error(`Reference file not found: ${abs}`);
+        body.filename = path.basename(abs);
+        body.videoBase64 = fs.readFileSync(abs).toString("base64");
+      }
+      const out = await callVideoStudio("POST", "/api/motion-refs/import", body, { timeoutMs: 120000 });
+      if (asJson) return console.log(JSON.stringify(out, null, 2));
+      console.log(`Imported motion ref [${out.meta.id}] ${out.meta.label} (${out.meta.durationSec}s, ${out.meta.dominantHz || 0}Hz, tier=${out.meta.extractorTier})`);
+      return;
+    }
+    if (act === "extract") {
+      const refId = String(mRest[0] || "").trim();
+      if (!refId) throw new Error("Usage: clusterctl video motion-ref extract <refId> [--tier local|gpu|auto] [--flip]");
+      const body = {
+        tier: getFlag(mRest, "--tier", "local"),
+        ...(hasFlag(mRest, "--flip") ? { flipRefX: true } : {}),
+      };
+      const out = await callVideoStudio("POST", `/api/motion-refs/${encodeURIComponent(refId)}/extract`, body, { timeoutMs: 120000 });
+      if (asJson) return console.log(JSON.stringify(out, null, 2));
+      console.log(`Re-extracted [${out.meta.id}]: dominantHz=${out.meta.dominantHz || 0} tier=${out.meta.extractorTier}`);
+      return;
+    }
+    if (act === "delete") {
+      const refId = String(mRest[0] || "").trim();
+      if (!refId) throw new Error("Usage: clusterctl video motion-ref delete <refId>");
+      const out = await callVideoStudio("DELETE", `/api/motion-refs/${encodeURIComponent(refId)}`);
+      if (asJson) return console.log(JSON.stringify(out, null, 2));
+      console.log(`Deleted motion ref '${refId}'.`);
+      return;
+    }
+    throw new Error(`Unknown motion-ref subcommand '${act}' (expected list|search|import|extract|delete)`);
+  }
+
+  if (sub === "motion-fit") {
+    const act = String(rest[0] || "run").toLowerCase();
+    const mRest = rest.slice(1);
+    const projectId = getFlag(mRest, "--project", "");
+    const sceneId = getFlag(mRest, "--scene", "");
+    const actorId = getFlag(mRest, "--actor", "");
+    const refId = getFlag(mRest, "--ref", "");
+
+    if (act === "evaluate") {
+      if (!projectId || !sceneId || !actorId || !refId) {
+        throw new Error("Usage: clusterctl video motion-fit evaluate --project <id> --scene <sid> --actor <aid> --ref <refId>");
+      }
+      const out = await callVideoStudio(
+        "POST",
+        `/api/projects/${encodeURIComponent(projectId)}/manual/scenes/${encodeURIComponent(sceneId)}/motion-fit/evaluate`,
+        { actorId, refId }
+      );
+      if (asJson) return console.log(JSON.stringify(out, null, 2));
+      console.log(`Motion Fit Score (${actorId} vs ${refId}): ${out.fitScore}/100 ${JSON.stringify(out.subScores)}`);
+      return;
+    }
+    if (act === "run") {
+      if (!projectId || !sceneId || !actorId || !refId) {
+        throw new Error("Usage: clusterctl video motion-fit run --project <id> --scene <sid> --actor <aid> --ref <refId> [--iters 60] [--cadence] [--approve]");
+      }
+      const iters = hasFlag(mRest, "--iters") ? Number(getFlag(mRest, "--iters", "60")) : 60;
+      const out = await callVideoStudio(
+        "POST",
+        `/api/projects/${encodeURIComponent(projectId)}/manual/scenes/${encodeURIComponent(sceneId)}/motion-fit/optimize`,
+        {
+          actorId,
+          refId,
+          maxIterations: iters,
+          allowCadenceTune: hasFlag(mRest, "--cadence"),
+          sync: true,
+        },
+        { timeoutMs: 180000 }
+      );
+      let approved = null;
+      if (hasFlag(mRest, "--approve") && out && out.result) {
+        approved = await callVideoStudio(
+          "POST",
+          `/api/projects/${encodeURIComponent(projectId)}/manual/scenes/${encodeURIComponent(sceneId)}/motion-fit/approve`,
+          { actorId }
+        );
+      }
+      if (asJson) return console.log(JSON.stringify({ ...out, approved }, null, 2));
+      const r = out.result || {};
+      const bScore = r.baseline ? r.baseline.fitScore : 0;
+      const fScore = r.best ? r.best.fitScore : 0;
+      console.log(`Motion Fit (${actorId} vs ${refId}): ${bScore} -> ${fScore}/100 (${r.iterations || 0} iters, ${r.elapsedMs || 0}ms)${approved ? " [APPROVED]" : ""}`);
+      if (r.best && r.best.subScores) console.log(`  Sub-scores: ${JSON.stringify(r.best.subScores)}`);
+      return;
+    }
+    if (act === "approve") {
+      if (!projectId || !sceneId || !actorId) {
+        throw new Error("Usage: clusterctl video motion-fit approve --project <id> --scene <sid> --actor <aid>");
+      }
+      const out = await callVideoStudio(
+        "POST",
+        `/api/projects/${encodeURIComponent(projectId)}/manual/scenes/${encodeURIComponent(sceneId)}/motion-fit/approve`,
+        { actorId }
+      );
+      if (asJson) return console.log(JSON.stringify(out, null, 2));
+      console.log(`Approved motion-fit overrides for ${projectId}/${sceneId}/${actorId} (${out.diff ? out.diff.changeCount : 0} changes).`);
+      return;
+    }
+    if (act === "compare") {
+      if (!projectId || !sceneId || !refId) {
+        throw new Error("Usage: clusterctl video motion-fit compare --project <id> --scene <sid> --ref <refId> [--actor <aid>]");
+      }
+      const out = await callVideoStudio(
+        "POST",
+        `/api/projects/${encodeURIComponent(projectId)}/manual/scenes/${encodeURIComponent(sceneId)}/motion-fit/render-compare`,
+        { actorId, refId },
+        { timeoutMs: 180000 }
+      );
+      if (asJson) return console.log(JSON.stringify(out, null, 2));
+      console.log(`Rendered side-by-side comparison MP4 (labeled=${out.labeled}): ${out.videoUrl}`);
+      return;
+    }
+    throw new Error(`Unknown motion-fit subcommand '${act}' (expected evaluate|run|approve|compare)`);
   }
 
   if (sub === "workbench-sync") {

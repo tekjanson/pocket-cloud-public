@@ -563,8 +563,21 @@ function createVaultClient(opts = {}) {
 
   /**
    * Encrypt a password in memory with local vault.key and store it in the Waymark sheet.
+   * Optionally mirrors the credential blindly to LastPass via stdin pipes.
    */
-  async function setSecretEntry({ site, serviceId = "", username = "", password = "", url = "", category = "Cluster", notes = "" } = {}) {
+  async function setSecretEntry({
+    site,
+    serviceId = "",
+    username = "",
+    password = "",
+    url = "",
+    category = "Cluster",
+    notes = "",
+    mirrorLastPass = false,
+    requireLastPass = false,
+    lpFolder = "",
+    lpName = "",
+  } = {}) {
     const cleanServiceId = String(serviceId || "").trim();
     const cleanSite = String(site || cleanServiceId || "").trim();
     if (!cleanSite) {
@@ -594,6 +607,12 @@ function createVaultClient(opts = {}) {
       (cleanServiceId && entries.find((e) => e.serviceId && e.serviceId.toLowerCase() === cleanServiceId.toLowerCase())) ||
       entries.find((e) => e.site.toLowerCase() === cleanSite.toLowerCase());
 
+    let finalNotes = cleanNotes;
+    if (cleanServiceId && !/service\s*=\s*[a-z0-9_-]+/i.test(cleanNotes)) {
+      finalNotes = cleanNotes ? `service=${cleanServiceId}; ${cleanNotes}` : `service=${cleanServiceId}`;
+    }
+
+    let waymarkResult;
     if (existing) {
       const passCell = `${colLetter(cols.password)}${existing.rowNumber}`;
       await sheets.updateRange(cfg.sheetId, passCell, [[encryptedPassword]]);
@@ -601,7 +620,7 @@ function createVaultClient(opts = {}) {
         const userCell = `${colLetter(cols.username)}${existing.rowNumber}`;
         await sheets.updateRange(cfg.sheetId, userCell, [[cleanUsername]]);
       }
-      return {
+      waymarkResult = {
         created: false,
         rowNumber: existing.rowNumber,
         site: existing.site,
@@ -612,36 +631,285 @@ function createVaultClient(opts = {}) {
         sheetId: cfg.sheetId,
         sheetUrl: cfg.sheetUrl,
       };
+    } else {
+      const nextRow = Math.max(2, values.length + 1);
+      const maxCol = Math.max(cols.site, cols.username, cols.password, cols.url, cols.category, cols.notes, 5);
+      const row = new Array(maxCol + 1).fill("");
+      row[cols.site] = cleanSite;
+      row[cols.username] = cleanUsername;
+      row[cols.password] = encryptedPassword;
+      row[cols.url] = cleanUrl;
+      row[cols.category] = cleanCategory;
+      row[cols.notes] = finalNotes;
+
+      const endCol = colLetter(maxCol);
+      await sheets.updateRange(cfg.sheetId, `A${nextRow}:${endCol}${nextRow}`, [row]);
+
+      waymarkResult = {
+        created: true,
+        rowNumber: nextRow,
+        site: cleanSite,
+        serviceId: cleanServiceId || inferServiceId({ site: cleanSite, url: cleanUrl, notes: finalNotes }),
+        hasUsername: Boolean(cleanUsername),
+        hasPassword: true,
+        encrypted: true,
+        sheetId: cfg.sheetId,
+        sheetUrl: cfg.sheetUrl,
+      };
     }
 
-    const nextRow = Math.max(2, values.length + 1);
-    let finalNotes = cleanNotes;
-    if (cleanServiceId && !/service\s*=\s*[a-z0-9_-]+/i.test(cleanNotes)) {
-      finalNotes = cleanNotes ? `service=${cleanServiceId}; ${cleanNotes}` : `service=${cleanServiceId}`;
+    if (mirrorLastPass) {
+      const lpClient = getLastPassClient();
+      try {
+        const lpRes = await lpClient.upsertEntry({
+          name: lpName || cleanSite,
+          folder: lpFolder || cleanCategory || "Social",
+          username: cleanUsername,
+          password: cleanPassword,
+          url: cleanUrl,
+          notes: finalNotes,
+        });
+        waymarkResult.lastpass = lpRes;
+      } catch (err) {
+        if (requireLastPass) {
+          throw err;
+        }
+        waymarkResult.lastpass = {
+          ok: false,
+          skipped: true,
+          error: err.message,
+        };
+      }
     }
 
-    const maxCol = Math.max(cols.site, cols.username, cols.password, cols.url, cols.category, cols.notes, 5);
-    const row = new Array(maxCol + 1).fill("");
-    row[cols.site] = cleanSite;
-    row[cols.username] = cleanUsername;
-    row[cols.password] = encryptedPassword;
-    row[cols.url] = cleanUrl;
-    row[cols.category] = cleanCategory;
-    row[cols.notes] = finalNotes;
+    return waymarkResult;
+  }
 
-    const endCol = colLetter(maxCol);
-    await sheets.updateRange(cfg.sheetId, `A${nextRow}:${endCol}${nextRow}`, [row]);
+  /**
+   * Search LastPass vault entries strictly by non-secret metadata.
+   */
+  async function searchLastPassEntries({ query = "", folder, sync } = {}) {
+    const rawCfg = readRawConfig() || {};
+    const lpCfg = normalizeLastPassConfig(rawCfg.lastpass);
+    const lpClient = getLastPassClient(rawCfg);
+    const effectiveFolder = folder !== undefined ? folder : lpCfg.folder;
+    const effectiveSync = sync !== undefined ? sync : lpCfg.sync;
+    return lpClient.searchEntries({ query, folder: effectiveFolder, sync: effectiveSync });
+  }
+
+  /**
+   * Blindly pull selected LastPass entries by ID or unambiguous name and encrypt into Waymark Vault.
+   * Never returns, prints, or logs plaintext usernames, passwords, or raw LastPass notes.
+   */
+  async function importFromLastPass(specs = [], { folder = "", sync, category = "", dryRun = false, overwrite = true } = {}) {
+    const rawCfg = readRawConfig() || {};
+    const lpCfg = normalizeLastPassConfig(rawCfg.lastpass);
+    const lpClient = getLastPassClient(rawCfg);
+    const effectiveSync = sync !== undefined ? sync : lpCfg.sync;
+
+    const normalizedSpecs = (Array.isArray(specs) ? specs : [specs])
+      .map((s) => (typeof s === "string" ? { query: s } : s && typeof s === "object" ? s : null))
+      .filter((s) => s && String(s.query || "").trim());
+
+    const imported = [];
+    const skipped = [];
+    const errors = [];
+
+    let existingWaymarkEntries = [];
+    if (!overwrite && !dryRun) {
+      try {
+        const fetched = await fetchParsedRows();
+        existingWaymarkEntries = fetched.entries || [];
+      } catch {
+        existingWaymarkEntries = [];
+      }
+    }
+
+    for (const spec of normalizedSpecs) {
+      const query = String(spec.query || "").trim();
+      const targetFolder = spec.folder !== undefined ? spec.folder : folder;
+      try {
+        const meta = await lpClient.resolveEntryMetadata(query, {
+          folder: targetFolder,
+          sync: effectiveSync,
+          exact: Boolean(spec.exact),
+        });
+        const targetSite = String(spec.site || meta.site || "").trim();
+        const targetServiceId = String(spec.serviceId || meta.serviceId || "").trim();
+        const targetCategory = String(spec.category || category || meta.category || "Social").trim();
+
+        if (dryRun) {
+          imported.push({
+            ok: true,
+            dryRun: true,
+            query,
+            matchedId: meta.id,
+            site: targetSite,
+            serviceId: targetServiceId || null,
+            category: targetCategory,
+            url: meta.url || "",
+          });
+          continue;
+        }
+
+        if (!overwrite) {
+          const exists = existingWaymarkEntries.find(
+            (e) =>
+              (targetServiceId && e.serviceId && e.serviceId.toLowerCase() === targetServiceId.toLowerCase()) ||
+              e.site.toLowerCase() === targetSite.toLowerCase()
+          );
+          if (exists) {
+            skipped.push({
+              query,
+              matchedId: meta.id,
+              rowNumber: exists.rowNumber,
+              site: exists.site,
+              reason: "already_exists",
+            });
+            continue;
+          }
+        }
+
+        const resolved = await lpClient.resolveSecret(meta.id, {
+          folder: targetFolder,
+          sync: effectiveSync,
+          exact: true,
+        });
+
+        if (!String(resolved.password || "").trim()) {
+          skipped.push({
+            query,
+            matchedId: meta.id,
+            site: targetSite,
+            reason: "empty_password",
+          });
+          continue;
+        }
+
+        const noteParts = [];
+        if (targetServiceId) noteParts.push(`service=${targetServiceId}`);
+        if (spec.notes) noteParts.push(String(spec.notes).trim());
+        noteParts.push(`lpId=${meta.id}`);
+        noteParts.push("synced-from=lastpass");
+        const safeNotes = noteParts.join("; ");
+
+        const saved = await setSecretEntry({
+          site: targetSite,
+          serviceId: targetServiceId,
+          username: resolved.username,
+          password: resolved.password,
+          url: resolved.url || meta.url || "",
+          category: targetCategory,
+          notes: safeNotes,
+          mirrorLastPass: false,
+        });
+
+        imported.push({
+          ok: true,
+          created: saved.created,
+          query,
+          matchedId: meta.id,
+          rowNumber: saved.rowNumber,
+          site: saved.site,
+          serviceId: saved.serviceId,
+          category: targetCategory,
+          url: resolved.url || meta.url || "",
+          hasUsername: saved.hasUsername,
+          hasPassword: saved.hasPassword,
+          encrypted: saved.encrypted,
+        });
+      } catch (err) {
+        errors.push({
+          query,
+          error: err.message,
+          ...(err.statusCode ? { statusCode: err.statusCode } : {}),
+          ...(err.candidates ? { candidates: err.candidates } : {}),
+        });
+      }
+    }
 
     return {
-      created: true,
-      rowNumber: nextRow,
-      site: cleanSite,
-      serviceId: cleanServiceId || inferServiceId({ site: cleanSite, url: cleanUrl, notes: finalNotes }),
-      hasUsername: Boolean(cleanUsername),
-      hasPassword: true,
-      encrypted: true,
-      sheetId: cfg.sheetId,
-      sheetUrl: cfg.sheetUrl,
+      ok: errors.length === 0,
+      dryRun,
+      imported,
+      skipped,
+      errors,
+    };
+  }
+
+  /**
+   * Blindly resolve named Waymark Vault entries in memory and upsert them into LastPass via stdin pipes.
+   * Never returns, prints, or logs plaintext usernames, passwords, or notes.
+   */
+  async function exportToLastPass(queries = [], { lpFolder = "Social", sync, dryRun = false } = {}) {
+    const rawCfg = readRawConfig() || {};
+    const lpCfg = normalizeLastPassConfig(rawCfg.lastpass);
+    const lpClient = getLastPassClient(rawCfg);
+    const effectiveSync = sync !== undefined ? sync : lpCfg.sync;
+    const list = (Array.isArray(queries) ? queries : [queries])
+      .map((q) => String(q || "").trim())
+      .filter(Boolean);
+
+    const exported = [];
+    const errors = [];
+
+    for (const query of list) {
+      try {
+        if (dryRun) {
+          const { entries } = await fetchParsedRows();
+          const q = query.toLowerCase();
+          const match =
+            entries.find((e) => e.serviceId && e.serviceId === q) ||
+            entries.find((e) => e.site.toLowerCase() === q) ||
+            entries.find((e) => e.site.toLowerCase().includes(q) || e.url.toLowerCase().includes(q));
+          if (!match) {
+            throw Object.assign(new Error(`No vault entry matching '${query}' found in Waymark vault`), { statusCode: 404 });
+          }
+          exported.push({
+            ok: true,
+            dryRun: true,
+            query,
+            site: match.site,
+            serviceId: match.serviceId,
+            category: lpFolder || match.category || "Social",
+            url: match.url || "",
+          });
+          continue;
+        }
+
+        const resolved = await resolveWaymarkSecret(query);
+        if (!String(resolved.password || "").trim()) {
+          throw Object.assign(new Error(`Waymark vault entry '${query}' has an empty password`), { statusCode: 400 });
+        }
+        const targetFolder = lpFolder || resolved.category || "Social";
+        const lpRes = await lpClient.upsertEntry({
+          name: resolved.site,
+          folder: targetFolder,
+          username: resolved.username,
+          password: resolved.password,
+          url: resolved.url,
+          notes: resolved.notes,
+          sync: effectiveSync,
+        });
+        exported.push({
+          ...lpRes,
+          query,
+          serviceId: resolved.serviceId || null,
+        });
+      } catch (err) {
+        errors.push({
+          query,
+          error: err.message,
+          ...(err.statusCode ? { statusCode: err.statusCode } : {}),
+        });
+      }
+    }
+
+    return {
+      ok: errors.length === 0,
+      dryRun,
+      exported,
+      errors,
     };
   }
 
@@ -652,6 +920,9 @@ function createVaultClient(opts = {}) {
     saveConfig,
     saveLastPassConfig,
     getLastPassStatus,
+    searchLastPassEntries,
+    importFromLastPass,
+    exportToLastPass,
     readLocalKey,
     writeLocalKey,
     ensureLocalKey,

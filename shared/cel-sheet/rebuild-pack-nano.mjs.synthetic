@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "rebuild-pack-nano",
+      "user_intent": "Rebuild a legacy or defective cel-sheet pack into a clean 512x512 16-frame Blink-Nano arcade-cel-bold atlas on pure chroma-key green with zero white sticker halo",
+      "trigger": "cli:rebuild-pack-nano --pack <id>",
+      "steps": [
+        "setup:backup_legacy_pack_and_load_gemini_api_key",
+        "generate:render_seed_and_two_4x2_sheets_on_chroma_green",
+        "compile:flood_fill_key_despill_clean_components_and_build_atlas_and_qa_sheet"
+      ],
+      "outcome": "High-resolution 4x4 schemaVersion 2 cel atlas, QA contact sheet, animated WebP preview, and clean seed.png"
+    }
+  ]
+}

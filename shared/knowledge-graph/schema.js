@@ -37,6 +37,13 @@ const NODE_TYPES = Object.freeze([
   "ai_run",
   "feedback",
   "game_asset",
+  "animation_family",
+  "moveset_archetype",
+  "animation_pack",
+  "motion_reference",
+  "motion_clip",
+  "biome",
+  "world_prop",
 ]);
 
 const EDGE_TYPES = Object.freeze([
@@ -79,6 +86,20 @@ const EDGE_TYPES = Object.freeze([
   "CHAINED_FROM",
   "CROSS_TIME_ECHO",
   "MANUAL_LINK",
+  "USES_MOVESET",
+  "DIRECTS_MOVESET",
+  "CALIBRATED_BY",
+  "RETARGETS_TO",
+  "COUNTERS_MOVESET",
+  "PAIRS_WITH",
+  "BELONGS_TO_FAMILY",
+  "PLACED_IN_BIOME",
+  "INHABITS_BIOME",
+  "HUNTS",
+  "FEARS",
+  "HERDS_WITH",
+  "TERRITORIAL_AGAINST",
+  "CURIOUS_OF",
 ]);
 
 const GUMBRIDGE_FAMILIES = Object.freeze(["entity", "set", "comparison", "other"]);
@@ -193,6 +214,14 @@ const DEFAULT_NODE_ONTOLOGY = {
   ai_run: { namespace: "memory", privacyScope: "private", uri: "prov:Activity" },
   video: { namespace: "personal", privacyScope: "private", uri: "schema:VideoObject" },
   feedback: { namespace: "personal", privacyScope: "private", uri: "schema:Comment" },
+  game_asset: { namespace: "personal", privacyScope: "public", uri: "schema:CreativeWork" },
+  animation_family: { namespace: "creative", privacyScope: "public", uri: "schema:DefinedTerm" },
+  moveset_archetype: { namespace: "creative", privacyScope: "public", uri: "schema:Action" },
+  animation_pack: { namespace: "creative", privacyScope: "public", uri: "schema:ImageObject" },
+  motion_reference: { namespace: "creative", privacyScope: "public", uri: "schema:VideoObject" },
+  motion_clip: { namespace: "creative", privacyScope: "public", uri: "schema:MediaObject" },
+  biome: { namespace: "creative", privacyScope: "public", uri: "schema:Place" },
+  world_prop: { namespace: "creative", privacyScope: "public", uri: "schema:ImageObject" },
 };
 
 const DEFAULT_EDGE_ONTOLOGY = {
@@ -233,6 +262,15 @@ const DEFAULT_EDGE_ONTOLOGY = {
   CHAINED_FROM: { namespace: "memory", uri: "prov:wasTriggeredBy" },
   CROSS_TIME_ECHO: { namespace: "memory", uri: "pc:crossTimeEcho" },
   MANUAL_LINK: { namespace: "memory", uri: "schema:isRelatedTo" },
+  USES_MOVESET: { namespace: "creative", uri: "pc:usesMoveset" },
+  DIRECTS_MOVESET: { namespace: "creative", uri: "pc:directsMoveset" },
+  CALIBRATED_BY: { namespace: "creative", uri: "pc:calibratedBy" },
+  RETARGETS_TO: { namespace: "creative", uri: "pc:retargetsTo" },
+  COUNTERS_MOVESET: { namespace: "creative", uri: "pc:countersMoveset" },
+  PAIRS_WITH: { namespace: "creative", uri: "pc:pairsWith" },
+  BELONGS_TO_FAMILY: { namespace: "creative", uri: "pc:belongsToFamily" },
+  PLACED_IN_BIOME: { namespace: "creative", uri: "pc:placedInBiome" },
+  INHABITS_BIOME: { namespace: "creative", uri: "pc:inhabitsBiome" },
 };
 
 function createSchemaRegistry() {

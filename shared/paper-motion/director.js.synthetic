@@ -1,0 +1,15 @@
+{
+  "workflows": [
+    {
+      "id": "paper-motion-director",
+      "user_intent": "Drive deterministic cinematic boss intros, kill-cams, letterbox, zoom, and time-scale framing for paper-cut games",
+      "trigger": "paper_motion.director",
+      "steps": [
+        "setup:initialize_director_state_and_cooldowns",
+        "transform:trigger_boss_intro_or_kill_cam_and_step_eased_camera_state",
+        "emit:return_framing_snapshot_with_zoom_letterbox_timescale_and_title_card"
+      ],
+      "outcome": "Scrub-safe deterministic camera direction with clean skip handling"
+    }
+  ]
+}
